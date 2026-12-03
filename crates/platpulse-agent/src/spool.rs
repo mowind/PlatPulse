@@ -802,6 +802,11 @@ pub(crate) struct StoredReport {
 
 /// Claim exactly one report. An existing in-flight report is resumed first;
 /// otherwise the oldest unclaimed report is atomically marked in-flight.
+///
+/// "Oldest" is by generation time, then by the sequence the Boot assigned
+/// within that second. created_at keeps only whole seconds, so ordering the tie
+/// by the random report_id could deliver a later Report first; the Server then
+/// refused the earlier one as stale_report behind the sequence it had accepted.
 async fn claim_oldest_report(
     store: &mut AgentStore,
 ) -> Result<Option<StoredReport>, ReportStoreError> {
@@ -810,14 +815,14 @@ async fn claim_oldest_report(
     let mut tx = store.write().await?;
     let transaction_result: Result<Option<StoredReport>, ReportStoreError> = async {
         let in_flight: Option<String> = sqlx::query_scalar(
-            "SELECT report_id FROM reports WHERE in_flight = 1 ORDER BY created_at, report_id LIMIT 1",
+            "SELECT report_id FROM reports WHERE in_flight = 1 ORDER BY created_at, report_sequence, report_id LIMIT 1",
         )
         .fetch_optional(&mut *tx)
         .await?;
         let report_id = if let Some(id) = in_flight {
             id
         } else {
-            let Some(id) = sqlx::query_scalar::<_, String>("SELECT report_id FROM reports WHERE in_flight = 0 ORDER BY created_at, report_id LIMIT 1")
+            let Some(id) = sqlx::query_scalar::<_, String>("SELECT report_id FROM reports WHERE in_flight = 0 ORDER BY created_at, report_sequence, report_id LIMIT 1")
                 .fetch_optional(&mut *tx).await? else {
                 return Ok(None);
             };
@@ -1277,6 +1282,44 @@ mod tests {
                 body,
             ),
             "the spool row must describe exactly the bytes it stores"
+        );
+    }
+
+    /// `created_at` keeps only whole seconds, so two Reports
+    /// generated in the same second tie there. The claim must break the tie by
+    /// `report_sequence`, not by the random `report_id`: delivering the later
+    /// Report first makes the Server refuse the earlier one as `stale_report`
+    /// behind the sequence it has already accepted.
+    #[tokio::test]
+    async fn reports_generated_in_the_same_second_are_claimed_in_sequence_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = crate::database::AgentStore::open(
+            crate::database::AgentDatabaseConfig::new(dir.path().join("agent.db")),
+        )
+        .await
+        .unwrap();
+        // The later Report sorts first by report_id, so only report_sequence
+        // can keep the pair in delivery order.
+        for (sequence, report_id) in [
+            (938, "0195f2a1-ffff-4fff-8fff-000000000938"),
+            (939, "0195f2a1-0000-4000-8000-000000000939"),
+        ] {
+            let body = fixture_body(|report| {
+                report["report_id"] = serde_json::json!(report_id);
+                report["boot_id"] = serde_json::json!("0195f2a1-0053-4053-8053-000000000053");
+                report["report_sequence"] = serde_json::json!(sequence);
+                report["generated_at"] = serde_json::json!("2026-08-12T09:30:00Z");
+            });
+            let report = NewReport::from_body(body).unwrap();
+            let mut tx = store.write().await.unwrap();
+            assert!(enqueue(&mut tx, &report).await.unwrap());
+            tx.commit().await.unwrap();
+        }
+
+        let claimed = claim_oldest_report(&mut store).await.unwrap().unwrap();
+        assert_eq!(
+            claimed.report_sequence, 938,
+            "the earlier sequence must be delivered first even when its report_id sorts later"
         );
     }
 
