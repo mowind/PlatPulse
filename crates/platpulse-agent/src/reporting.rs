@@ -392,7 +392,8 @@ pub(crate) fn rejection_line(reason: &str) -> String {
     format!("Agent report rejected by Server: {reason}")
 }
 
-/// Deliver queued Reports oldest-first, one at a time, until the spool is empty.
+/// Deliver queued Reports oldest-first — by `created_at`, then `report_sequence`
+/// within the same second — one at a time, until the spool is empty.
 ///
 /// A single queued report is the steady state: collection produced it and the
 /// next tick delivers it. Anything beyond that is a backlog (a Server restart, a
