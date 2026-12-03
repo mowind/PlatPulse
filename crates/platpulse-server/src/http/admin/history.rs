@@ -175,30 +175,133 @@ pub(super) async fn admin_node_history(
     let has_expired_raw = oldest_raw.as_ref().is_some_and(|value| value < &cutoff);
     let availability = (has_expired_raw || (oldest_raw.is_none() && has_history))
         .then(|| "unavailable".to_owned());
-    let rows = sqlx::query_as::<_, AdminHistoryRow>("SELECT block_number, block_timestamp_ms, transaction_count, source, coinbase, seal_signer_match, seal_signer_key_fingerprint, node_key_fingerprint, node_key_valid_from, node_key_valid_until, seal_recovery_rule, seal_evidence, CASE WHEN protocol_proposer_kind = 'verified' THEN protocol_proposer_identity ELSE NULL END, attribution_reason, observed_at, from_height, to_height, gap_kind, gap_reason, divergence_kind, divergence_reason, divergence_retained_hash, divergence_observed_hash, divergence_observed_at FROM (SELECT block_number, block_timestamp_ms, transaction_count, 'summary', coinbase, seal_signer_match, seal_signer_key_fingerprint, node_key_fingerprint, node_key_valid_from, node_key_valid_until, seal_recovery_rule, seal_evidence, protocol_proposer_kind, protocol_proposer_identity, attribution_reason, observed_at, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL FROM block_summaries WHERE node_id = $1 AND accepted_at >= $2 UNION ALL SELECT NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, created_at, from_height, to_height, kind, reason, NULL, NULL, NULL, NULL, NULL FROM block_history_gaps WHERE node_id = $3 UNION ALL SELECT NULL, NULL, NULL, 'divergence', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, retained_observed_at, height, height, NULL, NULL, 'chain_divergence', reason, retained_block_hash, observed_block_hash, observed_at FROM chain_divergence_observations WHERE node_id = $4) AS history WHERE ($5 IS NULL OR COALESCE(block_number, to_height) >= $6) AND ($7 IS NULL OR COALESCE(block_number, from_height) <= $8) ORDER BY COALESCE(block_number, from_height) DESC LIMIT $9")
-        .bind(&node_id)
-        .bind(&cutoff)
-        .bind(&node_id)
-        .bind(&node_id)
-        .bind(from)
-        .bind(from)
-        .bind(to)
-        .bind(to)
-        .bind(200_i64)
-        .fetch_all(state.db().pool())
-        .await;
+    let rows = sqlx::query_as::<_, AdminHistoryRow>(
+        "SELECT
+            block_number,
+            block_timestamp_ms,
+            transaction_count,
+            coinbase,
+            seal_signer_match,
+            seal_signer_key_fingerprint,
+            node_key_fingerprint,
+            node_key_valid_from,
+            node_key_valid_until,
+            seal_recovery_rule,
+            seal_evidence,
+            protocol_proposer,
+            attribution_reason,
+            observed_at,
+            from_height,
+            to_height,
+            gap_kind,
+            gap_reason,
+            divergence_kind,
+            divergence_reason,
+            divergence_retained_hash,
+            divergence_observed_hash,
+            divergence_observed_at
+        FROM (
+            SELECT
+                block_number,
+                block_timestamp_ms,
+                transaction_count,
+                coinbase,
+                seal_signer_match,
+                seal_signer_key_fingerprint,
+                node_key_fingerprint,
+                node_key_valid_from,
+                node_key_valid_until,
+                seal_recovery_rule,
+                seal_evidence,
+                CASE WHEN protocol_proposer_kind = 'verified' THEN protocol_proposer_identity ELSE NULL END AS protocol_proposer,
+                attribution_reason,
+                observed_at,
+                NULL AS from_height,
+                NULL AS to_height,
+                NULL AS gap_kind,
+                NULL AS gap_reason,
+                NULL AS divergence_kind,
+                NULL AS divergence_reason,
+                NULL AS divergence_retained_hash,
+                NULL AS divergence_observed_hash,
+                NULL AS divergence_observed_at
+            FROM block_summaries
+            WHERE node_id = $1 AND accepted_at >= $2
+            UNION ALL
+            SELECT
+                NULL AS block_number,
+                NULL AS block_timestamp_ms,
+                NULL AS transaction_count,
+                NULL AS coinbase,
+                NULL AS seal_signer_match,
+                NULL AS seal_signer_key_fingerprint,
+                NULL AS node_key_fingerprint,
+                NULL AS node_key_valid_from,
+                NULL AS node_key_valid_until,
+                NULL AS seal_recovery_rule,
+                NULL AS seal_evidence,
+                NULL AS protocol_proposer,
+                NULL AS attribution_reason,
+                created_at AS observed_at,
+                from_height,
+                to_height,
+                kind AS gap_kind,
+                reason AS gap_reason,
+                NULL AS divergence_kind,
+                NULL AS divergence_reason,
+                NULL AS divergence_retained_hash,
+                NULL AS divergence_observed_hash,
+                NULL AS divergence_observed_at
+            FROM block_history_gaps
+            WHERE node_id = $3
+            UNION ALL
+            SELECT
+                NULL AS block_number,
+                NULL AS block_timestamp_ms,
+                NULL AS transaction_count,
+                NULL AS coinbase,
+                NULL AS seal_signer_match,
+                NULL AS seal_signer_key_fingerprint,
+                NULL AS node_key_fingerprint,
+                NULL AS node_key_valid_from,
+                NULL AS node_key_valid_until,
+                NULL AS seal_recovery_rule,
+                NULL AS seal_evidence,
+                NULL AS protocol_proposer,
+                NULL AS attribution_reason,
+                retained_observed_at AS observed_at,
+                height AS from_height,
+                height AS to_height,
+                NULL AS gap_kind,
+                NULL AS gap_reason,
+                'chain_divergence' AS divergence_kind,
+                reason AS divergence_reason,
+                retained_block_hash AS divergence_retained_hash,
+                observed_block_hash AS divergence_observed_hash,
+                observed_at AS divergence_observed_at
+            FROM chain_divergence_observations
+            WHERE node_id = $4
+        ) AS history
+        WHERE ($5 IS NULL OR COALESCE(block_number, to_height) >= $6)
+          AND ($7 IS NULL OR COALESCE(block_number, from_height) <= $8)
+        ORDER BY COALESCE(block_number, from_height) DESC
+        LIMIT $9",
+    )
+    .bind(&node_id)
+    .bind(&cutoff)
+    .bind(&node_id)
+    .bind(&node_id)
+    .bind(from)
+    .bind(from)
+    .bind(to)
+    .bind(to)
+    .bind(limit)
+    .fetch_all(state.db().pool())
+    .await;
     let rows = match rows {
         Ok(rows) => rows,
         Err(error) => return storage_failure(&state, &request_id.0, &error),
     };
-    let mut rows = rows;
-    rows.retain(|row| {
-        let first_height = row.block_number.or(row.from_height);
-        let last_height = row.block_number.or(row.to_height);
-        from.is_none_or(|minimum| last_height.is_some_and(|height| height >= minimum))
-            && to.is_none_or(|maximum| first_height.is_some_and(|height| height <= maximum))
-    });
-    rows.truncate(limit as usize);
     Json(AdminBlockHistoryResponse {
         items: rows
             .into_iter()
