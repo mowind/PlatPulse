@@ -467,12 +467,15 @@ pub(crate) async fn set_person_role(
     }
     .await;
     match outcome {
-        Ok(Some(PersonMutation::Protected)) => mutation_error(
-            &request_id.0,
-            StatusCode::CONFLICT,
-            "final_owner_protected",
-            "the final valid Owner cannot be demoted",
-        ),
+        Ok(Some(PersonMutation::Protected)) => {
+            let _ = tx.rollback().await;
+            mutation_error(
+                &request_id.0,
+                StatusCode::CONFLICT,
+                "final_owner_protected",
+                "the final valid Owner cannot be demoted",
+            )
+        }
         Ok(Some(PersonMutation::Role)) => {
             if let Err(error) = tx.commit().await {
                 return storage_failure(&state, &request_id.0, &error);
@@ -492,16 +495,22 @@ pub(crate) async fn set_person_role(
                 ),
             }
         }
-        Ok(None) => mutation_error(
-            &request_id.0,
-            StatusCode::NOT_FOUND,
-            "user_not_found",
-            "user not found",
-        ),
+        Ok(None) => {
+            let _ = tx.rollback().await;
+            mutation_error(
+                &request_id.0,
+                StatusCode::NOT_FOUND,
+                "user_not_found",
+                "user not found",
+            )
+        }
         Ok(Some(PersonMutation::Disabled)) | Ok(Some(PersonMutation::PasswordReset)) => {
             unreachable!("role mutation only produces role outcomes")
         }
-        Err(error) => storage_failure(&state, &request_id.0, &error),
+        Err(error) => {
+            let _ = tx.rollback().await;
+            storage_failure(&state, &request_id.0, &error)
+        }
     }
 }
 
@@ -593,12 +602,15 @@ pub(crate) async fn set_person_status(
     }
     .await;
     match outcome {
-        Ok(Some(PersonMutation::Protected)) => mutation_error(
-            &request_id.0,
-            StatusCode::CONFLICT,
-            "final_owner_protected",
-            "the final valid Owner cannot be disabled",
-        ),
+        Ok(Some(PersonMutation::Protected)) => {
+            let _ = tx.rollback().await;
+            mutation_error(
+                &request_id.0,
+                StatusCode::CONFLICT,
+                "final_owner_protected",
+                "the final valid Owner cannot be disabled",
+            )
+        }
         Ok(Some(PersonMutation::Disabled)) => {
             if let Err(error) = tx.commit().await {
                 return storage_failure(&state, &request_id.0, &error);
@@ -618,16 +630,22 @@ pub(crate) async fn set_person_status(
                 ),
             }
         }
-        Ok(None) => mutation_error(
-            &request_id.0,
-            StatusCode::NOT_FOUND,
-            "user_not_found",
-            "user not found",
-        ),
+        Ok(None) => {
+            let _ = tx.rollback().await;
+            mutation_error(
+                &request_id.0,
+                StatusCode::NOT_FOUND,
+                "user_not_found",
+                "user not found",
+            )
+        }
         Ok(Some(PersonMutation::Role)) | Ok(Some(PersonMutation::PasswordReset)) => {
             unreachable!("status mutation only produces status outcomes")
         }
-        Err(error) => storage_failure(&state, &request_id.0, &error),
+        Err(error) => {
+            let _ = tx.rollback().await;
+            storage_failure(&state, &request_id.0, &error)
+        }
     }
 }
 

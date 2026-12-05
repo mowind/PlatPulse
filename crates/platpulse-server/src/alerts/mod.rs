@@ -2020,9 +2020,13 @@ async fn record_transition_events(
     Ok(())
 }
 
+enum FencedEvaluation {
+    Shutdown,
+    Evaluated(usize),
+}
+
 /// Evaluate all catalog rules matching `kinds` for a single subject under its
 /// write fence, re-checking liveness inside the transaction before writing.
-/// Returns `Ok(None)` when graceful shutdown has started.
 async fn evaluate_fenced_subject(
     state: &crate::http::AppState,
     fence: &crate::http::write_fence::KeyedFence,
@@ -2030,9 +2034,9 @@ async fn evaluate_fenced_subject(
     subject_id: &str,
     kinds: &[SubjectKind],
     now: OffsetDateTime,
-) -> Result<Option<usize>, AlertError> {
+) -> Result<FencedEvaluation, AlertError> {
     if state.is_shutting_down() {
-        return Ok(None);
+        return Ok(FencedEvaluation::Shutdown);
     }
     let _fence = fence.hold(subject_id).await;
     // Take the write transaction before the ingestion guard. With the SQLite
@@ -2044,15 +2048,16 @@ async fn evaluate_fenced_subject(
     // transaction is rolled back.
     let mut tx = crate::database::begin(state.db().pool()).await?;
     let Some(_guard) = state.ingestion_guard() else {
-        return Ok(None);
+        let _ = tx.rollback().await;
+        return Ok(FencedEvaluation::Shutdown);
     };
     let still_live: Option<i64> = sqlx::query_scalar(live_sql)
         .bind(subject_id)
         .fetch_optional(&mut *tx)
         .await?;
     if still_live.is_none() {
-        tx.rollback().await?;
-        return Ok(Some(0));
+        let _ = tx.rollback().await;
+        return Ok(FencedEvaluation::Evaluated(0));
     }
 
     let mut changes = 0usize;
@@ -2074,7 +2079,7 @@ async fn evaluate_fenced_subject(
         changes += outcome.changed as usize;
     }
     tx.commit().await?;
-    Ok(Some(changes))
+    Ok(FencedEvaluation::Evaluated(changes))
 }
 
 /// The full evaluation sweep: every catalog rule against every active
@@ -2109,7 +2114,7 @@ pub async fn sweep(state: &crate::http::AppState) -> Result<usize, AlertError> {
     let mut changes = 0usize;
 
     for agent_id in &agents {
-        let Some(delta) = evaluate_fenced_subject(
+        match evaluate_fenced_subject(
             state,
             &fences.agents,
             "SELECT 1 FROM agents WHERE agent_id = $1 AND deleted_at IS NULL",
@@ -2118,13 +2123,13 @@ pub async fn sweep(state: &crate::http::AppState) -> Result<usize, AlertError> {
             now,
         )
         .await?
-        else {
-            return Ok(changes);
-        };
-        changes += delta;
+        {
+            FencedEvaluation::Evaluated(delta) => changes += delta,
+            FencedEvaluation::Shutdown => return Ok(changes),
+        }
     }
     for node_id in &nodes {
-        let Some(delta) = evaluate_fenced_subject(
+        match evaluate_fenced_subject(
             state,
             &fences.nodes,
             "SELECT 1 FROM nodes WHERE node_id = $1 AND lifecycle = 'active'",
@@ -2133,13 +2138,13 @@ pub async fn sweep(state: &crate::http::AppState) -> Result<usize, AlertError> {
             now,
         )
         .await?
-        else {
-            return Ok(changes);
-        };
-        changes += delta;
+        {
+            FencedEvaluation::Evaluated(delta) => changes += delta,
+            FencedEvaluation::Shutdown => return Ok(changes),
+        }
     }
     for validator_id in &validators {
-        let Some(delta) = evaluate_fenced_subject(
+        match evaluate_fenced_subject(
             state,
             &fences.validators,
             "SELECT 1 FROM validators WHERE validator_id = $1",
@@ -2148,10 +2153,10 @@ pub async fn sweep(state: &crate::http::AppState) -> Result<usize, AlertError> {
             now,
         )
         .await?
-        else {
-            return Ok(changes);
-        };
-        changes += delta;
+        {
+            FencedEvaluation::Evaluated(delta) => changes += delta,
+            FencedEvaluation::Shutdown => return Ok(changes),
+        }
     }
 
     Ok(changes)

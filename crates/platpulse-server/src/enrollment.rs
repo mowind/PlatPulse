@@ -353,6 +353,19 @@ pub struct RecoveredAgent {
     pub credential: String,
 }
 
+/// Check whether an unconsumed token row is missing or already revoked.
+async fn token_is_missing_or_revoked(
+    tx: &mut sqlx::AnyConnection,
+    sql: &str,
+    token_id: &str,
+) -> Result<bool, sqlx::Error> {
+    let revoked_at: Option<Option<String>> = sqlx::query_scalar(sql)
+        .bind(token_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    Ok(!matches!(revoked_at, Some(None)))
+}
+
 /// Look up the Agent identity bound to a Recovery Token so callers can
 /// acquire that Agent's write fence before opening the recovery transaction.
 pub(crate) async fn recovery_token_agent_id(
@@ -465,15 +478,19 @@ pub async fn recover(
     .execute(&mut *transaction)
     .await?;
     if consumed.rows_affected() == 0 {
-        let revoked_at: Option<Option<String>> =
-            sqlx::query_scalar("SELECT revoked_at FROM recovery_tokens WHERE token_id = $1")
-                .bind(token_id)
-                .fetch_optional(&mut *transaction)
-                .await?;
-        return Err(match revoked_at {
-            Some(None) => RecoveryError::Consumed,
-            _ => RecoveryError::Invalid,
-        });
+        return Err(
+            if token_is_missing_or_revoked(
+                &mut transaction,
+                "SELECT revoked_at FROM recovery_tokens WHERE token_id = $1",
+                token_id,
+            )
+            .await?
+            {
+                RecoveryError::Invalid
+            } else {
+                RecoveryError::Consumed
+            },
+        );
     }
 
     let after = serde_json::json!({
@@ -591,15 +608,19 @@ pub async fn enroll(
     .execute(&mut *transaction)
     .await?;
     if consumed.rows_affected() == 0 {
-        let revoked_at: Option<Option<String>> =
-            sqlx::query_scalar("SELECT revoked_at FROM enrollment_tokens WHERE token_id = $1")
-                .bind(token_id)
-                .fetch_optional(&mut *transaction)
-                .await?;
-        return Err(match revoked_at {
-            Some(None) => EnrollmentError::Consumed,
-            _ => EnrollmentError::Invalid,
-        });
+        return Err(
+            if token_is_missing_or_revoked(
+                &mut transaction,
+                "SELECT revoked_at FROM enrollment_tokens WHERE token_id = $1",
+                token_id,
+            )
+            .await?
+            {
+                EnrollmentError::Invalid
+            } else {
+                EnrollmentError::Consumed
+            },
+        );
     }
 
     let after = serde_json::json!({ "agent_id": agent_id, "agent_epoch": agent_epoch });
