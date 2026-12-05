@@ -128,52 +128,81 @@ async fn body_json(response: axum::response::Response) -> Value {
     serde_json::from_slice(&bytes).unwrap_or(Value::Null)
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn insert_block_summary(
-    pool: &AnyPool,
-    node_id: &str,
+struct BlockSummaryFixture<'a> {
+    node_id: &'a str,
     block_number: i64,
     block_timestamp_ms: i64,
     transaction_count: i64,
-    observed_at: &str,
-    accepted_at: &str,
-    coinbase: &str,
-    seal_signer_match: &str,
-    seal_signer_key_fingerprint: Option<&str>,
-    node_key_fingerprint: Option<&str>,
-    node_key_valid_from: Option<&str>,
-    node_key_valid_until: Option<&str>,
-    seal_recovery_rule: Option<&str>,
-    seal_evidence: Option<&str>,
-    protocol_proposer_kind: &str,
-    protocol_proposer_identity: Option<&str>,
-    attribution_reason: &str,
-) {
-    let block_hash = format!("0x{block_number:064x}");
-    let parent_hash = format!("0x{:064x}", block_number.saturating_sub(1));
+    observed_at: &'a str,
+    accepted_at: &'a str,
+    coinbase: &'a str,
+    seal_signer_match: &'a str,
+    seal_signer_key_fingerprint: Option<&'a str>,
+    node_key_fingerprint: Option<&'a str>,
+    node_key_valid_from: Option<&'a str>,
+    node_key_valid_until: Option<&'a str>,
+    seal_recovery_rule: Option<&'a str>,
+    seal_evidence: Option<&'a str>,
+    protocol_proposer_kind: &'a str,
+    protocol_proposer_identity: Option<&'a str>,
+    attribution_reason: &'a str,
+}
+
+impl<'a> BlockSummaryFixture<'a> {
+    fn minimal(
+        node_id: &'a str,
+        block_number: i64,
+        observed_at: &'a str,
+        accepted_at: &'a str,
+    ) -> Self {
+        Self {
+            node_id,
+            block_number,
+            block_timestamp_ms: 1_767_225_500_000 + block_number,
+            transaction_count: 1,
+            observed_at,
+            accepted_at,
+            coinbase: "lat1coinbase",
+            seal_signer_match: "unknown",
+            seal_signer_key_fingerprint: None,
+            node_key_fingerprint: None,
+            node_key_valid_from: None,
+            node_key_valid_until: None,
+            seal_recovery_rule: None,
+            seal_evidence: None,
+            protocol_proposer_kind: "unknown",
+            protocol_proposer_identity: None,
+            attribution_reason: "unknown",
+        }
+    }
+}
+
+async fn insert_block_summary(pool: &AnyPool, fixture: BlockSummaryFixture<'_>) {
+    let block_hash = format!("0x{:064x}", fixture.block_number);
+    let parent_hash = format!("0x{:064x}", fixture.block_number.saturating_sub(1));
     sqlx::query(
         "INSERT INTO block_summaries (node_id, block_number, block_hash, parent_hash, network_genesis_hash, network_chain_id, network_p2p_network_id, network_address_hrp, block_timestamp_ms, observed_at, transaction_count, source, coinbase, seal_signer_key_fingerprint, seal_signer_match, protocol_proposer_kind, protocol_proposer_identity, attribution_reason, accepted_at, node_key_fingerprint, node_key_valid_from, node_key_valid_until, node_key_history_complete, seal_recovery_rule, seal_evidence) VALUES ($1, $2, $3, $4, $5, 210425, 210425, 'lat', $6, $7, $8, 'subscription', $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, 1, $19, $20)",
     )
-    .bind(node_id)
-    .bind(block_number)
+    .bind(fixture.node_id)
+    .bind(fixture.block_number)
     .bind(block_hash)
     .bind(parent_hash)
     .bind(NETWORK_GENESIS)
-    .bind(block_timestamp_ms)
-    .bind(observed_at)
-    .bind(transaction_count)
-    .bind(coinbase)
-    .bind(seal_signer_key_fingerprint)
-    .bind(seal_signer_match)
-    .bind(protocol_proposer_kind)
-    .bind(protocol_proposer_identity)
-    .bind(attribution_reason)
-    .bind(accepted_at)
-    .bind(node_key_fingerprint)
-    .bind(node_key_valid_from)
-    .bind(node_key_valid_until)
-    .bind(seal_recovery_rule)
-    .bind(seal_evidence)
+    .bind(fixture.block_timestamp_ms)
+    .bind(fixture.observed_at)
+    .bind(fixture.transaction_count)
+    .bind(fixture.coinbase)
+    .bind(fixture.seal_signer_key_fingerprint)
+    .bind(fixture.seal_signer_match)
+    .bind(fixture.protocol_proposer_kind)
+    .bind(fixture.protocol_proposer_identity)
+    .bind(fixture.attribution_reason)
+    .bind(fixture.accepted_at)
+    .bind(fixture.node_key_fingerprint)
+    .bind(fixture.node_key_valid_from)
+    .bind(fixture.node_key_valid_until)
+    .bind(fixture.seal_recovery_rule)
+    .bind(fixture.seal_evidence)
     .execute(pool)
     .await
     .unwrap();
@@ -202,27 +231,27 @@ async fn insert_history_gap(
     .unwrap();
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn insert_chain_divergence(
-    pool: &AnyPool,
-    node_id: &str,
+struct ChainDivergenceFixture<'a> {
+    node_id: &'a str,
     height: i64,
-    retained_block_hash: &str,
-    observed_block_hash: &str,
-    observed_at: &str,
-    retained_observed_at: &str,
-    reason: &str,
-) {
+    retained_block_hash: &'a str,
+    observed_block_hash: &'a str,
+    observed_at: &'a str,
+    retained_observed_at: &'a str,
+    reason: &'a str,
+}
+
+async fn insert_chain_divergence(pool: &AnyPool, fixture: ChainDivergenceFixture<'_>) {
     sqlx::query(
         "INSERT INTO chain_divergence_observations (node_id, height, retained_block_hash, observed_block_hash, observed_at, reason, retained_observed_at) VALUES ($1, $2, $3, $4, $5, $6, $7)",
     )
-    .bind(node_id)
-    .bind(height)
-    .bind(retained_block_hash)
-    .bind(observed_block_hash)
-    .bind(observed_at)
-    .bind(reason)
-    .bind(retained_observed_at)
+    .bind(fixture.node_id)
+    .bind(fixture.height)
+    .bind(fixture.retained_block_hash)
+    .bind(fixture.observed_block_hash)
+    .bind(fixture.observed_at)
+    .bind(fixture.reason)
+    .bind(fixture.retained_observed_at)
     .execute(pool)
     .await
     .unwrap();
@@ -242,34 +271,38 @@ async fn mixed_summaries_gaps_and_divergences_decode_in_descending_height_order(
 
     insert_block_summary(
         harness.pool(),
-        NODE_ID,
-        120,
-        1_767_225_600_120,
-        7,
-        &summary_120_observed,
-        &accepted_at,
-        "lat1coinbase120",
-        "self",
-        Some("fp-seal-120"),
-        Some("fp-node-120"),
-        Some("2026-01-01T00:00:00Z"),
-        Some("2026-06-01T00:00:00Z"),
-        Some("cbft_extra_seal_ecrecover"),
-        Some("recovered seal signer matches node identity"),
-        "verified",
-        Some("lat1proposerverified"),
-        "consensus proof verified",
+        BlockSummaryFixture {
+            node_id: NODE_ID,
+            block_number: 120,
+            block_timestamp_ms: 1_767_225_600_120,
+            transaction_count: 7,
+            observed_at: &summary_120_observed,
+            accepted_at: &accepted_at,
+            coinbase: "lat1coinbase120",
+            seal_signer_match: "self",
+            seal_signer_key_fingerprint: Some("fp-seal-120"),
+            node_key_fingerprint: Some("fp-node-120"),
+            node_key_valid_from: Some("2026-01-01T00:00:00Z"),
+            node_key_valid_until: Some("2026-06-01T00:00:00Z"),
+            seal_recovery_rule: Some("cbft_extra_seal_ecrecover"),
+            seal_evidence: Some("recovered seal signer matches node identity"),
+            protocol_proposer_kind: "verified",
+            protocol_proposer_identity: Some("lat1proposerverified"),
+            attribution_reason: "consensus proof verified",
+        },
     )
     .await;
     insert_chain_divergence(
         harness.pool(),
-        NODE_ID,
-        115,
-        "0xretained115",
-        "0xobserved115",
-        &divergence_observed_at,
-        &divergence_retained_at,
-        "hash mismatch at height 115",
+        ChainDivergenceFixture {
+            node_id: NODE_ID,
+            height: 115,
+            retained_block_hash: "0xretained115",
+            observed_block_hash: "0xobserved115",
+            observed_at: &divergence_observed_at,
+            retained_observed_at: &divergence_retained_at,
+            reason: "hash mismatch at height 115",
+        },
     )
     .await;
     insert_history_gap(
@@ -284,45 +317,28 @@ async fn mixed_summaries_gaps_and_divergences_decode_in_descending_height_order(
     .await;
     insert_block_summary(
         harness.pool(),
-        NODE_ID,
-        100,
-        1_767_225_500_100,
-        2,
-        &summary_100_observed,
-        &accepted_at,
-        "lat1coinbase100",
-        "other",
-        Some("fp-seal-100"),
-        Some("fp-node-120"),
-        Some("2026-01-01T00:00:00Z"),
-        None,
-        Some("cbft_extra_seal_ecrecover"),
-        None,
-        "unknown",
-        None,
-        "proposer evidence unavailable",
+        BlockSummaryFixture {
+            block_timestamp_ms: 1_767_225_500_100,
+            transaction_count: 2,
+            coinbase: "lat1coinbase100",
+            seal_signer_match: "other",
+            seal_signer_key_fingerprint: Some("fp-seal-100"),
+            node_key_fingerprint: Some("fp-node-120"),
+            node_key_valid_from: Some("2026-01-01T00:00:00Z"),
+            seal_recovery_rule: Some("cbft_extra_seal_ecrecover"),
+            attribution_reason: "proposer evidence unavailable",
+            ..BlockSummaryFixture::minimal(NODE_ID, 100, &summary_100_observed, &accepted_at)
+        },
     )
     .await;
     // Unrelated Node data must not appear in NODE_ID's response.
     insert_block_summary(
         harness.pool(),
-        OTHER_NODE_ID,
-        999,
-        1_767_225_999_000,
-        1,
-        &summary_120_observed,
-        &accepted_at,
-        "lat1other",
-        "unknown",
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        "unknown",
-        None,
-        "other node",
+        BlockSummaryFixture {
+            coinbase: "lat1other",
+            attribution_reason: "other node",
+            ..BlockSummaryFixture::minimal(OTHER_NODE_ID, 999, &summary_120_observed, &accepted_at)
+        },
     )
     .await;
 
@@ -433,34 +449,28 @@ async fn range_bounds_and_limit_filter_mixed_history_across_bound_shapes() {
 
     insert_block_summary(
         harness.pool(),
-        NODE_ID,
-        120,
-        1_767_225_600_120,
-        5,
-        &observed_at,
-        &accepted_at,
-        "lat1coinbase120",
-        "self",
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        "verified",
-        Some("lat1proposer120"),
-        "verified",
+        BlockSummaryFixture {
+            transaction_count: 5,
+            coinbase: "lat1coinbase120",
+            seal_signer_match: "self",
+            protocol_proposer_kind: "verified",
+            protocol_proposer_identity: Some("lat1proposer120"),
+            attribution_reason: "verified",
+            ..BlockSummaryFixture::minimal(NODE_ID, 120, &observed_at, &accepted_at)
+        },
     )
     .await;
     insert_chain_divergence(
         harness.pool(),
-        NODE_ID,
-        115,
-        "0xretained115",
-        "0xobserved115",
-        &observed_at,
-        &observed_at,
-        "divergence at 115",
+        ChainDivergenceFixture {
+            node_id: NODE_ID,
+            height: 115,
+            retained_block_hash: "0xretained115",
+            observed_block_hash: "0xobserved115",
+            observed_at: &observed_at,
+            retained_observed_at: &observed_at,
+            reason: "divergence at 115",
+        },
     )
     .await;
     insert_history_gap(
@@ -475,23 +485,11 @@ async fn range_bounds_and_limit_filter_mixed_history_across_bound_shapes() {
     .await;
     insert_block_summary(
         harness.pool(),
-        NODE_ID,
-        100,
-        1_767_225_500_100,
-        1,
-        &observed_at,
-        &accepted_at,
-        "lat1coinbase100",
-        "other",
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        "unknown",
-        None,
-        "unknown",
+        BlockSummaryFixture {
+            coinbase: "lat1coinbase100",
+            seal_signer_match: "other",
+            ..BlockSummaryFixture::minimal(NODE_ID, 100, &observed_at, &accepted_at)
+        },
     )
     .await;
 
@@ -598,44 +596,24 @@ async fn expired_raw_summaries_are_excluded_and_mark_availability_unavailable() 
 
     insert_block_summary(
         harness.pool(),
-        NODE_ID,
-        50,
-        1_767_000_000_050,
-        1,
-        &expired_at,
-        &expired_at,
-        "lat1expired",
-        "unknown",
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        "unknown",
-        None,
-        "expired summary",
+        BlockSummaryFixture {
+            coinbase: "lat1expired",
+            attribution_reason: "expired summary",
+            ..BlockSummaryFixture::minimal(NODE_ID, 50, &expired_at, &expired_at)
+        },
     )
     .await;
     insert_block_summary(
         harness.pool(),
-        NODE_ID,
-        120,
-        1_767_225_600_120,
-        3,
-        &fresh_at,
-        &fresh_at,
-        "lat1fresh",
-        "self",
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        "verified",
-        Some("lat1proposerfresh"),
-        "fresh summary",
+        BlockSummaryFixture {
+            transaction_count: 3,
+            coinbase: "lat1fresh",
+            seal_signer_match: "self",
+            protocol_proposer_kind: "verified",
+            protocol_proposer_identity: Some("lat1proposerfresh"),
+            attribution_reason: "fresh summary",
+            ..BlockSummaryFixture::minimal(NODE_ID, 120, &fresh_at, &fresh_at)
+        },
     )
     .await;
     insert_history_gap(
