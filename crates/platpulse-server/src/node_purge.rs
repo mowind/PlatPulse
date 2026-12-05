@@ -347,50 +347,52 @@ async fn delete_where(
 /// intervals are this Node's own place over time, so they go with it, while the
 /// Agent, Host, Network and Validator history they point at is shared and
 /// survives (issue #221).
+const NODE_OWNED_TABLES: &[&str] = &[
+    // Composite children first.
+    "current_node_peer_capabilities",
+    "peer_aggregate_5m_countries",
+    "peer_aggregate_1h_countries",
+    // Current Node observation.
+    "component_status",
+    "current_node_process_observations",
+    "current_node_data_directory_observations",
+    "current_node_chain_observations",
+    "current_node_rpc_namespaces",
+    "current_node_rpc_methods",
+    // Current and historical Peer state.
+    "current_node_peers",
+    "peer_presence_intervals",
+    "peer_aggregate_5m",
+    "peer_aggregate_1h",
+    // Block and divergence monitoring history.
+    "block_summaries",
+    "block_history_state",
+    "block_coverage_intervals",
+    "block_identity_window",
+    "block_history_gaps",
+    "chain_divergence_observations",
+    "observed_network_heads",
+    // Metric samples, the series ledger behind them, and the aggregate
+    // buckets that summarize what they proved beyond the raw window.
+    // Delete the series ledger before raw samples to match retention release order.
+    "node_metric_series_state",
+    "node_metric_samples",
+    "node_metric_aggregates",
+    // The block tiers counted from this Node's Block Summaries (#248).
+    "node_block_aggregates",
+    // Recorded sync/consensus state and the series ledger behind it: delete the
+    // series ledger before state observations to match retention release order.
+    "node_state_series_state",
+    "node_state_observations",
+    // Node Validator Links, automatic-identity status, and management history.
+    "node_validator_identity_status",
+    "node_validator_links",
+    "node_transfers",
+    "node_relationship_intervals",
+];
+
 pub async fn remove(connection: &mut AnyConnection, node_id: &str) -> Result<(), sqlx::Error> {
-    for table in [
-        // Composite children first.
-        "current_node_peer_capabilities",
-        "peer_aggregate_5m_countries",
-        "peer_aggregate_1h_countries",
-        // Current Node observation.
-        "component_status",
-        "current_node_process_observations",
-        "current_node_data_directory_observations",
-        "current_node_chain_observations",
-        "current_node_rpc_namespaces",
-        "current_node_rpc_methods",
-        // Current and historical Peer state.
-        "current_node_peers",
-        "peer_presence_intervals",
-        "peer_aggregate_5m",
-        "peer_aggregate_1h",
-        // Block and divergence monitoring history.
-        "block_summaries",
-        "block_history_state",
-        "block_coverage_intervals",
-        "block_identity_window",
-        "block_history_gaps",
-        "chain_divergence_observations",
-        "observed_network_heads",
-        // Metric samples, the series ledger behind them, and the aggregate
-        // buckets that summarize what they proved beyond the raw window.
-        "node_metric_samples",
-        "node_metric_series_state",
-        "node_metric_aggregates",
-        // The block tiers counted from this Node's Block Summaries (#248).
-        "node_block_aggregates",
-        // Recorded sync/consensus state and the series ledger behind it: the
-        // state is Node-scoped monitoring history, so a Purge takes it with the
-        // Node (issue #217).
-        "node_state_observations",
-        "node_state_series_state",
-        // Node Validator Links, automatic-identity status, and management history.
-        "node_validator_identity_status",
-        "node_validator_links",
-        "node_transfers",
-        "node_relationship_intervals",
-    ] {
+    for table in NODE_OWNED_TABLES {
         delete(connection, table, node_id).await?;
     }
     // Gap evidence recorded under low-space protection is Node-owned
@@ -528,4 +530,38 @@ pub async fn execute(
     .await?;
     transaction.commit().await?;
     Ok(Some(NodePurgeOutcome { impact, deleted_at }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remove_deletes_series_state_ledgers_before_raw_observations() {
+        let metric_ledger = NODE_OWNED_TABLES
+            .iter()
+            .position(|&t| t == "node_metric_series_state")
+            .expect("node_metric_series_state in NODE_OWNED_TABLES");
+        let metric_samples = NODE_OWNED_TABLES
+            .iter()
+            .position(|&t| t == "node_metric_samples")
+            .expect("node_metric_samples in NODE_OWNED_TABLES");
+        assert!(
+            metric_ledger < metric_samples,
+            "node_metric_series_state must be deleted before node_metric_samples"
+        );
+
+        let state_ledger = NODE_OWNED_TABLES
+            .iter()
+            .position(|&t| t == "node_state_series_state")
+            .expect("node_state_series_state in NODE_OWNED_TABLES");
+        let state_observations = NODE_OWNED_TABLES
+            .iter()
+            .position(|&t| t == "node_state_observations")
+            .expect("node_state_observations in NODE_OWNED_TABLES");
+        assert!(
+            state_ledger < state_observations,
+            "node_state_series_state must be deleted before node_state_observations"
+        );
+    }
 }

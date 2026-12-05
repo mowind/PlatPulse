@@ -118,6 +118,19 @@ pub async fn refresh_all_with_channels_in_timezone(
     channels: &crate::config::NotificationChannels,
     timezone: &str,
 ) -> Result<RefreshSummary, ValidatorError> {
+    refresh_all_fenced(db, provider, channels, timezone, None).await
+}
+
+/// Refresh all Validators with optional per-Validator write fences so the
+/// background refresh loop serializes Validator alert evaluation against
+/// `alerts::sweep`.
+pub(crate) async fn refresh_all_fenced(
+    db: &ServerDatabase,
+    provider: &dyn ValidatorProvider,
+    channels: &crate::config::NotificationChannels,
+    timezone: &str,
+    validators_fence: Option<&crate::http::write_fence::KeyedFence>,
+) -> Result<RefreshSummary, ValidatorError> {
     timezone
         .parse::<Tz>()
         .map_err(|_| ValidatorError::InvalidTimezone(timezone.to_owned()))?;
@@ -148,6 +161,14 @@ pub async fn refresh_all_with_channels_in_timezone(
     let mut summary = RefreshSummary {
         attempted: provider_results.len(),
         ..RefreshSummary::default()
+    };
+    let _validator_fences = match validators_fence {
+        Some(fence) => Some(
+            fence
+                .hold_all(provider_results.iter().map(|(id, ..)| id.clone()))
+                .await,
+        ),
+        None => None,
     };
     let mut tx = crate::database::begin(db.pool()).await?;
     for (validator_id, network_key, validator_node_id, result) in provider_results {

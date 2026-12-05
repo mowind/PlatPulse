@@ -350,6 +350,23 @@ pub async fn begin(pool: &AnyPool) -> Result<sqlx::Transaction<'static, sqlx::An
     }
 }
 
+/// Begin a read-only Server snapshot transaction.
+///
+/// On SQLite under WAL this opens a deferred read transaction (`BEGIN DEFERRED`)
+/// without acquiring the single write lock. On PostgreSQL it opens a
+/// `REPEATABLE READ READ ONLY` transaction so multi-statement reads observe a
+/// consistent snapshot while the database rejects accidental writes.
+pub async fn begin_read(
+    pool: &AnyPool,
+) -> Result<sqlx::Transaction<'static, sqlx::Any>, sqlx::Error> {
+    if pool.connect_options().database_url.scheme() == "sqlite" {
+        pool.begin_with("BEGIN DEFERRED").await
+    } else {
+        pool.begin_with("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .await
+    }
+}
+
 /// A nullable flag column, decoded from its portable 0/1 INTEGER storage.
 ///
 /// Flags are stored as INTEGER on every Storage Backend (ADR 0013): the
@@ -1908,5 +1925,34 @@ mod tests {
             crate::cutover::InventoryCutover::Resumed
         );
         resumed.close().await;
+    }
+
+    #[tokio::test]
+    async fn begin_read_provides_consistent_read_only_snapshot() {
+        let dir = tempdir().unwrap();
+        let database = crate::test_support::test_database_in(dir.path()).await;
+
+        let mut tx = begin_read(database.pool()).await.unwrap();
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
+
+        #[cfg(storage_postgres)]
+        {
+            let write_attempt = sqlx::query(
+                "INSERT INTO server_settings (setting_key, setting_value, updated_at) VALUES ('ro_test', '1', '2026-01-01T00:00:00Z')",
+            )
+            .execute(&mut *tx)
+            .await;
+            assert!(
+                write_attempt.is_err(),
+                "PostgreSQL READ ONLY transaction must reject writes"
+            );
+        }
+
+        let _ = tx.rollback().await;
+        database.close().await;
     }
 }

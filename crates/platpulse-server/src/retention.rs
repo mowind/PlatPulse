@@ -1070,6 +1070,27 @@ pub async fn sweep(state: &AppState, gap_cursor: &mut i64) -> u64 {
 /// visible in the audit trail, and a window the update path would refuse cannot
 /// be kept alive by a row that predates the tier.
 pub async fn ensure_seeded(pool: &AnyPool) -> Result<(), sqlx::Error> {
+    let existing = sqlx::query_as::<_, (String, i64, i64, i64, i64)>(
+        "SELECT family, retention_days, min_days, max_days, supported FROM retention_policies",
+    )
+    .fetch_all(pool)
+    .await?;
+    let all_present_and_current = POLICY_CATALOG.iter().all(|policy| {
+        existing
+            .iter()
+            .any(|(family, days, min_days, max_days, supported)| {
+                family == policy.family
+                    && (aggregate_grain_seconds(policy.family).is_none()
+                        || (*days == policy.default_days
+                            && *min_days == policy.min_days
+                            && *max_days == policy.max_days
+                            && *supported == i64::from(policy.supported)))
+            })
+    });
+    if all_present_and_current {
+        return Ok(());
+    }
+
     let now = crate::auth::format_rfc3339(crate::auth::now_utc());
     let mut tx = crate::database::begin(pool).await?;
     for policy in POLICY_CATALOG {
@@ -1945,6 +1966,10 @@ pub async fn execute_step(
     // cancellation summary reports "already released" as work that happened, so
     // a crash between the deletion and the plan write must not leave rows
     // deleted while the record still says they were never touched.
+    // Hold the exclusive SWEEP_GATE around the batch transaction so a manual
+    // retention run cannot interleave with concurrent Report ingestion or
+    // Node/Agent deletion on the series-state and raw tables.
+    let exclusive = SWEEP_GATE.write().await;
     let mut tx = crate::database::begin(pool).await?;
     let result: Result<u64, sqlx::Error> = match target.kind {
         // ADR 0009: slimming rewrites the body in place instead of deleting the
@@ -1968,6 +1993,7 @@ pub async fn execute_step(
         Ok(rows) => apply_batch(&mut plan[index], rows),
         Err(error) => {
             let _ = tx.rollback().await;
+            drop(exclusive);
             state.note_database_error(&error);
             let _ = crate::operations::add_error(
                 state,
@@ -1995,6 +2021,7 @@ pub async fn execute_step(
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
+    drop(exclusive);
 
     // Progress counts a resolved entry as complete work: a bounded batch that
     // found nothing left is finished, not stalled.
@@ -4521,5 +4548,126 @@ mod tests {
         .unwrap();
         assert_eq!(status, crate::operations::STATUS_FAILED);
         assert!(errors.contains("retention_plan_missing"), "{errors}");
+    }
+
+    #[tokio::test]
+    async fn execute_step_waits_for_sweep_gate_while_held() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let database = crate::test_support::test_database_in(dir.path()).await;
+        let pool = database.pool();
+        let now = crate::auth::now_utc();
+        let now_text = crate::auth::format_rfc3339(now);
+        sqlx::query("INSERT INTO networks (network_key, display_name, genesis_hash, chain_id, p2p_network_id, address_hrp, created_at, updated_at) VALUES ('gate-network', 'Gate', '0xgenesis', 1, 1, 'lat', $1, $2)")
+            .bind(&now_text)
+            .bind(&now_text)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO agents (agent_id, agent_epoch, created_at, updated_at) VALUES ('gate-agent', 1, $1, $2)")
+            .bind(&now_text)
+            .bind(&now_text)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO nodes (node_id, agent_id, network_key, rpc_endpoint, lifecycle, visibility, inventory_revision, first_seen_at, updated_at) VALUES ('gate-node', 'gate-agent', 'gate-network', 'ws://127.0.0.1:1', 'active', 'private', 1, $1, $2)")
+            .bind(&now_text)
+            .bind(&now_text)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO peer_presence_intervals (node_id, peer_id, direction, trusted, static_peer, consensus_peer, client_name, opened_at, closed_at) VALUES ('gate-node', 'gate-old', 'inbound', 1, 0, 1, 'PlatON/v1.5.1', '2020-01-01T00:00:00Z', '2020-01-02T00:00:00Z')")
+            .execute(pool)
+            .await
+            .unwrap();
+        ensure_seeded(pool).await.unwrap();
+        let preview = create_preview(
+            pool,
+            "owner-1",
+            Some(vec![FAMILY_PEER_PRESENCE_INTERVAL.to_owned()]),
+            now,
+        )
+        .await
+        .unwrap();
+        let operation_id = "sweep-gate-wait-operation";
+        queue_retention_run(
+            pool,
+            operation_id,
+            "sweep-gate-wait-req",
+            &preview,
+            &now_text,
+        )
+        .await;
+        let pepper_path = dir.path().join("pepper");
+        crate::secrets::create_pepper_file(&pepper_path).unwrap();
+        let state = AppState::new(
+            database,
+            None,
+            crate::auth::AuthConfig::development(
+                crate::secrets::load_pepper_file(&pepper_path).unwrap(),
+                "http://127.0.0.1:8080".to_owned(),
+            ),
+        );
+
+        let guard = hold_sweep_off().await;
+        let mut handle = tokio::spawn({
+            let state = state.clone();
+            async move { execute_step(&state, operation_id).await }
+        });
+        let early = tokio::time::timeout(std::time::Duration::from_millis(80), &mut handle).await;
+        assert!(
+            early.is_err(),
+            "execute_step must wait while SWEEP_GATE shared side is held"
+        );
+
+        drop(guard);
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+            .await
+            .expect("execute_step finishes after SWEEP_GATE is released")
+            .unwrap();
+        assert!(result.is_ok(), "execute_step failed: {result:?}");
+    }
+
+    #[tokio::test]
+    async fn ensure_seeded_skips_write_when_already_seeded_and_restores_aggregate_drift() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let database = crate::test_support::test_database_in(dir.path()).await;
+        let pool = database.pool();
+
+        ensure_seeded(pool).await.unwrap();
+        let sentinel = "1999-01-01T00:00:00Z";
+        sqlx::query("UPDATE retention_policies SET updated_at = $1 WHERE family = $2")
+            .bind(sentinel)
+            .bind(FAMILY_RAW_BLOCK_SUMMARY)
+            .execute(pool)
+            .await
+            .unwrap();
+
+        ensure_seeded(pool).await.unwrap();
+        let updated_at: String =
+            sqlx::query_scalar("SELECT updated_at FROM retention_policies WHERE family = $1")
+                .bind(FAMILY_RAW_BLOCK_SUMMARY)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(updated_at, sentinel);
+
+        sqlx::query("UPDATE retention_policies SET retention_days = 1 WHERE family = $1")
+            .bind(FAMILY_ONE_MINUTE_AGGREGATE)
+            .execute(pool)
+            .await
+            .unwrap();
+        ensure_seeded(pool).await.unwrap();
+        let restored: i64 =
+            sqlx::query_scalar("SELECT retention_days FROM retention_policies WHERE family = $1")
+                .bind(FAMILY_ONE_MINUTE_AGGREGATE)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            restored,
+            catalog_family(FAMILY_ONE_MINUTE_AGGREGATE)
+                .unwrap()
+                .default_days
+        );
     }
 }

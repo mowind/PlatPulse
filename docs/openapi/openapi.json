@@ -3961,7 +3961,7 @@
         "tags": [
           "admin"
         ],
-        "summary": "Transfer history of one Node (newest first), with pending rows past\ntheir deadline materialized as `expired`.",
+        "summary": "Transfer history of one Node (newest first), with pending rows past\ntheir deadline projected as `expired` without mutating storage.",
         "operationId": "admin_node_transfers",
         "parameters": [
           {
@@ -5880,7 +5880,7 @@
         "tags": [
           "admin"
         ],
-        "summary": "Owner-only coarse Session listing (design §10.2). Only active\n(non-revoked) Sessions appear, with creation/last-activity/expiry and\nthe coarse client hint — never tokens, full User-Agents, or raw IPs.",
+        "summary": "Owner-only coarse Session listing (design §10.2). Only active\n(non-revoked, non-expired) Sessions appear, with creation/last-activity/\nexpiry and the coarse client hint — never tokens, full User-Agents, or raw IPs.",
         "operationId": "sessions_list",
         "responses": {
           "200": {
@@ -16263,7 +16263,7 @@
           "sessionCount": {
             "type": "integer",
             "format": "int64",
-            "description": "Active (non-revoked) Session count; never session material."
+            "description": "Active (non-revoked, non-expired) Session count; never session material."
           },
           "userId": {
             "type": "string"

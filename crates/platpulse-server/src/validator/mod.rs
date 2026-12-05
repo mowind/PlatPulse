@@ -50,6 +50,7 @@ pub use provider::{
     RankingProviderResult, SharedValidatorProvider, ValidatorActivity, ValidatorObservation,
     ValidatorProvider, ValidatorProviderResult,
 };
+pub(crate) use refresh::refresh_all_fenced;
 pub use refresh::{
     RefreshSummary, refresh_all, refresh_all_with_channels, refresh_all_with_channels_in_timezone,
 };

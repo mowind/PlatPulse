@@ -40,7 +40,7 @@ pub struct Person {
     pub role: String,
     pub disabled: bool,
     pub created_at: String,
-    /// Active (non-revoked) Session count; never session material.
+    /// Active (non-revoked, non-expired) Session count; never session material.
     pub session_count: i64,
 }
 
@@ -202,14 +202,16 @@ pub(crate) async fn people_list(
     Extension(_session): Extension<AuthenticatedSession>,
     Extension(request_id): Extension<RequestId>,
 ) -> Response {
+    let now_text = format_rfc3339(now_utc());
     let rows = sqlx::query_as::<_, PersonRow>(
         "SELECT u.user_id, u.username, u.role, u.disabled_at, u.created_at,
                 COUNT(s.session_id) AS session_count
            FROM users u
-           LEFT JOIN sessions s ON s.user_id = u.user_id AND s.revoked_at IS NULL
+           LEFT JOIN sessions s ON s.user_id = u.user_id AND s.revoked_at IS NULL AND s.expires_at > $1
           GROUP BY u.user_id
           ORDER BY u.created_at, u.username",
     )
+    .bind(&now_text)
     .fetch_all(state.db().pool())
     .await;
     match rows {
@@ -363,15 +365,17 @@ async fn person_after_mutation(
     state: &AppState,
     user_id: &str,
 ) -> Result<Option<Person>, sqlx::Error> {
+    let now_text = format_rfc3339(now_utc());
     sqlx::query_as::<_, PersonRow>(
         "SELECT u.user_id, u.username, u.role, u.disabled_at, u.created_at,
                 COUNT(s.session_id) AS session_count
            FROM users u
-           LEFT JOIN sessions s ON s.user_id = u.user_id AND s.revoked_at IS NULL
+           LEFT JOIN sessions s ON s.user_id = u.user_id AND s.revoked_at IS NULL AND s.expires_at > $2
           WHERE u.user_id = $1
           GROUP BY u.user_id",
     )
     .bind(user_id)
+    .bind(&now_text)
     .fetch_optional(state.db().pool())
     .await
     .map(|row| row.map(person_dto))
@@ -424,6 +428,7 @@ pub(crate) async fn set_person_role(
             "role must be owner or viewer",
         );
     }
+    let owner_fence = state.write_fences().access_owners.lock().await;
     let mut tx = match crate::database::begin(state.db().pool()).await {
         Ok(tx) => tx,
         Err(error) => return storage_failure(&state, &request_id.0, &error),
@@ -472,6 +477,7 @@ pub(crate) async fn set_person_role(
             if let Err(error) = tx.commit().await {
                 return storage_failure(&state, &request_id.0, &error);
             }
+            drop(owner_fence);
             state
                 .admin_realtime()
                 .publish(AdminResource::Access, None::<String>);
@@ -537,6 +543,7 @@ pub(crate) async fn set_person_status(
             );
         }
     };
+    let owner_fence = state.write_fences().access_owners.lock().await;
     let mut tx = match crate::database::begin(state.db().pool()).await {
         Ok(tx) => tx,
         Err(error) => return storage_failure(&state, &request_id.0, &error),
@@ -596,6 +603,7 @@ pub(crate) async fn set_person_status(
             if let Err(error) = tx.commit().await {
                 return storage_failure(&state, &request_id.0, &error);
             }
+            drop(owner_fence);
             state
                 .admin_realtime()
                 .publish(AdminResource::Access, None::<String>);
@@ -731,8 +739,8 @@ pub(crate) async fn reset_person_password(
 }
 
 /// Owner-only coarse Session listing (design §10.2). Only active
-/// (non-revoked) Sessions appear, with creation/last-activity/expiry and
-/// the coarse client hint — never tokens, full User-Agents, or raw IPs.
+/// (non-revoked, non-expired) Sessions appear, with creation/last-activity/
+/// expiry and the coarse client hint — never tokens, full User-Agents, or raw IPs.
 #[utoipa::path(
     get,
     path = "/api/admin/v1/sessions",
@@ -744,6 +752,7 @@ pub(crate) async fn sessions_list(
     Extension(principal): Extension<AuthenticatedSession>,
     Extension(request_id): Extension<RequestId>,
 ) -> Response {
+    let now_text = format_rfc3339(now_utc());
     let rows = sqlx::query_as::<
         _,
         (
@@ -760,9 +769,10 @@ pub(crate) async fn sessions_list(
         "SELECT s.session_id, u.user_id, u.username, u.role, s.client_hint,
                 s.created_at, s.last_seen_at, s.expires_at
            FROM sessions s JOIN users u ON u.user_id = s.user_id
-          WHERE s.revoked_at IS NULL
+          WHERE s.revoked_at IS NULL AND s.expires_at > $1
           ORDER BY s.last_seen_at DESC LIMIT 200",
     )
+    .bind(&now_text)
     .fetch_all(state.db().pool())
     .await;
     match rows {
@@ -1884,5 +1894,144 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(active, 1, "the current Session must be kept");
+    }
+
+    #[tokio::test]
+    async fn concurrent_demote_and_disable_never_leaves_zero_enabled_owners() {
+        let (_dir, state) = test_state().await;
+        let (admin_id, _) = seed_owner_with_session(&state).await;
+        let hash = hash_password(b"second owner password").unwrap();
+        create_owner(state.db(), "ops", &hash).await.unwrap();
+        let ops_id: String = sqlx::query_scalar("SELECT user_id FROM users WHERE username = 'ops'")
+            .fetch_one(state.db().pool())
+            .await
+            .unwrap();
+
+        for round in 0..20 {
+            sqlx::query(
+                "UPDATE users SET role = 'owner', disabled_at = NULL WHERE user_id IN ($1, $2)",
+            )
+            .bind(&admin_id)
+            .bind(&ops_id)
+            .execute(state.db().pool())
+            .await
+            .unwrap();
+
+            let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+            let demote = {
+                let state = state.clone();
+                let admin_id = admin_id.clone();
+                let barrier = std::sync::Arc::clone(&barrier);
+                tokio::spawn(async move {
+                    barrier.wait().await;
+                    set_person_role(
+                        State(state),
+                        Path(admin_id.clone()),
+                        mutation_headers(),
+                        Extension(session(&admin_id, "admin", "owner")),
+                        Extension(RequestId(std::sync::Arc::from("test"))),
+                        axum::body::Bytes::from_static(br#"{"role":"viewer"}"#),
+                    )
+                    .await
+                })
+            };
+            let disable = {
+                let state = state.clone();
+                let admin_id = admin_id.clone();
+                let ops_id = ops_id.clone();
+                let barrier = std::sync::Arc::clone(&barrier);
+                tokio::spawn(async move {
+                    barrier.wait().await;
+                    set_person_status(
+                        State(state),
+                        Path(ops_id),
+                        mutation_headers(),
+                        Extension(session(&admin_id, "admin", "owner")),
+                        Extension(RequestId(std::sync::Arc::from("test"))),
+                        axum::body::Bytes::from_static(br#"{"disabled":true}"#),
+                    )
+                    .await
+                })
+            };
+
+            let (demote_res, disable_res) = tokio::join!(demote, disable);
+            let s1 = demote_res.unwrap().status();
+            let s2 = disable_res.unwrap().status();
+            let owners = count_enabled_owners(state.db().pool()).await.unwrap();
+            assert!(
+                owners >= 1,
+                "round {round}: concurrent demote/disable left {owners} enabled owners (statuses: {s1}, {s2})"
+            );
+            assert!(
+                (s1 == StatusCode::OK && s2 == StatusCode::CONFLICT)
+                    || (s1 == StatusCode::CONFLICT && s2 == StatusCode::OK),
+                "round {round}: expected one 200 and one 409, got ({s1}, {s2})"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn expired_unrevoked_sessions_are_excluded_from_sessions_list_and_people_counts() {
+        let (_dir, state) = test_state().await;
+        let (admin_id, _) = seed_owner_with_session(&state).await;
+        sqlx::query(
+            "INSERT INTO sessions (session_id, user_id, token_digest, csrf_token_digest, created_at, last_seen_at, expires_at, revoked_at) VALUES ('active-sess', $1, $2, $3, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2099-01-01T00:00:00Z', NULL)",
+        )
+        .bind(&admin_id)
+        .bind(vec![1u8])
+        .bind(vec![2u8])
+        .execute(state.db().pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO sessions (session_id, user_id, token_digest, csrf_token_digest, created_at, last_seen_at, expires_at, revoked_at) VALUES ('expired-sess', $1, $2, $3, '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z', '2020-01-02T00:00:00Z', NULL)",
+        )
+        .bind(&admin_id)
+        .bind(vec![3u8])
+        .bind(vec![4u8])
+        .execute(state.db().pool())
+        .await
+        .unwrap();
+
+        let list_res = sessions_list(
+            State(state.clone()),
+            Extension(session(&admin_id, "admin", "owner")),
+            Extension(RequestId(std::sync::Arc::from("test"))),
+        )
+        .await;
+        assert_eq!(list_res.status(), StatusCode::OK);
+        let list_val: Value =
+            serde_json::from_slice(&to_bytes(list_res.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        let sessions = list_val["sessions"].as_array().unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0]["sessionId"], "active-sess");
+
+        let people_res = people_list(
+            State(state.clone()),
+            Extension(session(&admin_id, "admin", "owner")),
+            Extension(RequestId(std::sync::Arc::from("test"))),
+        )
+        .await;
+        assert_eq!(people_res.status(), StatusCode::OK);
+        let people_val: Value =
+            serde_json::from_slice(&to_bytes(people_res.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(people_val["users"][0]["sessionCount"], 1);
+
+        let status_res = set_person_status(
+            State(state.clone()),
+            Path(admin_id.clone()),
+            mutation_headers(),
+            Extension(session(&admin_id, "admin", "owner")),
+            Extension(RequestId(std::sync::Arc::from("test"))),
+            axum::body::Bytes::from_static(br#"{"disabled":false}"#),
+        )
+        .await;
+        assert_eq!(status_res.status(), StatusCode::OK);
+        let status_val: Value =
+            serde_json::from_slice(&to_bytes(status_res.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(status_val["sessionCount"], 1);
     }
 }

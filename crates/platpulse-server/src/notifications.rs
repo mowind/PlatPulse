@@ -452,7 +452,7 @@ pub async fn rearm_delivery(
         return Err(RetryError::NotRetryable { state });
     }
     let updated_at = format_rfc3339(now);
-    sqlx::query(
+    let updated = sqlx::query(
         "UPDATE notification_deliveries SET state = 'pending', next_attempt_at = NULL, updated_at = $1 WHERE delivery_id = $2 AND state = $3",
     )
     .bind(&updated_at)
@@ -461,6 +461,26 @@ pub async fn rearm_delivery(
     .execute(&mut *executor)
     .await
     .map_err(RetryError::Database)?;
+    if updated.rows_affected() == 0 {
+        let current_state: Option<String> =
+            sqlx::query_scalar("SELECT state FROM notification_deliveries WHERE delivery_id = $1")
+                .bind(delivery_id)
+                .fetch_optional(&mut *executor)
+                .await
+                .map_err(RetryError::Database)?;
+        return Err(match current_state {
+            None => RetryError::NotFound,
+            Some(state)
+                if matches!(
+                    state.as_str(),
+                    "pending" | "in_flight" | "retry_scheduled" | "failed" | "dead_letter"
+                ) =>
+            {
+                RetryError::AlreadyQueued
+            }
+            Some(state) => RetryError::NotRetryable { state },
+        });
+    }
     load_delivery(executor, delivery_id)
         .await
         .map_err(RetryError::Database)?
@@ -1010,7 +1030,7 @@ async fn replay_recorded_test_request(
     fingerprint: &str,
     now: OffsetDateTime,
 ) -> Result<TestSendOutcome, TestSendError> {
-    let mut tx = crate::database::begin(state.db().pool())
+    let mut tx = crate::database::begin_read(state.db().pool())
         .await
         .map_err(TestSendError::Database)?;
     let existing = load_notification_request(&mut tx, request_id, now)
@@ -1026,7 +1046,7 @@ async fn replay_recorded_test_request(
         .map_err(TestSendError::Database)?
         .ok_or(TestSendError::MissingRecord)?;
     let event_id = existing.event_id.ok_or(TestSendError::MissingRecord)?;
-    tx.commit().await.map_err(TestSendError::Database)?;
+    let _ = tx.rollback().await;
     Ok(TestSendOutcome {
         event_id,
         delivery,
