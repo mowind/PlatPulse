@@ -247,11 +247,8 @@ fn rule_write_version_conflict(request_id: &str) -> Response {
     )
 }
 
-/// Records one composed configuration revision and advances the Rule's stored
-/// version to it. The override surfaces change the effective configuration
-/// without touching the baseline columns, yet their save still has to
-/// invalidate a concurrent reader's expectedVersion (issue #204, Story 19).
-async fn record_composed_revision(
+/// Append one immutable configuration revision row to `alert_rule_versions`.
+async fn insert_rule_version(
     executor: &mut sqlx::AnyConnection,
     rule_key: &str,
     new_version: i64,
@@ -269,12 +266,6 @@ async fn record_composed_revision(
     .bind(updated_at)
     .execute(&mut *executor)
     .await?;
-    sqlx::query("UPDATE alert_rules SET version = $1, updated_at = $2 WHERE rule_key = $3")
-        .bind(new_version)
-        .bind(updated_at)
-        .bind(rule_key)
-        .execute(&mut *executor)
-        .await?;
     Ok(())
 }
 
@@ -901,7 +892,7 @@ pub(crate) async fn alert_rule_detail(
     Path(rule_key): Path<String>,
     Extension(request_id): Extension<RequestId>,
 ) -> Response {
-    let mut tx = match crate::database::begin(state.db().pool()).await {
+    let mut tx = match crate::database::begin_read(state.db().pool()).await {
         Ok(tx) => tx,
         Err(error) => return storage_failure(&state, &request_id.0, &error),
     };
@@ -1061,26 +1052,34 @@ pub(crate) async fn update_alert_rule(
             })?,
         };
         let updated_at = format_rfc3339(now_utc());
-        sqlx::query(
-            "INSERT INTO alert_rule_versions (rule_key, version, severity, condition_json, created_at) VALUES ($1, $2, $3, $4, $5)",
-        )
-        .bind(&rule_key)
-        .bind(new_version)
-        .bind(&next_severity)
-        .bind(serde_json::to_string(&next_condition).expect("condition serializes"))
-        .bind(&updated_at)
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query(
-            "UPDATE alert_rules SET enabled = $1, severity = $2, version = $3, condition_json = $4, updated_at = $5 WHERE rule_key = $6",
+        let next_condition_json =
+            serde_json::to_string(&next_condition).expect("condition serializes");
+        // Acquire the row lock and enforce the optimistic version precondition
+        // before inserting into alert_rule_versions so a losing concurrent writer
+        // gets 409 StaleVersion rather than a primary-key conflict.
+        let updated = sqlx::query(
+            "UPDATE alert_rules SET enabled = $1, severity = $2, version = $3, condition_json = $4, updated_at = $5 WHERE rule_key = $6 AND version = $7",
         )
         .bind(i64::from(next_enabled))
         .bind(&next_severity)
         .bind(new_version)
-        .bind(serde_json::to_string(&next_condition).expect("condition serializes"))
+        .bind(&next_condition_json)
         .bind(&updated_at)
         .bind(&rule_key)
+        .bind(current_version)
         .execute(&mut *tx)
+        .await?;
+        if updated.rows_affected() == 0 {
+            return Ok(RuleWriteOutcome::StaleVersion);
+        }
+        insert_rule_version(
+            &mut tx,
+            &rule_key,
+            new_version,
+            &next_severity,
+            &next_condition_json,
+            &updated_at,
+        )
         .await?;
         // A Rule whose effective enabled flag changes was not observed while
         // the change was in effect, so any in-flight recovery window is stale
@@ -1276,7 +1275,7 @@ pub(crate) async fn preview_alert_rule(
     let draft_severity = body.severity.unwrap_or(current_severity);
     let draft_condition = body.condition.unwrap_or(base_condition);
 
-    let mut tx = match crate::database::begin(state.db().pool()).await {
+    let mut tx = match crate::database::begin_read(state.db().pool()).await {
         Ok(tx) => tx,
         Err(error) => return storage_failure(&state, &request_id.0, &error),
     };
@@ -1571,6 +1570,21 @@ pub(crate) async fn upsert_rule_override(
             return Ok(RuleWriteOutcome::StaleVersion);
         }
         let updated_at = format_rfc3339(now_utc());
+        let new_version = current_version + 1;
+        // Advance the Rule's version with a CAS guard first so two concurrent
+        // override writes serialize on alert_rules and the loser sees StaleVersion.
+        let updated = sqlx::query(
+            "UPDATE alert_rules SET version = $1, updated_at = $2 WHERE rule_key = $3 AND version = $4",
+        )
+        .bind(new_version)
+        .bind(&updated_at)
+        .bind(&rule_key)
+        .bind(current_version)
+        .execute(&mut *tx)
+        .await?;
+        if updated.rows_affected() == 0 {
+            return Ok(RuleWriteOutcome::StaleVersion);
+        }
         // Replacing an override is a full replace. Clearing an explicit enabled
         // value back to inheritance (Some -> None) changes the effective flag
         // just as much as setting one, so the previous value must be read before
@@ -1641,8 +1655,7 @@ pub(crate) async fn upsert_rule_override(
             Some(&after),
         )
         .await?;
-        let new_version = current_version + 1;
-        record_composed_revision(
+        insert_rule_version(
             &mut tx,
             &rule_key,
             new_version,
@@ -1739,8 +1752,19 @@ pub(crate) async fn delete_rule_override(
         Err(error) => return storage_failure(&state, &request_id.0, &error),
     };
     let outcome: Result<Option<(Vec<RuleOverrideDto>, i64)>, AlertError> = async {
-        let Some((_, current_severity, current_version, current_condition, _, _)) =
-            load_rule_row(&mut *tx, &rule_key).await?
+        let updated_at = format_rfc3339(now_utc());
+        // Lock and bump alert_rules first (matching upsert_rule_override lock
+        // order) so concurrent override mutations serialize on the Rule row.
+        let Some((new_version, current_severity, current_condition)) = sqlx::query_as::<
+            _,
+            (i64, String, String),
+        >(
+            "UPDATE alert_rules SET version = version + 1, updated_at = $1 WHERE rule_key = $2 RETURNING version, severity, condition_json",
+        )
+        .bind(&updated_at)
+        .bind(&rule_key)
+        .fetch_optional(&mut *tx)
+        .await?
         else {
             return Ok(None);
         };
@@ -1796,14 +1820,13 @@ pub(crate) async fn delete_rule_override(
             Some(&serde_json::json!({ "scope_kind": scope_kind, "scope_value": scope_value })),
         )
         .await?;
-        let new_version = current_version + 1;
-        record_composed_revision(
+        insert_rule_version(
             &mut tx,
             &rule_key,
             new_version,
             &current_severity,
             &current_condition,
-            &format_rfc3339(now_utc()),
+            &updated_at,
         )
         .await?;
         Ok(Some((
@@ -2841,8 +2864,8 @@ pub(crate) async fn cancel_silence(
             "Silence already expired",
         );
     }
-    if let Err(error) = sqlx::query(
-        "UPDATE silences SET cancelled_at = $1, cancelled_by = $2 WHERE silence_id = $3",
+    let updated = match sqlx::query(
+        "UPDATE silences SET cancelled_at = $1, cancelled_by = $2 WHERE silence_id = $3 AND cancelled_at IS NULL",
     )
     .bind(&now_text)
     .bind(&principal.0.user_id)
@@ -2850,7 +2873,20 @@ pub(crate) async fn cancel_silence(
     .execute(&mut *tx)
     .await
     {
-        return storage_failure(&state, &request_id.0, &error);
+        Ok(updated) => updated,
+        Err(error) => {
+            let _ = tx.rollback().await;
+            return storage_failure(&state, &request_id.0, &error);
+        }
+    };
+    if updated.rows_affected() == 0 {
+        let _ = tx.rollback().await;
+        return mutation_error(
+            &request_id.0,
+            StatusCode::CONFLICT,
+            "silence_already_cancelled",
+            "Silence is already cancelled",
+        );
     }
     let audit_event_id = match crate::auth::insert_audit_event(
         &mut *tx,
@@ -3281,8 +3317,8 @@ pub(crate) async fn cancel_maintenance_window(
             "Maintenance Window already expired",
         );
     }
-    if let Err(error) = sqlx::query(
-        "UPDATE maintenance_windows SET cancelled_at = $1, cancelled_by = $2 WHERE window_id = $3",
+    let updated = match sqlx::query(
+        "UPDATE maintenance_windows SET cancelled_at = $1, cancelled_by = $2 WHERE window_id = $3 AND cancelled_at IS NULL",
     )
     .bind(&now_text)
     .bind(&principal.0.user_id)
@@ -3290,7 +3326,20 @@ pub(crate) async fn cancel_maintenance_window(
     .execute(&mut *tx)
     .await
     {
-        return storage_failure(&state, &request_id.0, &error);
+        Ok(updated) => updated,
+        Err(error) => {
+            let _ = tx.rollback().await;
+            return storage_failure(&state, &request_id.0, &error);
+        }
+    };
+    if updated.rows_affected() == 0 {
+        let _ = tx.rollback().await;
+        return mutation_error(
+            &request_id.0,
+            StatusCode::CONFLICT,
+            "maintenance_already_cancelled",
+            "Maintenance Window is already cancelled",
+        );
     }
     let audit_event_id = match crate::auth::insert_audit_event(
         &mut *tx,
@@ -5406,5 +5455,271 @@ mod tests {
         let value = body_json(response).await;
         assert_eq!(value["state"], "resolved");
         assert_eq!(value["acknowledgment"]["acknowledgedAt"], acknowledged_at);
+    }
+
+    #[tokio::test]
+    async fn concurrent_rule_update_and_override_upsert_enforce_cas_without_503() {
+        let (_dir, state) = test_state().await;
+        let pool = state.db().pool();
+
+        for round in 0..15 {
+            let expected_version: i64 = sqlx::query_scalar(
+                "SELECT version FROM alert_rules WHERE rule_key = 'node.rpc_unreachable'",
+            )
+            .fetch_one(pool)
+            .await
+            .unwrap();
+
+            let b1 = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+            let u1 = tokio::spawn({
+                let state = state.clone();
+                let b = std::sync::Arc::clone(&b1);
+                async move {
+                    let body = serde_json::json!({
+                        "expectedVersion": expected_version,
+                        "enabled": round % 2 == 0,
+                        "severity": "critical",
+                    })
+                    .to_string();
+                    b.wait().await;
+                    update_alert_rule(
+                        State(state),
+                        Path("node.rpc_unreachable".to_owned()),
+                        mutation_headers("csrf"),
+                        Extension(session()),
+                        Extension(request_id()),
+                        axum::body::Bytes::from(body),
+                    )
+                    .await
+                }
+            });
+            let u2 = tokio::spawn({
+                let state = state.clone();
+                let b = std::sync::Arc::clone(&b1);
+                async move {
+                    let body = serde_json::json!({
+                        "expectedVersion": expected_version,
+                        "enabled": round % 2 != 0,
+                        "severity": "warning",
+                    })
+                    .to_string();
+                    b.wait().await;
+                    update_alert_rule(
+                        State(state),
+                        Path("node.rpc_unreachable".to_owned()),
+                        mutation_headers("csrf"),
+                        Extension(session()),
+                        Extension(request_id()),
+                        axum::body::Bytes::from(body),
+                    )
+                    .await
+                }
+            });
+            let (r1, r2) = tokio::join!(u1, u2);
+            let (r1, r2) = (r1.unwrap(), r2.unwrap());
+            let mut statuses = [r1.status(), r2.status()];
+            statuses.sort_by_key(|s| s.as_u16());
+            assert_eq!(
+                statuses,
+                [StatusCode::OK, StatusCode::CONFLICT],
+                "round {round}: concurrent update_alert_rule must yield 200 + 409, not 503"
+            );
+
+            let override_version: i64 = sqlx::query_scalar(
+                "SELECT version FROM alert_rules WHERE rule_key = 'node.rpc_unreachable'",
+            )
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            let b2 = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+            let o1 = tokio::spawn({
+                let state = state.clone();
+                let b = std::sync::Arc::clone(&b2);
+                async move {
+                    let body = serde_json::json!({
+                        "expectedVersion": override_version,
+                        "scopeKind": "node",
+                        "scopeValue": "node-a",
+                        "enabled": false,
+                    })
+                    .to_string();
+                    b.wait().await;
+                    upsert_rule_override(
+                        State(state),
+                        Path("node.rpc_unreachable".to_owned()),
+                        mutation_headers("csrf"),
+                        Extension(session()),
+                        Extension(request_id()),
+                        axum::body::Bytes::from(body),
+                    )
+                    .await
+                }
+            });
+            let o2 = tokio::spawn({
+                let state = state.clone();
+                let b = std::sync::Arc::clone(&b2);
+                async move {
+                    let body = serde_json::json!({
+                        "expectedVersion": override_version,
+                        "scopeKind": "network",
+                        "scopeValue": "mainnet",
+                        "enabled": false,
+                    })
+                    .to_string();
+                    b.wait().await;
+                    upsert_rule_override(
+                        State(state),
+                        Path("node.rpc_unreachable".to_owned()),
+                        mutation_headers("csrf"),
+                        Extension(session()),
+                        Extension(request_id()),
+                        axum::body::Bytes::from(body),
+                    )
+                    .await
+                }
+            });
+            let (or1, or2) = tokio::join!(o1, o2);
+            let (or1, or2) = (or1.unwrap(), or2.unwrap());
+            let mut o_statuses = [or1.status(), or2.status()];
+            o_statuses.sort_by_key(|s| s.as_u16());
+            assert_eq!(
+                o_statuses,
+                [StatusCode::OK, StatusCode::CONFLICT],
+                "round {round}: concurrent upsert_rule_override must yield 200 + 409, not 503"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_cancel_silence_and_maintenance_window_succeed_once() {
+        let (_dir, state) = test_state().await;
+        let pool = state.db().pool();
+        let now = now_utc();
+        let starts = format_rfc3339(now - time::Duration::hours(1));
+        let ends = format_rfc3339(now + time::Duration::hours(2));
+
+        for round in 0..15 {
+            let silence_id = format!("sil-race-{round}");
+            let window_id = format!("win-race-{round}");
+            sqlx::query("INSERT INTO silences (silence_id, matcher_kind, matcher_value, reason, starts_at, ends_at, created_by, created_at) VALUES ($1, 'node', 'node-a', 'test', $2, $3, 'owner', $2)")
+                .bind(&silence_id)
+                .bind(&starts)
+                .bind(&ends)
+                .execute(pool)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO maintenance_windows (window_id, scope_kind, scope_value, expected_rule_keys, reason, starts_at, ends_at, created_by, created_at) VALUES ($1, 'node', 'node-a', '[\"node.rpc_unreachable\"]', 'test', $2, $3, 'owner', $2)")
+                .bind(&window_id)
+                .bind(&starts)
+                .bind(&ends)
+                .execute(pool)
+                .await
+                .unwrap();
+
+            let b1 = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+            let s1 = tokio::spawn({
+                let state = state.clone();
+                let id = silence_id.clone();
+                let b = std::sync::Arc::clone(&b1);
+                async move {
+                    b.wait().await;
+                    cancel_silence(
+                        State(state),
+                        Path(id),
+                        mutation_headers("csrf"),
+                        Extension(session()),
+                        Extension(request_id()),
+                    )
+                    .await
+                }
+            });
+            let s2 = tokio::spawn({
+                let state = state.clone();
+                let id = silence_id.clone();
+                let b = std::sync::Arc::clone(&b1);
+                async move {
+                    b.wait().await;
+                    cancel_silence(
+                        State(state),
+                        Path(id),
+                        mutation_headers("csrf"),
+                        Extension(session()),
+                        Extension(request_id()),
+                    )
+                    .await
+                }
+            });
+            let (sr1, sr2) = tokio::join!(s1, s2);
+            let (sr1, sr2) = (sr1.unwrap(), sr2.unwrap());
+            let mut s_statuses = [sr1.status(), sr2.status()];
+            s_statuses.sort_by_key(|s| s.as_u16());
+            assert_eq!(
+                s_statuses,
+                [StatusCode::OK, StatusCode::CONFLICT],
+                "round {round}: concurrent cancel_silence must yield 200 + 409"
+            );
+            let s_audits: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM audit_events WHERE target_id = $1 AND event_kind = 'silence_cancelled'",
+            )
+            .bind(&silence_id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            assert_eq!(s_audits, 1, "round {round}: silence_cancelled audited once");
+
+            let b2 = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+            let m1 = tokio::spawn({
+                let state = state.clone();
+                let id = window_id.clone();
+                let b = std::sync::Arc::clone(&b2);
+                async move {
+                    b.wait().await;
+                    cancel_maintenance_window(
+                        State(state),
+                        Path(id),
+                        mutation_headers("csrf"),
+                        Extension(session()),
+                        Extension(request_id()),
+                    )
+                    .await
+                }
+            });
+            let m2 = tokio::spawn({
+                let state = state.clone();
+                let id = window_id.clone();
+                let b = std::sync::Arc::clone(&b2);
+                async move {
+                    b.wait().await;
+                    cancel_maintenance_window(
+                        State(state),
+                        Path(id),
+                        mutation_headers("csrf"),
+                        Extension(session()),
+                        Extension(request_id()),
+                    )
+                    .await
+                }
+            });
+            let (mr1, mr2) = tokio::join!(m1, m2);
+            let (mr1, mr2) = (mr1.unwrap(), mr2.unwrap());
+            let mut m_statuses = [mr1.status(), mr2.status()];
+            m_statuses.sort_by_key(|s| s.as_u16());
+            assert_eq!(
+                m_statuses,
+                [StatusCode::OK, StatusCode::CONFLICT],
+                "round {round}: concurrent cancel_maintenance_window must yield 200 + 409"
+            );
+            let m_audits: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM audit_events WHERE target_id = $1 AND event_kind = 'maintenance_cancelled'",
+            )
+            .bind(&window_id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            assert_eq!(
+                m_audits, 1,
+                "round {round}: maintenance_cancelled audited once"
+            );
+        }
     }
 }

@@ -118,6 +118,19 @@ pub async fn refresh_all_with_channels_in_timezone(
     channels: &crate::config::NotificationChannels,
     timezone: &str,
 ) -> Result<RefreshSummary, ValidatorError> {
+    refresh_all_fenced(db, provider, channels, timezone, None).await
+}
+
+/// Refresh all Validators with optional per-Validator write fences so the
+/// background refresh loop serializes Validator alert evaluation against
+/// `alerts::sweep`.
+pub(crate) async fn refresh_all_fenced(
+    db: &ServerDatabase,
+    provider: &dyn ValidatorProvider,
+    channels: &crate::config::NotificationChannels,
+    timezone: &str,
+    validators_fence: Option<&crate::http::write_fence::KeyedFence>,
+) -> Result<RefreshSummary, ValidatorError> {
     timezone
         .parse::<Tz>()
         .map_err(|_| ValidatorError::InvalidTimezone(timezone.to_owned()))?;
@@ -148,6 +161,14 @@ pub async fn refresh_all_with_channels_in_timezone(
     let mut summary = RefreshSummary {
         attempted: provider_results.len(),
         ..RefreshSummary::default()
+    };
+    let _validator_fences = match validators_fence {
+        Some(fence) => Some(
+            fence
+                .hold_all(provider_results.iter().map(|(id, ..)| id.clone()))
+                .await,
+        ),
+        None => None,
     };
     let mut tx = crate::database::begin(db.pool()).await?;
     for (validator_id, network_key, validator_node_id, result) in provider_results {
@@ -2072,5 +2093,114 @@ mod tests {
         assert_eq!(insight.rank_outcome.as_deref(), Some("success"));
         assert_eq!(insight.rank, Some(4));
         assert_eq!(insight.rank_cohort_size, Some(10));
+    }
+
+    #[tokio::test]
+    async fn refresh_all_fenced_waits_for_validator_fence_and_serializes_with_alerts_sweep() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = crate::test_support::test_database_in(dir.path()).await;
+        let pepper_path = dir.path().join("pepper");
+        crate::secrets::create_pepper_file(&pepper_path).unwrap();
+        let auth = crate::auth::AuthConfig::development(
+            crate::secrets::load_pepper_file(&pepper_path).unwrap(),
+            "http://127.0.0.1:8080".to_owned(),
+        );
+        let state = crate::http::AppState::new(database, None, auth);
+        sqlx::query("INSERT INTO users (user_id, username, role, password_hash, created_at, updated_at) VALUES ('owner', 'owner', 'owner', 'hash', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')")
+            .execute(state.db().pool())
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO networks (network_key, display_name, genesis_hash, chain_id, p2p_network_id, address_hrp, created_at, updated_at) VALUES ('platon-mainnet', 'PlatON Mainnet', '0x' || '01' || '00000000000000000000000000000000000000000000000000000000000000', 210425, 1, 'lat', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')")
+            .execute(state.db().pool())
+            .await
+            .unwrap();
+        let (validator, _) =
+            create_validator(state.db(), "platon-mainnet", "0xtarget", None, "owner")
+                .await
+                .unwrap();
+
+        let provider = std::sync::Arc::new(FakeProvider {
+            results: std::sync::Mutex::new(
+                (0..9)
+                    .map(|_| {
+                        ValidatorProviderResult::Success(Box::new(ValidatorObservation {
+                            stake_amount: Some("10".to_owned()),
+                            ..ValidatorObservation::default()
+                        }))
+                    })
+                    .collect(),
+            ),
+            rankings: std::sync::Mutex::new(
+                (0..9)
+                    .map(|_| ranking_with(5, &[("0xtarget", 1)]))
+                    .collect(),
+            ),
+            ..FakeProvider::default()
+        });
+
+        // Verify refresh_all_fenced blocks while the validator fence is held.
+        let held = state
+            .write_fences()
+            .validators
+            .hold(&validator.validator_id)
+            .await;
+        let mut refresh_handle = tokio::spawn({
+            let state = state.clone();
+            let provider = std::sync::Arc::clone(&provider);
+            async move {
+                refresh_all_fenced(
+                    state.db(),
+                    &*provider,
+                    state.channels(),
+                    "UTC",
+                    Some(&state.write_fences().validators),
+                )
+                .await
+            }
+        });
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(80), &mut refresh_handle)
+                .await
+                .is_err(),
+            "refresh_all_fenced must wait for the validator write fence"
+        );
+        drop(held);
+        tokio::time::timeout(std::time::Duration::from_secs(5), refresh_handle)
+            .await
+            .expect("refresh_all_fenced finishes after fence release")
+            .unwrap()
+            .unwrap();
+
+        // Concurrent refresh_all_fenced and alerts::sweep serialize cleanly.
+        for _ in 0..8 {
+            let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+            let refresh_task = tokio::spawn({
+                let state = state.clone();
+                let provider = std::sync::Arc::clone(&provider);
+                let b = std::sync::Arc::clone(&barrier);
+                async move {
+                    b.wait().await;
+                    refresh_all_fenced(
+                        state.db(),
+                        &*provider,
+                        state.channels(),
+                        "UTC",
+                        Some(&state.write_fences().validators),
+                    )
+                    .await
+                }
+            });
+            let sweep_task = tokio::spawn({
+                let state = state.clone();
+                let b = std::sync::Arc::clone(&barrier);
+                async move {
+                    b.wait().await;
+                    crate::alerts::sweep(&state).await
+                }
+            });
+            let (r, s) = tokio::join!(refresh_task, sweep_task);
+            r.unwrap().unwrap();
+            s.unwrap().unwrap();
+        }
     }
 }

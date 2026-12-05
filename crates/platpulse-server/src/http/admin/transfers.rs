@@ -122,25 +122,27 @@ async fn materialize_expired_node_transfers(
     .fetch_all(&mut **tx)
     .await?;
     for (transfer_id,) in expired {
-        sqlx::query(
+        let updated = sqlx::query(
             "UPDATE node_transfers SET status='expired', updated_at=$1 WHERE transfer_id=$2 AND status='pending'",
         )
         .bind(now_text)
         .bind(&transfer_id)
         .execute(&mut **tx)
         .await?;
-        crate::auth::insert_audit_event(
-            &mut **tx,
-            None,
-            "node_transfer_expired",
-            "node",
-            node_id,
-            Some(&serde_json::json!({
-                "transfer_id": transfer_id,
-                "expired_at": now_text,
-            })),
-        )
-        .await?;
+        if updated.rows_affected() > 0 {
+            crate::auth::insert_audit_event(
+                &mut **tx,
+                None,
+                "node_transfer_expired",
+                "node",
+                node_id,
+                Some(&serde_json::json!({
+                    "transfer_id": transfer_id,
+                    "expired_at": now_text,
+                })),
+            )
+            .await?;
+        }
     }
     Ok(())
 }
@@ -183,7 +185,7 @@ async fn materialize_expired_transfer(
 }
 
 /// Transfer history of one Node (newest first), with pending rows past
-/// their deadline materialized as `expired`.
+/// their deadline projected as `expired` without mutating storage.
 #[utoipa::path(
     get,
     path = "/api/admin/v1/nodes/{node_id}/transfers",
@@ -197,7 +199,7 @@ pub(super) async fn admin_node_transfers(
     Extension(_session): Extension<crate::http::AuthenticatedSession>,
     Extension(request_id): Extension<crate::http::RequestId>,
 ) -> Response {
-    let mut tx = match crate::database::begin(state.db().pool()).await {
+    let mut tx = match crate::database::begin_read(state.db().pool()).await {
         Ok(tx) => tx,
         Err(error) => return storage_failure(&state, &request_id.0, &error),
     };
@@ -207,9 +209,13 @@ pub(super) async fn admin_node_transfers(
         .await
     {
         Ok(value) => value,
-        Err(error) => return storage_failure(&state, &request_id.0, &error),
+        Err(error) => {
+            let _ = tx.rollback().await;
+            return storage_failure(&state, &request_id.0, &error);
+        }
     };
     if known.is_none() {
+        let _ = tx.rollback().await;
         return mutation_error(
             &request_id.0,
             StatusCode::NOT_FOUND,
@@ -217,23 +223,17 @@ pub(super) async fn admin_node_transfers(
             "resource not found",
         );
     }
-    let now_text = crate::auth::format_rfc3339(crate::auth::now_utc());
-    if let Err(error) = materialize_expired_node_transfers(&mut tx, &node_id, &now_text).await {
-        return storage_failure(&state, &request_id.0, &error);
-    }
     let rows = sqlx::query_as::<_, NodeTransferRow>(&format!(
         "SELECT {TRANSFER_COLUMNS} FROM node_transfers WHERE node_id=$1 ORDER BY created_at DESC"
     ))
     .bind(&node_id)
     .fetch_all(&mut *tx)
     .await;
+    let _ = tx.rollback().await;
     let rows = match rows {
         Ok(rows) => rows,
         Err(error) => return storage_failure(&state, &request_id.0, &error),
     };
-    if let Err(error) = tx.commit().await {
-        return storage_failure(&state, &request_id.0, &error);
-    }
     Json(rows.into_iter().map(node_transfer_dto).collect::<Vec<_>>()).into_response()
 }
 
@@ -495,19 +495,11 @@ pub(super) async fn admin_transfer_detail(
     Extension(_session): Extension<crate::http::AuthenticatedSession>,
     Extension(request_id): Extension<crate::http::RequestId>,
 ) -> Response {
-    let mut tx = match crate::database::begin(state.db().pool()).await {
-        Ok(tx) => tx,
-        Err(error) => return storage_failure(&state, &request_id.0, &error),
-    };
-    let now_text = crate::auth::format_rfc3339(crate::auth::now_utc());
-    if let Err(error) = materialize_expired_transfer(&mut tx, &transfer_id, &now_text).await {
-        return storage_failure(&state, &request_id.0, &error);
-    }
     let row = sqlx::query_as::<_, NodeTransferRow>(&format!(
         "SELECT {TRANSFER_COLUMNS} FROM node_transfers WHERE transfer_id=$1"
     ))
     .bind(&transfer_id)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(state.db().pool())
     .await;
     let row = match row {
         Ok(row) => row,
@@ -521,9 +513,6 @@ pub(super) async fn admin_transfer_detail(
             "resource not found",
         );
     };
-    if let Err(error) = tx.commit().await {
-        return storage_failure(&state, &request_id.0, &error);
-    }
     Json(node_transfer_dto(row)).into_response()
 }
 
@@ -568,9 +557,13 @@ pub(crate) async fn cancel_node_transfer(
         Err(error) => return storage_failure(&state, &request_id.0, &error),
     };
     let now_text = crate::auth::format_rfc3339(crate::auth::now_utc());
-    if let Err(error) = materialize_expired_transfer(&mut tx, &transfer_id, &now_text).await {
-        return storage_failure(&state, &request_id.0, &error);
-    }
+    let materialized = match materialize_expired_transfer(&mut tx, &transfer_id, &now_text).await {
+        Ok(node_id) => node_id,
+        Err(error) => {
+            let _ = tx.rollback().await;
+            return storage_failure(&state, &request_id.0, &error);
+        }
+    };
     let row = sqlx::query_as::<_, NodeTransferRow>(&format!(
         "SELECT {TRANSFER_COLUMNS} FROM node_transfers WHERE transfer_id=$1"
     ))
@@ -579,9 +572,13 @@ pub(crate) async fn cancel_node_transfer(
     .await;
     let row = match row {
         Ok(row) => row,
-        Err(error) => return storage_failure(&state, &request_id.0, &error),
+        Err(error) => {
+            let _ = tx.rollback().await;
+            return storage_failure(&state, &request_id.0, &error);
+        }
     };
     let Some(row) = row else {
+        let _ = tx.rollback().await;
         return mutation_error(
             &request_id.0,
             StatusCode::NOT_FOUND,
@@ -590,6 +587,13 @@ pub(crate) async fn cancel_node_transfer(
         );
     };
     if row.status != "pending" {
+        if materialized.is_some() {
+            if let Err(error) = tx.commit().await {
+                return storage_failure(&state, &request_id.0, &error);
+            }
+        } else {
+            let _ = tx.rollback().await;
+        }
         return mutation_error(
             &request_id.0,
             StatusCode::CONFLICT,
@@ -914,7 +918,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn transfer_list_materializes_expired_pending_and_detail_carries_state() {
+    async fn transfer_list_and_detail_project_expired_without_mutating_and_post_materializes_once()
+    {
         let (_dir, state) = transfer_state().await;
         sqlx::query(
             "INSERT INTO node_transfers (transfer_id, node_id, source_agent_id, target_agent_id, status, created_at, expires_at, updated_at) VALUES ('transfer-stale-1', 'node-transfer-test', 'agent-source', 'agent-target', 'pending', '2026-01-01T00:00:00Z', '2026-01-02T00:00:00Z', '2026-01-01T00:00:00Z')",
@@ -935,21 +940,39 @@ mod tests {
                 .unwrap();
         assert_eq!(value.as_array().unwrap().len(), 1);
         assert_eq!(value[0]["status"], "expired");
-        // The expiry was materialized (row + Audit) exactly once.
+
+        let transfer_detail = admin_transfer_detail(
+            State(state.clone()),
+            Path("transfer-stale-1".to_owned()),
+            Extension(transfer_session()),
+            Extension(request_id()),
+        )
+        .await;
+        assert_eq!(transfer_detail.status(), StatusCode::OK);
+        let detail_value: Value = serde_json::from_slice(
+            &to_bytes(transfer_detail.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(detail_value["status"], "expired");
+
+        // GET paths never mutate the stored row or write Audit rows.
         let status: String = sqlx::query_scalar(
             "SELECT status FROM node_transfers WHERE transfer_id='transfer-stale-1'",
         )
         .fetch_one(state.db().pool())
         .await
         .unwrap();
-        assert_eq!(status, "expired");
+        assert_eq!(status, "pending");
         let audits: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM audit_events WHERE event_kind='node_transfer_expired'",
         )
         .fetch_one(state.db().pool())
         .await
         .unwrap();
-        assert_eq!(audits, 1);
+        assert_eq!(audits, 0);
+
         // The list route 404s for unknown Nodes without leaking.
         let missing = admin_node_transfers(
             State(state.clone()),
@@ -973,5 +996,30 @@ mod tests {
                 .unwrap();
         assert_eq!(value["transfer"]["transfer_id"], "transfer-stale-1");
         assert_eq!(value["transfer"]["status"], "expired");
+
+        // A POST mutation materializes the expired row and records Audit once.
+        let cancel_expired = cancel_node_transfer(
+            State(state.clone()),
+            Path("transfer-stale-1".to_owned()),
+            mutation_headers("csrf"),
+            Extension(transfer_session()),
+            Extension(request_id()),
+        )
+        .await;
+        assert_eq!(cancel_expired.status(), StatusCode::CONFLICT);
+        let status: String = sqlx::query_scalar(
+            "SELECT status FROM node_transfers WHERE transfer_id='transfer-stale-1'",
+        )
+        .fetch_one(state.db().pool())
+        .await
+        .unwrap();
+        assert_eq!(status, "expired");
+        let audits: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_events WHERE event_kind='node_transfer_expired'",
+        )
+        .fetch_one(state.db().pool())
+        .await
+        .unwrap();
+        assert_eq!(audits, 1);
     }
 }

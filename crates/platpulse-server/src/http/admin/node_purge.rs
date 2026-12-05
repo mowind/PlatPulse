@@ -236,8 +236,11 @@ pub(crate) async fn purge_node(
     // A Report admitting this Node reads its purge tombstone before it
     // upserts the projection; holding the Node fence keeps a Purge from
     // committing between those two steps and the Report rebuilding the Node
-    // it has just deleted (issue #280).
+    // it has just deleted (issue #280). Holding the shared side of SWEEP_GATE
+    // keeps retention sweeps from locking the series-state and raw tables in
+    // opposite order on PostgreSQL.
     let _node_fence = state.write_fences().nodes.hold(&node_id).await;
+    let _sweep_off = crate::retention::hold_sweep_off().await;
     match crate::node_purge::execute(state.db().pool(), &node_id, &principal.0.user_id).await {
         Ok(Some(outcome)) => {
             // A purge is a collection change for both namespaces. The Admin
@@ -270,5 +273,115 @@ pub(crate) async fn purge_node(
             "resource not found",
         ),
         Err(error) => storage_failure(&state, &request_id.0, &error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::http::admin::test_helpers::*;
+
+    #[tokio::test]
+    async fn concurrent_purge_node_and_retention_sweep_do_not_deadlock() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let database = crate::test_support::test_database_in(dir.path()).await;
+        let pepper_path = dir.path().join("pepper");
+        crate::secrets::create_pepper_file(&pepper_path).unwrap();
+        let auth = crate::auth::AuthConfig::development(
+            crate::secrets::load_pepper_file(&pepper_path).unwrap(),
+            "http://127.0.0.1:8080".to_owned(),
+        );
+        let state = AppState::new(database, None, auth);
+        let pool = state.db().pool();
+        let fixed = "2026-01-01T00:00:00Z";
+        let old = "2020-01-01T00:00:00Z";
+
+        sqlx::query("INSERT INTO users (user_id, username, role, password_hash, created_at, updated_at) VALUES ('owner', 'owner', 'owner', 'hash', $1, $1)")
+            .bind(fixed)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO networks (network_key, display_name, genesis_hash, chain_id, p2p_network_id, address_hrp, created_at, updated_at) VALUES ('mainnet', 'Main', '0xgenesis', 1, 1, 'lat', $1, $1)")
+            .bind(fixed)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO agents (agent_id, agent_epoch, created_at, updated_at) VALUES ('agent-purge-race', 1, $1, $1)")
+            .bind(fixed)
+            .execute(pool)
+            .await
+            .unwrap();
+
+        let node_count = 8;
+        for idx in 0..node_count {
+            let node_id = format!("node-purge-race-{idx}");
+            sqlx::query("INSERT INTO nodes (node_id, agent_id, network_key, rpc_endpoint, lifecycle, visibility, inventory_revision, first_seen_at, updated_at) VALUES ($1, 'agent-purge-race', 'mainnet', 'ws://127.0.0.1:1', 'active', 'private', 1, $2, $2)")
+                .bind(&node_id)
+                .bind(fixed)
+                .execute(pool)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO node_metric_samples (node_id, metric, source_observed_at, observed_at, received_at, value) VALUES ($1, 'process_cpu_percent', $2, $2, $2, 10.0)")
+                .bind(&node_id)
+                .bind(old)
+                .execute(pool)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO node_metric_series_state (node_id, metric, first_observed_at, last_observed_at, last_received_at, observation_count, updated_at) VALUES ($1, 'process_cpu_percent', $2, $2, $2, 1, $2)")
+                .bind(&node_id)
+                .bind(old)
+                .execute(pool)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO node_state_observations (node_id, component, observed_at, received_at, entry_kind, collection_state, value_source) VALUES ($1, 'sync', $2, $2, 'change', 'ok', 'current')")
+                .bind(&node_id)
+                .bind(old)
+                .execute(pool)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO node_state_series_state (node_id, component, first_observed_at, last_observed_at, last_received_at, last_collection_state, last_value_source, last_delivery_at, entry_count, change_count, updated_at) VALUES ($1, 'sync', $2, $2, $2, 'ok', 'current', $2, 1, 1, $2)")
+                .bind(&node_id)
+                .bind(old)
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+        crate::retention::ensure_seeded(pool).await.unwrap();
+
+        let sweep_task = tokio::spawn({
+            let state = state.clone();
+            async move {
+                let mut cursor = 0;
+                for _ in 0..8 {
+                    let _ = crate::retention::sweep(&state, &mut cursor).await;
+                    tokio::task::yield_now().await;
+                }
+            }
+        });
+
+        let mut purge_tasks = Vec::new();
+        for idx in 0..node_count {
+            let state = state.clone();
+            purge_tasks.push(tokio::spawn(async move {
+                let node_id = format!("node-purge-race-{idx}");
+                let body =
+                    serde_json::to_vec(&serde_json::json!({ "confirmNodeId": node_id })).unwrap();
+                let response = purge_node(
+                    State(state),
+                    Path(node_id),
+                    mutation_headers("csrf"),
+                    Extension(lifecycle_session()),
+                    Extension(request_id()),
+                    axum::body::Bytes::from(body),
+                )
+                .await;
+                assert_eq!(response.status(), StatusCode::OK);
+            }));
+        }
+
+        sweep_task.await.unwrap();
+        for task in purge_tasks {
+            task.await.unwrap();
+        }
     }
 }

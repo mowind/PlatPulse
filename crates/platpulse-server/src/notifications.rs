@@ -436,35 +436,43 @@ pub async fn rearm_delivery(
     delivery_id: &str,
     now: OffsetDateTime,
 ) -> Result<DeliveryRow, RetryError> {
-    let current: Option<String> =
-        sqlx::query_scalar("SELECT state FROM notification_deliveries WHERE delivery_id = $1")
-            .bind(delivery_id)
-            .fetch_optional(&mut *executor)
-            .await
-            .map_err(RetryError::Database)?;
-    let Some(state) = current else {
-        return Err(RetryError::NotFound);
-    };
-    if matches!(state.as_str(), "pending" | "in_flight") {
-        return Err(RetryError::AlreadyQueued);
-    }
-    if !matches!(state.as_str(), "retry_scheduled" | "failed" | "dead_letter") {
-        return Err(RetryError::NotRetryable { state });
-    }
     let updated_at = format_rfc3339(now);
-    sqlx::query(
-        "UPDATE notification_deliveries SET state = 'pending', next_attempt_at = NULL, updated_at = $1 WHERE delivery_id = $2 AND state = $3",
-    )
-    .bind(&updated_at)
-    .bind(delivery_id)
-    .bind(&state)
-    .execute(&mut *executor)
-    .await
-    .map_err(RetryError::Database)?;
-    load_delivery(executor, delivery_id)
+    for attempt in 0..2 {
+        let current: Option<String> =
+            sqlx::query_scalar("SELECT state FROM notification_deliveries WHERE delivery_id = $1")
+                .bind(delivery_id)
+                .fetch_optional(&mut *executor)
+                .await
+                .map_err(RetryError::Database)?;
+        let Some(state) = current else {
+            return Err(RetryError::NotFound);
+        };
+        if matches!(state.as_str(), "pending" | "in_flight") {
+            return Err(RetryError::AlreadyQueued);
+        }
+        if !matches!(state.as_str(), "retry_scheduled" | "failed" | "dead_letter") {
+            return Err(RetryError::NotRetryable { state });
+        }
+        let updated = sqlx::query(
+            "UPDATE notification_deliveries SET state = 'pending', next_attempt_at = NULL, updated_at = $1 WHERE delivery_id = $2 AND state = $3",
+        )
+        .bind(&updated_at)
+        .bind(delivery_id)
+        .bind(&state)
+        .execute(&mut *executor)
         .await
-        .map_err(RetryError::Database)?
-        .ok_or(RetryError::NotFound)
+        .map_err(RetryError::Database)?;
+        if updated.rows_affected() > 0 {
+            return load_delivery(executor, delivery_id)
+                .await
+                .map_err(RetryError::Database)?
+                .ok_or(RetryError::NotFound);
+        }
+        if attempt == 1 {
+            return Err(RetryError::AlreadyQueued);
+        }
+    }
+    unreachable!("loop returns within two attempts")
 }
 
 pub async fn load_delivery(
@@ -1010,7 +1018,7 @@ async fn replay_recorded_test_request(
     fingerprint: &str,
     now: OffsetDateTime,
 ) -> Result<TestSendOutcome, TestSendError> {
-    let mut tx = crate::database::begin(state.db().pool())
+    let mut tx = crate::database::begin_read(state.db().pool())
         .await
         .map_err(TestSendError::Database)?;
     let existing = load_notification_request(&mut tx, request_id, now)
@@ -1026,7 +1034,7 @@ async fn replay_recorded_test_request(
         .map_err(TestSendError::Database)?
         .ok_or(TestSendError::MissingRecord)?;
     let event_id = existing.event_id.ok_or(TestSendError::MissingRecord)?;
-    tx.commit().await.map_err(TestSendError::Database)?;
+    let _ = tx.rollback().await;
     Ok(TestSendOutcome {
         event_id,
         delivery,

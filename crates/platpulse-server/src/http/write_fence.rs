@@ -21,8 +21,9 @@
 //! Node fences in ascending Node ID order ([`KeyedFence::hold_all`]), then
 //! the retention sweep gate. No fence is ever awaited while its holder keeps a
 //! database connection or transaction open (the SQLite pool has exactly one),
-//! so a short lookup that returns its connection before the fence is fine. A
-//! notification-channel fence is never held together with another fence.
+//! so a short lookup that returns its connection before the fence is fine. The
+//! Validator, notification-channel, and Owner-guard fences are never held
+//! together with another fence.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, Weak};
@@ -93,6 +94,12 @@ pub(crate) struct WriteFences {
     /// cooldown read and the ledger row that starts the next cooldown commit
     /// together (issue #280).
     pub(crate) notification_channels: KeyedFence,
+    /// One Validator evaluation/refresh per Validator at a time, so an alert
+    /// sweep and a Provider refresh cannot interleave on the same Validator.
+    pub(crate) validators: KeyedFence,
+    /// Serializes Owner role/status mutations so concurrent demote or disable
+    /// requests cannot both pass the final-Owner guard on the same snapshot.
+    pub(crate) access_owners: AsyncMutex<()>,
 }
 
 impl WriteFences {

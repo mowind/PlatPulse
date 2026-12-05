@@ -353,6 +353,34 @@ pub struct RecoveredAgent {
     pub credential: String,
 }
 
+/// Check whether an unconsumed token row is missing or already revoked.
+async fn token_is_missing_or_revoked(
+    tx: &mut sqlx::AnyConnection,
+    sql: &str,
+    token_id: &str,
+) -> Result<bool, sqlx::Error> {
+    let revoked_at: Option<Option<String>> = sqlx::query_scalar(sql)
+        .bind(token_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    Ok(!matches!(revoked_at, Some(None)))
+}
+
+/// Look up the Agent identity bound to a Recovery Token so callers can
+/// acquire that Agent's write fence before opening the recovery transaction.
+pub(crate) async fn recovery_token_agent_id(
+    db: &ServerDatabase,
+    token: &str,
+) -> Result<Option<String>, sqlx::Error> {
+    let Some((token_id, _)) = split_kind_token(token, RECOVERY_TOKEN_PREFIX) else {
+        return Ok(None);
+    };
+    sqlx::query_scalar("SELECT agent_id FROM recovery_tokens WHERE token_id = $1")
+        .bind(token_id)
+        .fetch_optional(db.pool())
+        .await
+}
+
 /// Exchange a single-use Recovery Token for an Epoch advance and a fresh
 /// credential on the SAME Agent identity (design §4.3: Recovery rotates the
 /// credential and advances the Agent Epoch without creating a duplicate
@@ -407,12 +435,17 @@ pub async fn recover(
     };
     let new_epoch = epoch + 1;
     let now_text = format_rfc3339(now);
-    sqlx::query("UPDATE agents SET agent_epoch = $1, updated_at = $2 WHERE agent_id = $3")
-        .bind(new_epoch)
-        .bind(&now_text)
-        .bind(&row.agent_id)
-        .execute(&mut *transaction)
-        .await?;
+    let agent_updated = sqlx::query(
+        "UPDATE agents SET agent_epoch = $1, updated_at = $2 WHERE agent_id = $3 AND deleted_at IS NULL",
+    )
+    .bind(new_epoch)
+    .bind(&now_text)
+    .bind(&row.agent_id)
+    .execute(&mut *transaction)
+    .await?;
+    if agent_updated.rows_affected() == 0 {
+        return Err(RecoveryError::AgentNotFound);
+    }
 
     // Recovery means the credential was lost or compromised: every still
     // valid credential is revoked and one fresh credential is issued.
@@ -438,14 +471,26 @@ pub async fn recover(
     .await?;
 
     let consumed = sqlx::query(
-        "UPDATE recovery_tokens SET consumed_at = $1 WHERE token_id = $2 AND consumed_at IS NULL",
+        "UPDATE recovery_tokens SET consumed_at = $1 WHERE token_id = $2 AND consumed_at IS NULL AND revoked_at IS NULL",
     )
     .bind(&now_text)
     .bind(token_id)
     .execute(&mut *transaction)
     .await?;
     if consumed.rows_affected() == 0 {
-        return Err(RecoveryError::Consumed);
+        return Err(
+            if token_is_missing_or_revoked(
+                &mut transaction,
+                "SELECT revoked_at FROM recovery_tokens WHERE token_id = $1",
+                token_id,
+            )
+            .await?
+            {
+                RecoveryError::Invalid
+            } else {
+                RecoveryError::Consumed
+            },
+        );
     }
 
     let after = serde_json::json!({
@@ -555,7 +600,7 @@ pub async fn enroll(
     .await?;
 
     let consumed = sqlx::query(
-        "UPDATE enrollment_tokens SET consumed_at = $1, consumed_agent_id = $2 WHERE token_id = $3 AND consumed_at IS NULL",
+        "UPDATE enrollment_tokens SET consumed_at = $1, consumed_agent_id = $2 WHERE token_id = $3 AND consumed_at IS NULL AND revoked_at IS NULL",
     )
     .bind(&now_text)
     .bind(&agent_id)
@@ -563,7 +608,19 @@ pub async fn enroll(
     .execute(&mut *transaction)
     .await?;
     if consumed.rows_affected() == 0 {
-        return Err(EnrollmentError::Consumed);
+        return Err(
+            if token_is_missing_or_revoked(
+                &mut transaction,
+                "SELECT revoked_at FROM enrollment_tokens WHERE token_id = $1",
+                token_id,
+            )
+            .await?
+            {
+                EnrollmentError::Invalid
+            } else {
+                EnrollmentError::Consumed
+            },
+        );
     }
 
     let after = serde_json::json!({ "agent_id": agent_id, "agent_epoch": agent_epoch });
@@ -1893,5 +1950,102 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(count, 1);
+    }
+
+    #[tokio::test]
+    async fn concurrent_enroll_or_revoke_never_admits_twice_or_consumes_revoked_token() {
+        let dir = tempdir().unwrap();
+        let db = std::sync::Arc::new(test_db(dir.path()).await);
+        let pepper = std::sync::Arc::new(test_pepper(dir.path()));
+
+        for round in 0..10 {
+            let record =
+                create_enrollment_token(&db, &pepper, None, ENROLLMENT_TOKEN_DEFAULT_LIFETIME)
+                    .await
+                    .unwrap();
+            let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+            let e1 = tokio::spawn({
+                let db = std::sync::Arc::clone(&db);
+                let pepper = std::sync::Arc::clone(&pepper);
+                let token = record.token.clone();
+                let b = std::sync::Arc::clone(&barrier);
+                async move {
+                    b.wait().await;
+                    enroll(&db, &pepper, &token).await
+                }
+            });
+            let e2 = tokio::spawn({
+                let db = std::sync::Arc::clone(&db);
+                let pepper = std::sync::Arc::clone(&pepper);
+                let token = record.token.clone();
+                let b = std::sync::Arc::clone(&barrier);
+                async move {
+                    b.wait().await;
+                    enroll(&db, &pepper, &token).await
+                }
+            });
+            let (r1, r2) = tokio::join!(e1, e2);
+            let (r1, r2) = (r1.unwrap(), r2.unwrap());
+            assert!(
+                (r1.is_ok() && r2 == Err(EnrollmentError::Consumed))
+                    || (r2.is_ok() && r1 == Err(EnrollmentError::Consumed)),
+                "round {round}: expected one Ok and one Consumed, got ({r1:?}, {r2:?})"
+            );
+        }
+
+        let total_agents: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM agents")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(total_agents, 10);
+
+        // A revoked enrollment token is rejected as Invalid even if updated
+        // directly before consumption.
+        let revoked_enroll =
+            create_enrollment_token(&db, &pepper, None, ENROLLMENT_TOKEN_DEFAULT_LIFETIME)
+                .await
+                .unwrap();
+        sqlx::query(
+            "UPDATE enrollment_tokens SET revoked_at = '2026-01-01T00:00:00Z' WHERE token_id = $1",
+        )
+        .bind(&revoked_enroll.token_id)
+        .execute(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            enroll(&db, &pepper, &revoked_enroll.token).await,
+            Err(EnrollmentError::Invalid)
+        );
+
+        let enrolled = enroll(
+            &db,
+            &pepper,
+            &create_enrollment_token(&db, &pepper, None, ENROLLMENT_TOKEN_DEFAULT_LIFETIME)
+                .await
+                .unwrap()
+                .token,
+        )
+        .await
+        .unwrap();
+        let revoked_recover = create_recovery_token(
+            &db,
+            &pepper,
+            None,
+            &enrolled.agent_id,
+            RECOVERY_TOKEN_DEFAULT_LIFETIME,
+        )
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE recovery_tokens SET revoked_at = '2026-01-01T00:00:00Z' WHERE token_id = $1",
+        )
+        .bind(&revoked_recover.token_id)
+        .execute(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            recover(&db, &pepper, &revoked_recover.token).await,
+            Err(RecoveryError::Invalid)
+        );
     }
 }

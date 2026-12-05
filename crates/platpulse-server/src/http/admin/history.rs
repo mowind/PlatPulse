@@ -1323,18 +1323,19 @@ pub(super) async fn admin_agent_storage_mounts(
     // one side only and a merged list longer than the limit the answer states.
     // They are merged by the path the Agent reported, never by an identity the
     // Server would have to invent.
-    let mut snapshot = match crate::database::begin(state.db().pool()).await {
+    let mut snapshot = match crate::database::begin_read(state.db().pool()).await {
         Ok(snapshot) => snapshot,
         Err(error) => return storage_failure(&state, &request_id.0, &error),
     };
     let coverage = match crate::metric_history::load_mount_coverage(&mut snapshot, &agent_id).await
     {
         Ok(coverage) => coverage,
-        Err(error) => return storage_failure(&state, &request_id.0, &error),
+        Err(error) => {
+            let _ = snapshot.rollback().await;
+            return storage_failure(&state, &request_id.0, &error);
+        }
     };
-    if let Err(error) = snapshot.commit().await {
-        return storage_failure(&state, &request_id.0, &error);
-    }
+    let _ = snapshot.rollback().await;
     // Every Host series is written from the one observation the Agent collected
     // for its Host, so the Agent has one cadence and it is measured once instead
     // of once per mount.

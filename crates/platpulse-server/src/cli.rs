@@ -1520,11 +1520,12 @@ pub async fn run_serve(config: &ServerConfig) -> Result<(), Box<dyn std::error::
                     if !provider_configured {
                         continue;
                     }
-                    match crate::validator::refresh_all_with_channels_in_timezone(
+                    match crate::validator::refresh_all_fenced(
                         provider_state.db(),
                         &*provider_state.validator_provider(),
                         provider_state.channels(),
                         &timezone,
+                        Some(&provider_state.write_fences().validators),
                     )
                     .await
                     {

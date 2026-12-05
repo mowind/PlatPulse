@@ -138,6 +138,7 @@ pub(crate) async fn admin_recovery_token(
         );
     }
     let lifetime = std::time::Duration::from_secs((lifetime_hours as u64) * 3600);
+    let _agent_fence = state.write_fences().agents.hold(&agent_id).await;
     let epoch: Option<i64> = match sqlx::query_scalar(
         "SELECT agent_epoch FROM agents WHERE agent_id = $1 AND deleted_at IS NULL",
     )
@@ -262,6 +263,7 @@ pub(crate) async fn admin_rotate_credential(
         );
     }
     let overlap = std::time::Duration::from_secs((overlap_hours as u64) * 3600);
+    let _agent_fence = state.write_fences().agents.hold(&agent_id).await;
     match crate::enrollment::rotate_agent_credential(
         state.db(),
         &state.auth().pepper,
@@ -333,6 +335,7 @@ pub(crate) async fn admin_revoke_credential(
     if let Some(response) = mutation_guard(&headers, &principal, state.auth(), &request_id, false) {
         return response;
     }
+    let _agent_fence = state.write_fences().agents.hold(&agent_id).await;
     match crate::enrollment::revoke_agent_credential(
         state.db(),
         Some(&principal.0.user_id),
@@ -738,6 +741,149 @@ mod tests {
             serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
                 .unwrap();
         assert_eq!(value["error"]["code"], "unavailable", "{value}");
+    }
+
+    #[tokio::test]
+    async fn concurrent_rotate_and_recover_with_remove_agent_never_leaves_unrevoked_credential() {
+        let (_dir, state) = lifecycle_state().await;
+        let pool = state.db().pool();
+
+        for round in 0..20 {
+            let rotate_agent = format!("agent-rot-race-{round}");
+            let recover_agent = format!("agent-rec-race-{round}");
+            for id in [&rotate_agent, &recover_agent] {
+                sqlx::query("INSERT INTO agents (agent_id, agent_epoch, created_at, updated_at) VALUES ($1, 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')")
+                    .bind(id)
+                    .execute(pool)
+                    .await
+                    .unwrap();
+            }
+            let rec_token = crate::enrollment::create_recovery_token(
+                state.db(),
+                &state.auth().pepper,
+                Some("owner"),
+                &recover_agent,
+                std::time::Duration::from_secs(3600),
+            )
+            .await
+            .unwrap();
+
+            let barrier1 = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+            let rot_fut = {
+                let state = state.clone();
+                let id = rotate_agent.clone();
+                let b = std::sync::Arc::clone(&barrier1);
+                tokio::spawn(async move {
+                    b.wait().await;
+                    admin_rotate_credential(
+                        State(state),
+                        Path(id),
+                        mutation_headers("csrf"),
+                        Extension(lifecycle_session()),
+                        Extension(request_id()),
+                        axum::body::Bytes::from_static(br#"{"overlapHours":1}"#),
+                    )
+                    .await
+                })
+            };
+            let rem1_fut = {
+                let state = state.clone();
+                let id = rotate_agent.clone();
+                let b = std::sync::Arc::clone(&barrier1);
+                tokio::spawn(async move {
+                    let body = serde_json::to_vec(&serde_json::json!({
+                        "confirmAgentId": id,
+                        "confirmedNodeIds": [],
+                    }))
+                    .unwrap();
+                    b.wait().await;
+                    remove_agent(
+                        State(state),
+                        Path(id),
+                        mutation_headers("csrf"),
+                        Extension(lifecycle_session()),
+                        Extension(request_id()),
+                        axum::body::Bytes::from(body),
+                    )
+                    .await
+                })
+            };
+            let (rot_res, rem1_res) = tokio::join!(rot_fut, rem1_fut);
+            rot_res.unwrap();
+            assert_eq!(rem1_res.unwrap().status(), StatusCode::OK);
+
+            let lingering_rot: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM agent_credentials WHERE agent_id = $1 AND revoked_at IS NULL",
+            )
+            .bind(&rotate_agent)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            assert_eq!(
+                lingering_rot, 0,
+                "round {round}: deleted agent {rotate_agent} kept an unrevoked credential after rotate race"
+            );
+
+            let barrier2 = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+            let rec_fut = {
+                let state = state.clone();
+                let token = rec_token.token.clone();
+                let b = std::sync::Arc::clone(&barrier2);
+                tokio::spawn(async move {
+                    let mut headers = HeaderMap::new();
+                    headers.insert(
+                        header::AUTHORIZATION,
+                        format!("Bearer {token}").parse().unwrap(),
+                    );
+                    let ip = crate::http::ClientIp("127.0.0.1".parse().unwrap());
+                    b.wait().await;
+                    crate::http::agent::recover_handler(
+                        State(state),
+                        headers,
+                        Extension(request_id()),
+                        Extension(ip),
+                    )
+                    .await
+                })
+            };
+            let rem2_fut = {
+                let state = state.clone();
+                let id = recover_agent.clone();
+                let b = std::sync::Arc::clone(&barrier2);
+                tokio::spawn(async move {
+                    let body = serde_json::to_vec(&serde_json::json!({
+                        "confirmAgentId": id,
+                        "confirmedNodeIds": [],
+                    }))
+                    .unwrap();
+                    b.wait().await;
+                    remove_agent(
+                        State(state),
+                        Path(id),
+                        mutation_headers("csrf"),
+                        Extension(lifecycle_session()),
+                        Extension(request_id()),
+                        axum::body::Bytes::from(body),
+                    )
+                    .await
+                })
+            };
+            let (rec_res, rem2_res) = tokio::join!(rec_fut, rem2_fut);
+            rec_res.unwrap();
+            assert_eq!(rem2_res.unwrap().status(), StatusCode::OK);
+
+            let lingering_rec: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM agent_credentials WHERE agent_id = $1 AND revoked_at IS NULL",
+            )
+            .bind(&recover_agent)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            assert_eq!(
+                lingering_rec, 0,
+                "round {round}: deleted agent {recover_agent} kept an unrevoked credential after recover race"
+            );
+        }
     }
 
     // ---- Node inventory, metadata, and Network Registry (issue #45) ----

@@ -843,34 +843,98 @@ pub(crate) async fn cancel_operation(
     };
     // The recorded plan is read with the status: cancelling a queued Operation
     // makes it terminal, so this handler - not a worker - records what that
-    // Operation did and did not release.
-    let current: Option<(String, i64, String, String)> = match sqlx::query_as(
-        "SELECT status, cancel_requested, kind, params_json FROM operations WHERE operation_id = $1",
-    )
-    .bind(&operation_id)
-    .fetch_optional(&mut *tx)
-    .await
-    {
-        Ok(current) => current,
-        Err(error) => {
-            let _ = tx.rollback().await;
-            return storage_failure(&state, &request_id.0, &error);
-        }
-    };
-    let Some((status, already, kind, params_json)) = current else {
-        let _ = tx.rollback().await;
-        return (
-            StatusCode::NOT_FOUND,
-            Json(ApiErrorBody::with_fields(
-                "operation_not_found",
-                "unknown Operation",
-                &request_id.0,
-                vec!["operationId".to_owned()],
-            )),
+    // Operation did and did not release. An atomic CAS guard (`status = $5 AND
+    // cancel_requested = 0`) ensures a concurrent worker finishing the Operation
+    // cannot be reverted back to `running`, while retrying once if a `queued`
+    // Operation transitioned to `running` before the update.
+    let mut cancelled_status: Option<&'static str> = None;
+    for attempt in 0..2 {
+        let current: Option<(String, i64, String, String)> = match sqlx::query_as(
+            "SELECT status, cancel_requested, kind, params_json FROM operations WHERE operation_id = $1",
         )
-            .into_response();
-    };
-    if !matches!(status.as_str(), "queued" | "running") || already == 1 {
+        .bind(&operation_id)
+        .fetch_optional(&mut *tx)
+        .await
+        {
+            Ok(current) => current,
+            Err(error) => {
+                let _ = tx.rollback().await;
+                return storage_failure(&state, &request_id.0, &error);
+            }
+        };
+        let Some((status, already, kind, params_json)) = current else {
+            let _ = tx.rollback().await;
+            return (
+                StatusCode::NOT_FOUND,
+                Json(ApiErrorBody::with_fields(
+                    "operation_not_found",
+                    "unknown Operation",
+                    &request_id.0,
+                    vec!["operationId".to_owned()],
+                )),
+            )
+                .into_response();
+        };
+        if !matches!(status.as_str(), "queued" | "running") || already == 1 {
+            let _ = tx.rollback().await;
+            return (
+                StatusCode::CONFLICT,
+                Json(ApiErrorBody::with_fields(
+                    "operation_not_cancellable",
+                    "only queued or running Operations can be cancelled",
+                    &request_id.0,
+                    vec!["operationId".to_owned(), "status".to_owned()],
+                )),
+            )
+                .into_response();
+        }
+        let queued = status == operations::STATUS_QUEUED;
+        let new_status = if queued {
+            operations::STATUS_CANCELLED
+        } else {
+            operations::STATUS_RUNNING
+        };
+        let finished_at = if queued { Some(&now) } else { None };
+        // A cleanup cancelled while queued is terminal before any worker sees it and
+        // it had a recorded plan of work, so the Server accounts for that plan here.
+        // Every other kind keeps its result empty: a run that never started produced
+        // no outcome, and inventing one would be read back as a result it did produce
+        // (`doctor::last_run` treats a non-null result as a diagnostic report). A
+        // running Operation keeps its result empty too (COALESCE) until its worker
+        // stops at the next safe checkpoint and records the partial release.
+        let stopped_work = if queued && kind == operations::KIND_RETENTION_RUN {
+            let params: Value = serde_json::from_str(&params_json).unwrap_or(Value::Null);
+            let result = crate::retention::queued_run_cancellation(&params);
+            serde_json::to_string(&crate::redaction::redact_json_value(&result)).ok()
+        } else {
+            None
+        };
+        let updated = match sqlx::query(
+            "UPDATE operations SET cancel_requested = 1, status = $1, result_json = COALESCE(result_json, $2), finished_at = COALESCE(finished_at, $3) WHERE operation_id = $4 AND status = $5 AND cancel_requested = 0",
+        )
+        .bind(new_status)
+        .bind(stopped_work)
+        .bind(finished_at)
+        .bind(&operation_id)
+        .bind(&status)
+        .execute(&mut *tx)
+        .await
+        {
+            Ok(updated) => updated,
+            Err(error) => {
+                let _ = tx.rollback().await;
+                return storage_failure(&state, &request_id.0, &error);
+            }
+        };
+        if updated.rows_affected() == 1 {
+            cancelled_status = Some(new_status);
+            break;
+        }
+        if !(queued && attempt == 0) {
+            break;
+        }
+    }
+    let Some(new_status) = cancelled_status else {
         let _ = tx.rollback().await;
         return (
             StatusCode::CONFLICT,
@@ -882,41 +946,7 @@ pub(crate) async fn cancel_operation(
             )),
         )
             .into_response();
-    }
-    let queued = status == operations::STATUS_QUEUED;
-    let new_status = if queued {
-        operations::STATUS_CANCELLED
-    } else {
-        operations::STATUS_RUNNING
     };
-    let finished_at = if queued { Some(&now) } else { None };
-    // A cleanup cancelled while queued is terminal before any worker sees it and
-    // it had a recorded plan of work, so the Server accounts for that plan here.
-    // Every other kind keeps its result empty: a run that never started produced
-    // no outcome, and inventing one would be read back as a result it did produce
-    // (`doctor::last_run` treats a non-null result as a diagnostic report). A
-    // running Operation keeps its result empty too (COALESCE) until its worker
-    // stops at the next safe checkpoint and records the partial release.
-    let stopped_work = if queued && kind == operations::KIND_RETENTION_RUN {
-        let params: Value = serde_json::from_str(&params_json).unwrap_or(Value::Null);
-        let result = crate::retention::queued_run_cancellation(&params);
-        serde_json::to_string(&crate::redaction::redact_json_value(&result)).ok()
-    } else {
-        None
-    };
-    if let Err(error) = sqlx::query(
-        "UPDATE operations SET cancel_requested = 1, status = $1, result_json = COALESCE(result_json, $2), finished_at = COALESCE(finished_at, $3) WHERE operation_id = $4",
-    )
-    .bind(new_status)
-    .bind(stopped_work)
-    .bind(finished_at)
-    .bind(&operation_id)
-    .execute(&mut *tx)
-    .await
-    {
-        let _ = tx.rollback().await;
-        return storage_failure(&state, &request_id.0, &error);
-    }
     let audit_event_id = match crate::auth::insert_audit_event(
         &mut *tx,
         Some(&principal.0.user_id),
@@ -1242,11 +1272,8 @@ pub(crate) async fn update_retention_policy(
     };
     // Optimistic concurrency, the Alerts convention: the exact value the
     // Operator read and previewed is the only value this write may replace.
-    if crate::retention::policy_version(&family, before_days, &before_updated_at)
-        != request.expected_policy_version
-    {
-        let _ = tx.rollback().await;
-        return (
+    let version_conflict = || {
+        (
             StatusCode::CONFLICT,
             Json(ApiErrorBody::with_fields(
                 "retention_policy_version_conflict",
@@ -1255,21 +1282,36 @@ pub(crate) async fn update_retention_policy(
                 vec!["expectedPolicyVersion".to_owned()],
             )),
         )
-            .into_response();
+            .into_response()
+    };
+    if crate::retention::policy_version(&family, before_days, &before_updated_at)
+        != request.expected_policy_version
+    {
+        let _ = tx.rollback().await;
+        return version_conflict();
     }
     let now = crate::auth::format_rfc3339(crate::auth::now_utc());
-    if let Err(error) = sqlx::query(
-        "UPDATE retention_policies SET retention_days = $1, enabled = 1, updated_at = $2, updated_by = $3 WHERE family = $4",
+    let updated = match sqlx::query(
+        "UPDATE retention_policies SET retention_days = $1, enabled = 1, updated_at = $2, updated_by = $3 WHERE family = $4 AND retention_days = $5 AND updated_at = $6",
     )
     .bind(request.retention_days)
     .bind(&now)
     .bind(&principal.0.user_id)
     .bind(&family)
+    .bind(before_days)
+    .bind(&before_updated_at)
     .execute(&mut *tx)
     .await
     {
+        Ok(updated) => updated,
+        Err(error) => {
+            let _ = tx.rollback().await;
+            return storage_failure(&state, &request_id.0, &error);
+        }
+    };
+    if updated.rows_affected() == 0 {
         let _ = tx.rollback().await;
-        return storage_failure(&state, &request_id.0, &error);
+        return version_conflict();
     }
     let audit_event_id = match crate::auth::insert_audit_event(
         &mut *tx,
@@ -4560,5 +4602,192 @@ mod tests {
         // never as passing.
         assert!(body["integrityOk"].is_null());
         assert!(body["schemaCompatible"].is_null());
+    }
+
+    #[tokio::test]
+    async fn cancel_operation_concurrent_with_finalize_never_reverts_succeeded_to_running() {
+        let (_dir, state) = test_state().await;
+        let pool = state.db().pool();
+
+        for round in 0..40 {
+            let op_id = format!("op-cancel-race-{round}");
+            let req_id = format!("req-cancel-race-{round}");
+            let now = "2026-01-01T00:00:00Z";
+            sqlx::query(
+                "INSERT INTO operations (operation_id, kind, status, progress_percent, request_id, params_json, warnings_json, errors_json, created_by_user_id, created_at, started_at) VALUES ($1, 'backup_create', 'running', 50, $2, '{}', '[]', '[]', 'owner', $3, $3)",
+            )
+            .bind(&op_id)
+            .bind(&req_id)
+            .bind(now)
+            .execute(pool)
+            .await
+            .unwrap();
+
+            let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+            let cancel_fut = {
+                let state = state.clone();
+                let op_id = op_id.clone();
+                let barrier = std::sync::Arc::clone(&barrier);
+                tokio::spawn(async move {
+                    barrier.wait().await;
+                    cancel_operation(
+                        State(state),
+                        Path(op_id),
+                        mutation_headers(),
+                        Extension(session()),
+                        Extension(request_id()),
+                    )
+                    .await
+                })
+            };
+            let finalize_fut = {
+                let state = state.clone();
+                let op_id = op_id.clone();
+                let barrier = std::sync::Arc::clone(&barrier);
+                tokio::spawn(async move {
+                    barrier.wait().await;
+                    crate::operations::finalize(
+                        &state,
+                        &op_id,
+                        crate::operations::STATUS_SUCCEEDED,
+                        Some(&json!({ "ok": true })),
+                        &[],
+                    )
+                    .await
+                    .unwrap();
+                })
+            };
+
+            let (cancel_res, finalize_res) = tokio::join!(cancel_fut, finalize_fut);
+            let cancel_response = cancel_res.unwrap();
+            finalize_res.unwrap();
+
+            let (db_status, cancel_requested): (String, i64) = sqlx::query_as(
+                "SELECT status, cancel_requested FROM operations WHERE operation_id = $1",
+            )
+            .bind(&op_id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+
+            assert_eq!(
+                db_status,
+                crate::operations::STATUS_SUCCEEDED,
+                "round {round}: cancel_operation must never overwrite 'succeeded' back to 'running' (cancel status={}, cancel_requested={cancel_requested})",
+                cancel_response.status()
+            );
+            assert!(
+                matches!(
+                    cancel_response.status(),
+                    StatusCode::OK | StatusCode::CONFLICT
+                ),
+                "unexpected cancel status: {}",
+                cancel_response.status()
+            );
+            let cancel_audits: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM audit_events WHERE target_id = $1 AND event_kind = 'operation_cancelled'",
+            )
+            .bind(&op_id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            if cancel_response.status() == StatusCode::CONFLICT {
+                assert_eq!(cancel_audits, 0);
+                assert_eq!(cancel_requested, 0);
+            } else {
+                assert_eq!(cancel_audits, 1);
+                assert_eq!(cancel_requested, 1);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_update_retention_policy_enforces_cas() {
+        let (_dir, state) = test_state().await;
+        let pool = state.db().pool();
+
+        for round in 0..15 {
+            let overview_res = retention_overview(
+                State(state.clone()),
+                Extension(session()),
+                Extension(request_id()),
+            )
+            .await;
+            let overview = body_json(overview_res).await;
+            let expected_version = overview["policies"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|p| p["family"] == "peer_presence_interval")
+                .unwrap()["policyVersion"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+
+            let days_a = 15 + round;
+            let days_b = 45 + round;
+            let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+            let t1 = tokio::spawn({
+                let state = state.clone();
+                let ver = expected_version.clone();
+                let b = std::sync::Arc::clone(&barrier);
+                async move {
+                    b.wait().await;
+                    update_retention_policy(
+                        State(state),
+                        Path("peer_presence_interval".to_owned()),
+                        mutation_headers(),
+                        Extension(session()),
+                        Extension(request_id()),
+                        Json(RetentionPolicyUpdateRequest {
+                            retention_days: days_a,
+                            expected_policy_version: ver,
+                        }),
+                    )
+                    .await
+                }
+            });
+            let t2 = tokio::spawn({
+                let state = state.clone();
+                let ver = expected_version;
+                let b = std::sync::Arc::clone(&barrier);
+                async move {
+                    b.wait().await;
+                    update_retention_policy(
+                        State(state),
+                        Path("peer_presence_interval".to_owned()),
+                        mutation_headers(),
+                        Extension(session()),
+                        Extension(request_id()),
+                        Json(RetentionPolicyUpdateRequest {
+                            retention_days: days_b,
+                            expected_policy_version: ver,
+                        }),
+                    )
+                    .await
+                }
+            });
+            let (r1, r2) = tokio::join!(t1, t2);
+            let (r1, r2) = (r1.unwrap(), r2.unwrap());
+            let mut statuses = [r1.status(), r2.status()];
+            statuses.sort_by_key(|s| s.as_u16());
+            assert_eq!(
+                statuses,
+                [StatusCode::OK, StatusCode::CONFLICT],
+                "round {round}: concurrent update_retention_policy must yield 200 + 409"
+            );
+
+            let audits: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM audit_events WHERE event_kind = 'retention_policy_updated' AND target_id = 'peer_presence_interval'",
+            )
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            assert_eq!(
+                audits,
+                round + 1,
+                "round {round}: only winning policy update may write audit"
+            );
+        }
     }
 }

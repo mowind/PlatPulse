@@ -238,6 +238,22 @@ pub(crate) async fn recover_handler(
         );
     }
 
+    let agent_id = match crate::enrollment::recovery_token_agent_id(state.db(), token).await {
+        Ok(id) => id,
+        Err(_) => {
+            return error_response(
+                &request_id.0,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+                "server database is unavailable",
+            );
+        }
+    };
+    let _agent_fence = match &agent_id {
+        Some(id) => Some(state.write_fences().agents.hold(id).await),
+        None => None,
+    };
+
     match crate::enrollment::recover(state.db(), &state.auth().pepper, token).await {
         Ok(recovered) => {
             state.recover_limiter().record_success(limiter_key);

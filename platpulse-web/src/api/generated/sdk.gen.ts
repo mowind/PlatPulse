@@ -540,7 +540,7 @@ export const adminNodeStateHistory = <ThrowOnError extends boolean = false>(opti
 
 /**
  * Transfer history of one Node (newest first), with pending rows past
- * their deadline materialized as `expired`.
+ * their deadline projected as `expired` without mutating storage.
  */
 export const adminNodeTransfers = <ThrowOnError extends boolean = false>(options: Options<AdminNodeTransfersData, ThrowOnError>): RequestResult<AdminNodeTransfersResponses, AdminNodeTransfersErrors, ThrowOnError> => (options.client ?? client).get<AdminNodeTransfersResponses, AdminNodeTransfersErrors, ThrowOnError>({ url: '/api/admin/v1/nodes/{node_id}/transfers', ...options });
 
@@ -854,8 +854,8 @@ export const retentionRun = <ThrowOnError extends boolean = false>(options: Opti
 
 /**
  * Owner-only coarse Session listing (design §10.2). Only active
- * (non-revoked) Sessions appear, with creation/last-activity/expiry and
- * the coarse client hint — never tokens, full User-Agents, or raw IPs.
+ * (non-revoked, non-expired) Sessions appear, with creation/last-activity/
+ * expiry and the coarse client hint — never tokens, full User-Agents, or raw IPs.
  */
 export const sessionsList = <ThrowOnError extends boolean = false>(options?: Options<SessionsListData, ThrowOnError>): RequestResult<SessionsListResponses, SessionsListErrors, ThrowOnError> => (options?.client ?? client).get<SessionsListResponses, SessionsListErrors, ThrowOnError>({ url: '/api/admin/v1/sessions', ...options });
 

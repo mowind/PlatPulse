@@ -2020,98 +2020,145 @@ async fn record_transition_events(
     Ok(())
 }
 
-/// The full evaluation sweep: every catalog rule against every active
-/// subject. Runs as a bounded background task (Server
-/// restart restores timers from persisted state; the sweep applies current
-/// facts immediately).
-pub async fn sweep(state: &crate::http::AppState) -> Result<usize, AlertError> {
+enum FencedEvaluation {
+    Shutdown,
+    Evaluated(usize),
+}
+
+/// Evaluate all catalog rules matching `kinds` for a single subject under its
+/// write fence, re-checking liveness inside the transaction before writing.
+async fn evaluate_fenced_subject(
+    state: &crate::http::AppState,
+    fence: &crate::http::write_fence::KeyedFence,
+    live_sql: &str,
+    subject_id: &str,
+    kinds: &[SubjectKind],
+    now: OffsetDateTime,
+) -> Result<FencedEvaluation, AlertError> {
+    if state.is_shutting_down() {
+        return Ok(FencedEvaluation::Shutdown);
+    }
+    let _fence = fence.hold(subject_id).await;
     // Take the write transaction before the ingestion guard. With the SQLite
     // Backend the pool has one connection, so starting the transaction can
     // wait behind the retention sweep; holding the guard across that wait
     // would make graceful shutdown drain a pass that has not begun its
-    // critical section. Once the transaction exists the guard
-    // either succeeds and the pass is drained, or shutdown has started and
-    // the untouched transaction is rolled back.
+    // critical section. Once the transaction exists the guard either succeeds
+    // and the pass is drained, or shutdown has started and the untouched
+    // transaction is rolled back.
     let mut tx = crate::database::begin(state.db().pool()).await?;
     let Some(_guard) = state.ingestion_guard() else {
-        return Ok(0);
+        let _ = tx.rollback().await;
+        return Ok(FencedEvaluation::Shutdown);
     };
-    let now = now_utc();
-    let mut changes = 0usize;
-
-    // A removed Agent (deleted_at) is no longer a subject: the deletion
-    // mutation already retired its Host/Agent evaluation state, and a later
-    // sweep must never rebuild it (design §15.7, issue #175).
-    let agents: Vec<String> =
-        sqlx::query_scalar("SELECT agent_id FROM agents WHERE deleted_at IS NULL")
-            .fetch_all(&mut *tx)
-            .await?;
-    let nodes: Vec<String> =
-        sqlx::query_scalar("SELECT node_id FROM nodes WHERE lifecycle = 'active'")
-            .fetch_all(&mut *tx)
-            .await?;
-    let validators: Vec<String> = sqlx::query_scalar("SELECT validator_id FROM validators")
-        .fetch_all(&mut *tx)
+    let still_live: Option<i64> = sqlx::query_scalar(live_sql)
+        .bind(subject_id)
+        .fetch_optional(&mut *tx)
         .await?;
+    if still_live.is_none() {
+        let _ = tx.rollback().await;
+        return Ok(FencedEvaluation::Evaluated(0));
+    }
 
-    for rule in CATALOG {
-        match rule.subject_kind {
-            SubjectKind::Agent | SubjectKind::Host => {
-                for agent_id in &agents {
-                    let outcome =
-                        evaluate_rule(&mut tx, rule.key, rule.subject_kind, agent_id, now).await?;
-                    record_transition_events(
-                        &mut tx,
-                        &outcome,
-                        rule,
-                        rule.subject_kind,
-                        agent_id,
-                        state.channels(),
-                        now,
-                    )
-                    .await?;
-                    changes += outcome.changed as usize;
-                }
-            }
-            SubjectKind::Node => {
-                for node_id in &nodes {
-                    let outcome =
-                        evaluate_rule(&mut tx, rule.key, SubjectKind::Node, node_id, now).await?;
-                    record_transition_events(
-                        &mut tx,
-                        &outcome,
-                        rule,
-                        SubjectKind::Node,
-                        node_id,
-                        state.channels(),
-                        now,
-                    )
-                    .await?;
-                    changes += outcome.changed as usize;
-                }
-            }
-            SubjectKind::Validator => {
-                for validator_id in &validators {
-                    let outcome =
-                        evaluate_rule(&mut tx, rule.key, SubjectKind::Validator, validator_id, now)
-                            .await?;
-                    record_transition_events(
-                        &mut tx,
-                        &outcome,
-                        rule,
-                        SubjectKind::Validator,
-                        validator_id,
-                        state.channels(),
-                        now,
-                    )
-                    .await?;
-                    changes += outcome.changed as usize;
-                }
-            }
-            _ => {}
-        }
+    let mut changes = 0usize;
+    for rule in CATALOG
+        .iter()
+        .filter(|rule| kinds.contains(&rule.subject_kind))
+    {
+        let outcome = evaluate_rule(&mut tx, rule.key, rule.subject_kind, subject_id, now).await?;
+        record_transition_events(
+            &mut tx,
+            &outcome,
+            rule,
+            rule.subject_kind,
+            subject_id,
+            state.channels(),
+            now,
+        )
+        .await?;
+        changes += outcome.changed as usize;
     }
     tx.commit().await?;
+    Ok(FencedEvaluation::Evaluated(changes))
+}
+
+/// The full evaluation sweep: every catalog rule against every active
+/// subject. Runs as a bounded background task (Server restart restores timers
+/// from persisted state; the sweep applies current facts immediately).
+/// Each subject is evaluated in its own fenced transaction so the sweep never
+/// interleaves with concurrent Report ingestion, Node Purge, Agent Removal,
+/// or Validator refresh on the same subject.
+pub async fn sweep(state: &crate::http::AppState) -> Result<usize, AlertError> {
+    if state.is_shutting_down() {
+        return Ok(0);
+    }
+    let pool = state.db().pool();
+    // Snapshot active subjects outside any fence/transaction, then fence each
+    // subject individually before re-checking its liveness and writing state.
+    let agents: Vec<String> = sqlx::query_scalar(
+        "SELECT agent_id FROM agents WHERE deleted_at IS NULL ORDER BY agent_id",
+    )
+    .fetch_all(pool)
+    .await?;
+    let nodes: Vec<String> =
+        sqlx::query_scalar("SELECT node_id FROM nodes WHERE lifecycle = 'active' ORDER BY node_id")
+            .fetch_all(pool)
+            .await?;
+    let validators: Vec<String> =
+        sqlx::query_scalar("SELECT validator_id FROM validators ORDER BY validator_id")
+            .fetch_all(pool)
+            .await?;
+
+    let now = now_utc();
+    let fences = state.write_fences();
+    let mut changes = 0usize;
+
+    for agent_id in &agents {
+        match evaluate_fenced_subject(
+            state,
+            &fences.agents,
+            "SELECT 1 FROM agents WHERE agent_id = $1 AND deleted_at IS NULL",
+            agent_id,
+            &[SubjectKind::Agent, SubjectKind::Host],
+            now,
+        )
+        .await?
+        {
+            FencedEvaluation::Evaluated(delta) => changes += delta,
+            FencedEvaluation::Shutdown => return Ok(changes),
+        }
+    }
+    for node_id in &nodes {
+        match evaluate_fenced_subject(
+            state,
+            &fences.nodes,
+            "SELECT 1 FROM nodes WHERE node_id = $1 AND lifecycle = 'active'",
+            node_id,
+            &[SubjectKind::Node],
+            now,
+        )
+        .await?
+        {
+            FencedEvaluation::Evaluated(delta) => changes += delta,
+            FencedEvaluation::Shutdown => return Ok(changes),
+        }
+    }
+    for validator_id in &validators {
+        match evaluate_fenced_subject(
+            state,
+            &fences.validators,
+            "SELECT 1 FROM validators WHERE validator_id = $1",
+            validator_id,
+            &[SubjectKind::Validator],
+            now,
+        )
+        .await?
+        {
+            FencedEvaluation::Evaluated(delta) => changes += delta,
+            FencedEvaluation::Shutdown => return Ok(changes),
+        }
+    }
+
     Ok(changes)
 }
 
@@ -3731,5 +3778,69 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(memory_open, 1);
+    }
+
+    #[tokio::test]
+    async fn sweep_waits_for_subject_fences_and_does_not_resurrect_purged_node() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = crate::test_support::test_database_in(dir.path()).await;
+        let pepper_path = dir.path().join("pepper");
+        crate::secrets::create_pepper_file(&pepper_path).unwrap();
+        let auth = crate::auth::AuthConfig::development(
+            crate::secrets::load_pepper_file(&pepper_path).unwrap(),
+            "http://127.0.0.1:8080".to_owned(),
+        );
+        let state = crate::http::AppState::new(database, None, auth);
+        let pool = state.db().pool();
+
+        seed_subject(pool, "agent-a", "node-a").await;
+        set_rpc_state(
+            pool,
+            "agent-a",
+            "node-a",
+            "error",
+            Some(("rpc_unreachable", "down")),
+            now_utc(),
+        )
+        .await;
+
+        let node_fence = state.write_fences().nodes.hold("node-a").await;
+        let mut sweep_handle = tokio::spawn({
+            let state = state.clone();
+            async move { sweep(&state).await }
+        });
+
+        let early =
+            tokio::time::timeout(std::time::Duration::from_millis(80), &mut sweep_handle).await;
+        assert!(
+            early.is_err(),
+            "alerts::sweep must wait for the Node write fence instead of racing Node purge"
+        );
+
+        crate::node_purge::execute(pool, "node-a", "owner")
+            .await
+            .unwrap()
+            .expect("node-a purged");
+        drop(node_fence);
+
+        let sweep_result = tokio::time::timeout(std::time::Duration::from_secs(5), sweep_handle)
+            .await
+            .expect("alerts::sweep finishes after Node fence is released")
+            .unwrap();
+        assert!(
+            sweep_result.is_ok(),
+            "alerts::sweep failed: {sweep_result:?}"
+        );
+
+        let state_rows: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM alert_rule_state WHERE subject_kind = 'node' AND subject_key = 'node-a'",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            state_rows, 0,
+            "purged Node must not have alert_rule_state recreated by sweep"
+        );
     }
 }

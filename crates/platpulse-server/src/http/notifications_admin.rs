@@ -224,7 +224,7 @@ async fn recorded_retry_replay(
     fingerprint: &str,
     now: OffsetDateTime,
 ) -> Result<Option<Response>, sqlx::Error> {
-    let mut tx = crate::database::begin(state.db().pool()).await?;
+    let mut tx = crate::database::begin_read(state.db().pool()).await?;
     let replay = match resolve_request_replay(&mut tx, request_id, fingerprint, now).await {
         Err(RequestReplayError::Conflict) => Ok(Some(request_id_conflict(request_id))),
         Err(RequestReplayError::Database(error)) => Err(error),
@@ -584,6 +584,9 @@ pub(crate) async fn retry_delivery(
     let Ok(payload) = serde_json::from_slice::<RequestIdBody>(&body) else {
         return request_id_invalid(&request_id.0);
     };
+    if !crate::notifications::validate_request_id(&payload.request_id) {
+        return request_id_invalid(&request_id.0);
+    }
     let now = now_utc();
     let fingerprint = request_intent_fingerprint("retry", &delivery_id);
     let mut tx = match crate::database::begin(state.db().pool()).await {
@@ -823,6 +826,9 @@ pub(crate) async fn test_notification_channel(
     let Ok(payload) = serde_json::from_slice::<RequestIdBody>(&body) else {
         return request_id_invalid(&request_id.0);
     };
+    if !crate::notifications::validate_request_id(&payload.request_id) {
+        return request_id_invalid(&request_id.0);
+    }
     let summary = format!("Test notification via {channel_id}");
     let outcome = match send_test_delivery(
         &state,
@@ -2861,5 +2867,98 @@ mod tests {
         assert!(provider.texts.lock().unwrap().is_empty());
         assert_eq!(incident_facts(&state).await, facts_before);
         assert_eq!(notification_totals(&state).await, (1, 1));
+    }
+
+    #[tokio::test]
+    async fn retry_delivery_rejects_invalid_request_id() {
+        let (_dir, state, _provider) = test_state().await;
+        let event_id = seed_event(state.db().pool()).await;
+        let delivery_id = delivery_id_for(&state, &event_id).await;
+        sqlx::query("UPDATE notification_deliveries SET state = 'failed' WHERE delivery_id = $1")
+            .bind(&delivery_id)
+            .execute(state.db().pool())
+            .await
+            .unwrap();
+
+        for bad_id in ["", "   ", &"a".repeat(129)] {
+            let response = retry_command(&state, &delivery_id, bad_id).await;
+            assert_eq!(
+                response.status(),
+                StatusCode::BAD_REQUEST,
+                "invalid requestId {bad_id:?} must return 400"
+            );
+            let value = body_json(response).await;
+            assert_eq!(value["error"]["code"], "notification_request_id_invalid");
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_retry_delivery_with_distinct_request_ids_rearms_once() {
+        let (_dir, state, _provider) = test_state().await;
+        let event_id = seed_event(state.db().pool()).await;
+        let delivery_id = delivery_id_for(&state, &event_id).await;
+
+        for round in 0..20 {
+            sqlx::query(
+                "UPDATE notification_deliveries SET state = 'failed', next_attempt_at = NULL WHERE delivery_id = $1",
+            )
+            .bind(&delivery_id)
+            .execute(state.db().pool())
+            .await
+            .unwrap();
+            sqlx::query(
+                "DELETE FROM audit_events WHERE event_kind = 'notification_delivery_retried'",
+            )
+            .execute(state.db().pool())
+            .await
+            .unwrap();
+
+            let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+            let r1 = tokio::spawn({
+                let state = state.clone();
+                let delivery_id = delivery_id.clone();
+                let b = std::sync::Arc::clone(&barrier);
+                async move {
+                    b.wait().await;
+                    retry_command(&state, &delivery_id, &format!("retry-a-{round}")).await
+                }
+            });
+            let r2 = tokio::spawn({
+                let state = state.clone();
+                let delivery_id = delivery_id.clone();
+                let b = std::sync::Arc::clone(&barrier);
+                async move {
+                    b.wait().await;
+                    retry_command(&state, &delivery_id, &format!("retry-b-{round}")).await
+                }
+            });
+
+            let (res1, res2) = tokio::join!(r1, r2);
+            let (res1, res2) = (res1.unwrap(), res2.unwrap());
+            let mut statuses = [res1.status(), res2.status()];
+            statuses.sort_by_key(|s| s.as_u16());
+            assert_eq!(
+                statuses,
+                [StatusCode::OK, StatusCode::CONFLICT],
+                "round {round}: concurrent distinct retries must yield one 200 and one 409"
+            );
+            let conflict_body = if res1.status() == StatusCode::CONFLICT {
+                body_json(res1).await
+            } else {
+                body_json(res2).await
+            };
+            assert_eq!(conflict_body["error"]["code"], "delivery_already_queued");
+
+            let audits: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM audit_events WHERE event_kind = 'notification_delivery_retried'",
+            )
+            .fetch_one(state.db().pool())
+            .await
+            .unwrap();
+            assert_eq!(
+                audits, 1,
+                "round {round}: only winning retry may write audit"
+            );
+        }
     }
 }

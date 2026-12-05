@@ -3591,7 +3591,7 @@ export type Person = {
     disabled: boolean;
     role: string;
     /**
-     * Active (non-revoked) Session count; never session material.
+     * Active (non-revoked, non-expired) Session count; never session material.
      */
     sessionCount: number;
     userId: string;
