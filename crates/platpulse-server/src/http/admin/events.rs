@@ -30,28 +30,14 @@ pub(super) async fn admin_events(
         headers.get("last-event-id").and_then(|v| v.to_str().ok()),
         query.after.as_deref(),
     );
-    match state.admin_realtime().stream_with_session(
-        cursor,
-        state.database(),
-        session.0.session_id.clone(),
-        session.0.role.clone(),
-        session.0.expires_at,
-    ) {
-        Ok(stream) => Sse::new(stream)
-            .keep_alive(
-                KeepAlive::new()
-                    .interval(realtime::keepalive_interval())
-                    .text("keepalive"),
-            )
-            .into_response(),
-        Err(realtime::ConnectionLimitReached) => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(crate::http::ApiErrorBody::new(
-                "sse_connection_limit_reached",
-                "too many concurrent event streams",
-                &request_id.0,
-            )),
-        )
-            .into_response(),
-    }
+    realtime::sse_response(
+        state.admin_realtime().stream_with_session(
+            cursor,
+            state.database(),
+            session.0.session_id.clone(),
+            session.0.role.clone(),
+            session.0.expires_at,
+        ),
+        &request_id.0,
+    )
 }

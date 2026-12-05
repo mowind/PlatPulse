@@ -1369,42 +1369,6 @@ async fn session_guard(
                 .insert(AuthenticatedSession(session));
             next.run(request).await
         }
-        Err(SessionError::Invalid) => {
-            if guest_allowed {
-                next.run(request).await
-            } else {
-                session_error_response(
-                    &request,
-                    StatusCode::UNAUTHORIZED,
-                    "auth_required",
-                    "authentication required",
-                )
-            }
-        }
-        Err(SessionError::Expired) => {
-            if guest_allowed {
-                next.run(request).await
-            } else {
-                session_error_response(
-                    &request,
-                    StatusCode::UNAUTHORIZED,
-                    "auth_required",
-                    "session expired",
-                )
-            }
-        }
-        Err(SessionError::UserDisabled) => {
-            if guest_allowed {
-                next.run(request).await
-            } else {
-                session_error_response(
-                    &request,
-                    StatusCode::UNAUTHORIZED,
-                    "auth_required",
-                    "user disabled",
-                )
-            }
-        }
         // The session could not be checked, so nothing about it is known: this
         // is the Server's failure, not a rejection. The WebUI keeps a signed-in
         // reader signed in and retries on 503 (issue #267).
@@ -1413,6 +1377,25 @@ async fn session_guard(
             StatusCode::SERVICE_UNAVAILABLE,
             "unavailable",
             "server database is unavailable",
+        ),
+        Err(_) if guest_allowed => next.run(request).await,
+        Err(SessionError::Invalid) => session_error_response(
+            &request,
+            StatusCode::UNAUTHORIZED,
+            "auth_required",
+            "authentication required",
+        ),
+        Err(SessionError::Expired) => session_error_response(
+            &request,
+            StatusCode::UNAUTHORIZED,
+            "auth_required",
+            "session expired",
+        ),
+        Err(SessionError::UserDisabled) => session_error_response(
+            &request,
+            StatusCode::UNAUTHORIZED,
+            "auth_required",
+            "user disabled",
         ),
     }
 }
@@ -4239,9 +4222,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn public_mode_falls_back_to_guest_when_cookie_is_invalid() {
+    async fn public_mode_falls_back_to_guest_when_cookie_is_invalid_or_expired() {
         let (_db_dir, _web_dir, state) = test_state().await;
         seed_owner(&state).await;
+
+        let app = build_app(state.clone());
+        let cookie = login_cookie(app.clone())
+            .await
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+
         sqlx::query(
             "UPDATE server_settings SET setting_value = 'public' WHERE setting_key = 'site_access_mode'",
         )
@@ -4257,7 +4249,21 @@ mod tests {
             )
             .body(Body::empty())
             .unwrap();
-        let response = build_app(state).oneshot(request).await.unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        // Expire the valid session and verify Public mode falls back to Guest
+        // instead of rejecting with 401.
+        sqlx::query("UPDATE sessions SET expires_at = '2020-01-01T00:00:00Z'")
+            .execute(state.db().pool())
+            .await
+            .unwrap();
+        let request = Request::builder()
+            .uri("/api/public/v1/networks")
+            .header(header::COOKIE, &cookie)
+            .body(Body::empty())
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
     }
 

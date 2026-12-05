@@ -7,17 +7,13 @@
 //! route except `POST /login` requires a valid human Session; the session
 //! guard itself lives in `super` and is attached in `build_app`.
 
-use std::pin::Pin;
-
 use axum::body::Bytes;
 use axum::extract::{Extension, Path, Query, Request, State};
 use axum::http::header::{self, HeaderValue};
 use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::Next;
-use axum::response::sse::{KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use tokio_stream::Stream;
 
 use crate::http::realtime;
 
@@ -68,48 +64,24 @@ pub(crate) async fn public_events(
     // Human sessions bind the stream to the connected role so revoke,
     // expiry, disable, and role change all close it; anonymous Guests are
     // bound to the Site Access Mode (design §10.2).
-    let stream: Pin<
-        Box<dyn Stream<Item = Result<axum::response::sse::Event, std::convert::Infallible>> + Send>,
-    > = match session {
-        Some(Extension(session)) => match state.public_realtime().stream_with_session(
-            cursor,
-            state.database(),
-            session.0.session_id.clone(),
-            session.0.role.clone(),
-            session.0.expires_at,
-        ) {
-            Ok(stream) => Box::pin(stream),
-            Err(realtime::ConnectionLimitReached) => {
-                return error_response(
-                    &request_id.0,
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "sse_connection_limit_reached",
-                    "too many concurrent event streams",
-                );
-            }
-        },
-        None => match state
-            .public_realtime()
-            .stream_with_guest(cursor, state.database())
-        {
-            Ok(stream) => Box::pin(stream),
-            Err(realtime::ConnectionLimitReached) => {
-                return error_response(
-                    &request_id.0,
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "sse_connection_limit_reached",
-                    "too many concurrent event streams",
-                );
-            }
-        },
-    };
-    Sse::new(stream)
-        .keep_alive(
-            KeepAlive::new()
-                .interval(realtime::keepalive_interval())
-                .text("keepalive"),
-        )
-        .into_response()
+    match session {
+        Some(Extension(session)) => realtime::sse_response(
+            state.public_realtime().stream_with_session(
+                cursor,
+                state.database(),
+                session.0.session_id.clone(),
+                session.0.role.clone(),
+                session.0.expires_at,
+            ),
+            &request_id.0,
+        ),
+        None => realtime::sse_response(
+            state
+                .public_realtime()
+                .stream_with_guest(cursor, state.database()),
+            &request_id.0,
+        ),
+    }
 }
 async fn group_middleware(request: Request, next: Next) -> Response {
     let mut response = next.run(request).await;

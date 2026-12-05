@@ -222,12 +222,15 @@ pub(crate) struct RealtimeHub<R: RealtimeResource> {
 
 struct ConnectionGuard<R: RealtimeResource> {
     inner: Arc<HubInner<R>>,
-    // Dropped automatically right after `Drop::drop` decrements `connections`.
-    _permit: OwnedSemaphorePermit,
+    permit: Option<OwnedSemaphorePermit>,
 }
 
 impl<R: RealtimeResource> Drop for ConnectionGuard<R> {
     fn drop(&mut self) {
+        // Release the global permit before decrementing `connections` so any
+        // observer that sees `active_connections() == 0` can immediately open
+        // a replacement stream.
+        drop(self.permit.take());
         self.inner.connections.fetch_sub(1, Ordering::AcqRel);
     }
 }
@@ -340,6 +343,18 @@ async fn bound_guest(db: &crate::database::ServerDatabase) -> StreamAuth {
     }
 }
 
+async fn send_shutdown_event<R: RealtimeResource>(
+    hub: &RealtimeHub<R>,
+    sender: &tokio::sync::mpsc::Sender<Result<Event, Infallible>>,
+    cursor: &mut u64,
+) {
+    if let Some(event) = hub.shutdown_event(cursor) {
+        let _ = sender
+            .send(RealtimeHub::<R>::format_invalidation(&event))
+            .await;
+    }
+}
+
 async fn check_auth_or_exit<R: RealtimeResource>(
     hub: &RealtimeHub<R>,
     sender: &tokio::sync::mpsc::Sender<Result<Event, Infallible>>,
@@ -351,9 +366,7 @@ async fn check_auth_or_exit<R: RealtimeResource>(
         biased;
         _ = sender.closed() => return AuthStep::Exit,
         _ = hub.wait_closed() => {
-            if let Some(event) = hub.shutdown_event(cursor) {
-                let _ = sender.send(RealtimeHub::<R>::format_invalidation(&event)).await;
-            }
+            send_shutdown_event(hub, sender, cursor).await;
             return AuthStep::Exit;
         }
         auth = source.check(db) => auth,
@@ -439,7 +452,7 @@ impl<R: RealtimeResource> RealtimeHub<R> {
         self.inner.connections.fetch_add(1, Ordering::AcqRel);
         Ok(ConnectionGuard {
             inner: Arc::clone(&self.inner),
-            _permit: permit,
+            permit: Some(permit),
         })
     }
 
@@ -698,9 +711,7 @@ impl<R: RealtimeResource> RealtimeHub<R> {
                 // Check shutdown before touching the database so an unreachable
                 // database never blocks graceful shutdown.
                 if hub.is_closed() {
-                    if let Some(event) = hub.shutdown_event(&mut cursor) {
-                        let _ = sender.send(Self::format_invalidation(&event)).await;
-                    }
+                    send_shutdown_event(&hub, &sender, &mut cursor).await;
                     break;
                 }
 
@@ -723,9 +734,7 @@ impl<R: RealtimeResource> RealtimeHub<R> {
                             biased;
                             _ = sender.closed() => break,
                             _ = hub.wait_closed() => {
-                                if let Some(event) = hub.shutdown_event(&mut cursor) {
-                                    let _ = sender.send(Self::format_invalidation(&event)).await;
-                                }
+                                send_shutdown_event(&hub, &sender, &mut cursor).await;
                                 break;
                             }
                             _ = tokio::time::sleep(wait) => {}
@@ -753,9 +762,7 @@ impl<R: RealtimeResource> RealtimeHub<R> {
                 notified.as_mut().enable();
 
                 if hub.is_closed() {
-                    if let Some(event) = hub.shutdown_event(&mut cursor) {
-                        let _ = sender.send(Self::format_invalidation(&event)).await;
-                    }
+                    send_shutdown_event(&hub, &sender, &mut cursor).await;
                     break;
                 }
 
@@ -772,9 +779,7 @@ impl<R: RealtimeResource> RealtimeHub<R> {
                     }
                     auth_verified = false;
                     if hub.is_closed() {
-                        if let Some(event) = hub.shutdown_event(&mut cursor) {
-                            let _ = sender.send(Self::format_invalidation(&event)).await;
-                        }
+                        send_shutdown_event(&hub, &sender, &mut cursor).await;
                         break;
                     }
                     if let Some(invalidation) = hub.next_after(&mut cursor) {
@@ -796,9 +801,7 @@ impl<R: RealtimeResource> RealtimeHub<R> {
                     biased;
                     _ = sender.closed() => break,
                     _ = hub.wait_closed() => {
-                        if let Some(event) = hub.shutdown_event(&mut cursor) {
-                            let _ = sender.send(Self::format_invalidation(&event)).await;
-                        }
+                        send_shutdown_event(&hub, &sender, &mut cursor).await;
                         break;
                     }
                     _ = &mut notified => {}
@@ -883,6 +886,37 @@ pub(crate) struct CursorQuery {
 /// authorization or replay state.
 pub(crate) fn parse_cursor(last_event_id: Option<&str>, after: Option<&str>) -> Option<u64> {
     parse_last_event_id(last_event_id).or_else(|| parse_last_event_id(after))
+}
+
+/// Build an SSE response (with shared keepalive) or the 503 response when the
+/// global SSE stream cap is reached.
+pub(crate) fn sse_response<S>(
+    result: Result<S, ConnectionLimitReached>,
+    request_id: &str,
+) -> axum::response::Response
+where
+    S: Stream<Item = Result<Event, Infallible>> + Send + 'static,
+{
+    use axum::response::IntoResponse;
+    use axum::response::sse::{KeepAlive, Sse};
+    match result {
+        Ok(stream) => Sse::new(stream)
+            .keep_alive(
+                KeepAlive::new()
+                    .interval(keepalive_interval())
+                    .text("keepalive"),
+            )
+            .into_response(),
+        Err(ConnectionLimitReached) => (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            axum::Json(crate::http::ApiErrorBody::new(
+                "sse_connection_limit_reached",
+                "too many concurrent event streams",
+                request_id,
+            )),
+        )
+            .into_response(),
+    }
 }
 
 /// Keepalive policy shared by the Public and Admin streams.
