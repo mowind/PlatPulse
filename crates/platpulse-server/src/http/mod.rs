@@ -632,6 +632,7 @@ impl AppState {
         let runtime = Arc::new(ServerRuntime::new());
         let shutdown = Arc::new(Notify::new());
         let capacity = Arc::new(crate::capacity::CapacityProtection::disabled(db.path()));
+        let sse_connection_limit = crate::http::realtime::SseConnectionLimit::default();
         Self {
             db: Arc::new(db),
             auth: Arc::new(auth),
@@ -667,8 +668,8 @@ impl AppState {
             geo_wake: Arc::new(Notify::new()),
             external_geo: crate::geo_external::ExternalGeoPaths::production(),
             geo_refresh: crate::geo_refresh::GeoRefreshRegistry::default(),
-            public_realtime: RealtimeHub::default(),
-            admin_realtime: RealtimeHub::default(),
+            public_realtime: RealtimeHub::with_connection_limit(sse_connection_limit.clone()),
+            admin_realtime: RealtimeHub::with_connection_limit(sse_connection_limit),
             metrics: crate::metrics::MetricsRegistry::new(),
             capacity,
             write_fences: Arc::new(WriteFences::new()),
@@ -758,6 +759,14 @@ impl AppState {
 
     pub(crate) fn admin_realtime(&self) -> RealtimeHub<AdminResource> {
         self.admin_realtime.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_max_sse_connections(mut self, max_connections: usize) -> Self {
+        let limit = crate::http::realtime::SseConnectionLimit::new(max_connections);
+        self.public_realtime = RealtimeHub::with_connection_limit(limit.clone());
+        self.admin_realtime = RealtimeHub::with_connection_limit(limit);
+        self
     }
 
     /// The Server database handle owned by this state. Callers observe
@@ -1320,19 +1329,32 @@ async fn session_guard(
     if request.method() == Method::POST && request.uri().path().ends_with("/login") {
         return next.run(request).await;
     }
+    let mut guest_allowed = false;
     if public_group && (request.method() == Method::GET || request.method() == Method::HEAD) {
         let path = request.uri().path().to_owned();
         if path.ends_with("/access") {
             return next.run(request).await;
         }
-        if guest_readable_path(&path)
-            && crate::auth::site_access_mode(state.db()).await.ok()
-                == Some(crate::auth::SiteAccessMode::Public)
-        {
-            return next.run(request).await;
+        if guest_readable_path(&path) {
+            match crate::auth::site_access_mode(state.db()).await {
+                Ok(crate::auth::SiteAccessMode::Public) => guest_allowed = true,
+                Ok(crate::auth::SiteAccessMode::Private) => {}
+                Err(error) => {
+                    state.note_database_error(&error);
+                    return session_error_response(
+                        &request,
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "unavailable",
+                        "server database is unavailable",
+                    );
+                }
+            }
         }
     }
     let Some(token) = cookie_value(request.headers(), &state.auth().cookie_name) else {
+        if guest_allowed {
+            return next.run(request).await;
+        }
         return session_error_response(
             &request,
             StatusCode::UNAUTHORIZED,
@@ -1347,6 +1369,16 @@ async fn session_guard(
                 .insert(AuthenticatedSession(session));
             next.run(request).await
         }
+        // The session could not be checked, so nothing about it is known: this
+        // is the Server's failure, not a rejection. The WebUI keeps a signed-in
+        // reader signed in and retries on 503 (issue #267).
+        Err(SessionError::Unavailable) => session_error_response(
+            &request,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+            "server database is unavailable",
+        ),
+        Err(_) if guest_allowed => next.run(request).await,
         Err(SessionError::Invalid) => session_error_response(
             &request,
             StatusCode::UNAUTHORIZED,
@@ -1364,15 +1396,6 @@ async fn session_guard(
             StatusCode::UNAUTHORIZED,
             "auth_required",
             "user disabled",
-        ),
-        // The session could not be checked, so nothing about it is known: this
-        // is the Server's failure, not a rejection. The WebUI keeps a signed-in
-        // reader signed in and retries on 503 (issue #267).
-        Err(SessionError::Unavailable) => session_error_response(
-            &request,
-            StatusCode::SERVICE_UNAVAILABLE,
-            "unavailable",
-            "server database is unavailable",
         ),
     }
 }
@@ -4109,5 +4132,201 @@ mod tests {
                 "unit"
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn public_guest_reads_return_503_not_401_when_database_is_unavailable() {
+        let (_db_dir, _web_dir, state) = test_state().await;
+        seed_owner(&state).await;
+        state.db().pool().close().await;
+
+        for uri in [
+            "/api/public/v1/networks",
+            "/api/public/v1/reward-wallet",
+            "/api/public/v1/events",
+        ] {
+            let (status, body) = json(get(build_app(state.clone()), uri).await).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{uri}: {body}");
+            assert_eq!(body["error"]["code"], "unavailable", "{uri}: {body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn public_mode_events_binds_authenticated_session_stream_for_logged_in_user() {
+        use tokio_stream::StreamExt;
+
+        let (_db_dir, _web_dir, state) = test_state().await;
+        seed_owner(&state).await;
+        sqlx::query(
+            "UPDATE server_settings SET setting_value = 'public' WHERE setting_key = 'site_access_mode'",
+        )
+        .execute(state.db().pool())
+        .await
+        .unwrap();
+
+        let app = build_app(state.clone());
+        let cookie = login_cookie(app.clone())
+            .await
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+        let request = Request::builder()
+            .uri("/api/public/v1/events")
+            .header(header::COOKIE, &cookie)
+            .body(Body::empty())
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut body_stream = Box::pin(response.into_body().into_data_stream());
+
+        // Switching to Private must NOT close a Human-bound session stream.
+        sqlx::query(
+            "UPDATE server_settings SET setting_value = 'private' WHERE setting_key = 'site_access_mode'",
+        )
+        .execute(state.db().pool())
+        .await
+        .unwrap();
+        state
+            .public_realtime()
+            .publish(PublicResource::Network, None::<String>);
+
+        let chunk = tokio::time::timeout(std::time::Duration::from_secs(3), body_stream.next())
+            .await
+            .expect(
+                "authenticated public SSE stream must deliver invalidation even in Private mode",
+            )
+            .expect("stream must stay open")
+            .expect("chunk must read cleanly");
+        let text = String::from_utf8(chunk.to_vec()).unwrap();
+        assert!(
+            text.contains("event: invalidation") && text.contains("\"resource\":\"network\""),
+            "expected network invalidation, got: {text}"
+        );
+
+        // Revoking all sessions must close the bound Human stream with a reset.
+        sqlx::query("UPDATE sessions SET revoked_at = '2026-01-01T00:00:00Z'")
+            .execute(state.db().pool())
+            .await
+            .unwrap();
+        let chunk = tokio::time::timeout(std::time::Duration::from_secs(3), body_stream.next())
+            .await
+            .expect("session revocation must emit a reset event")
+            .expect("stream must yield reset frame")
+            .expect("chunk must read cleanly");
+        let text = String::from_utf8(chunk.to_vec()).unwrap();
+        assert!(
+            text.contains("event: reset"),
+            "expected reset event after revocation, got: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn public_mode_falls_back_to_guest_when_cookie_is_invalid_or_expired() {
+        let (_db_dir, _web_dir, state) = test_state().await;
+        seed_owner(&state).await;
+
+        let app = build_app(state.clone());
+        let cookie = login_cookie(app.clone())
+            .await
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+
+        sqlx::query(
+            "UPDATE server_settings SET setting_value = 'public' WHERE setting_key = 'site_access_mode'",
+        )
+        .execute(state.db().pool())
+        .await
+        .unwrap();
+
+        let request = Request::builder()
+            .uri("/api/public/v1/networks")
+            .header(
+                header::COOKIE,
+                format!("{}=bogus-session-token", state.auth().cookie_name),
+            )
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        // Expire the valid session and verify Public mode falls back to Guest
+        // instead of rejecting with 401.
+        sqlx::query("UPDATE sessions SET expires_at = '2020-01-01T00:00:00Z'")
+            .execute(state.db().pool())
+            .await
+            .unwrap();
+        let request = Request::builder()
+            .uri("/api/public/v1/networks")
+            .header(header::COOKIE, &cookie)
+            .body(Body::empty())
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn sse_connection_limit_returns_503_across_public_and_admin_endpoints_and_recovers_on_disconnect()
+     {
+        let (_db_dir, _web_dir, state) = test_state().await;
+        let state = state.with_max_sse_connections(2);
+        seed_owner(&state).await;
+        sqlx::query(
+            "UPDATE server_settings SET setting_value = 'public' WHERE setting_key = 'site_access_mode'",
+        )
+        .execute(state.db().pool())
+        .await
+        .unwrap();
+
+        let app = build_app(state.clone());
+        let cookie = login_cookie(app.clone())
+            .await
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+
+        let public_response = get(app.clone(), "/api/public/v1/events").await;
+        assert_eq!(public_response.status(), StatusCode::OK);
+        let public_body = public_response.into_body();
+
+        let admin_request = Request::builder()
+            .uri("/api/admin/v1/events")
+            .header(header::COOKIE, &cookie)
+            .body(Body::empty())
+            .unwrap();
+        let admin_response = app.clone().oneshot(admin_request).await.unwrap();
+        assert_eq!(admin_response.status(), StatusCode::OK);
+        let admin_body = admin_response.into_body();
+
+        let (status, body) = json(get(app.clone(), "/api/public/v1/events").await).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["error"]["code"], "sse_connection_limit_reached");
+
+        let admin_over_limit = Request::builder()
+            .uri("/api/admin/v1/events")
+            .header(header::COOKIE, &cookie)
+            .body(Body::empty())
+            .unwrap();
+        let (status, body) = json(app.clone().oneshot(admin_over_limit).await.unwrap()).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["error"]["code"], "sse_connection_limit_reached");
+
+        drop(public_body);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(500);
+        while state.public_realtime().active_connections() != 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for dropped public SSE connection to release"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+
+        let reopened = get(app, "/api/public/v1/events").await;
+        assert_eq!(reopened.status(), StatusCode::OK);
+        drop(reopened);
+        drop(admin_body);
     }
 }

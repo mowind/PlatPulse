@@ -6116,6 +6116,15 @@ export type AdminEventsData = {
     url: '/api/admin/v1/events';
 };
 
+export type AdminEventsErrors = {
+    /**
+     * Server concurrent SSE connection limit reached
+     */
+    503: ApiErrorBody;
+};
+
+export type AdminEventsError = AdminEventsErrors[keyof AdminEventsErrors];
+
 export type AdminEventsResponses = {
     /**
      * Owner-authenticated Admin invalidation stream. Each `invalidation` or `reset` event carries one Invalidation Event as JSON data.
@@ -7985,6 +7994,15 @@ export type PublicEventsData = {
     query?: never;
     url: '/api/public/v1/events';
 };
+
+export type PublicEventsErrors = {
+    /**
+     * Server concurrent SSE connection limit reached
+     */
+    503: ApiErrorBody;
+};
+
+export type PublicEventsError = PublicEventsErrors[keyof PublicEventsErrors];
 
 export type PublicEventsResponses = {
     /**

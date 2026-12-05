@@ -7,19 +7,23 @@
 
 use std::collections::VecDeque;
 use std::convert::Infallible;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::response::sse::Event;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tokio_stream::Stream;
 use utoipa::ToSchema;
 
 const EVENT_VERSION: u64 = 1;
 const DEFAULT_BUFFER_CAPACITY: usize = 256;
+pub(crate) const DEFAULT_MAX_SSE_CONNECTIONS: usize = 256;
+const AUTH_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+const HOLD_BACKOFF_INITIAL: Duration = Duration::from_secs(1);
+const HOLD_BACKOFF_MAX: Duration = Duration::from_secs(5);
 
 /// A resource the Public stream can invalidate. Each names a set of Home
 /// queries the browser refetches; the Public hub cannot carry anything else.
@@ -167,12 +171,46 @@ struct HubState<R: RealtimeResource> {
     closed: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ConnectionLimitReached;
+
+/// Server-wide cap on concurrent SSE streams shared across the Public and
+/// Admin hubs.
+#[derive(Clone, Debug)]
+pub(crate) struct SseConnectionLimit {
+    permits: Arc<Semaphore>,
+}
+
+impl SseConnectionLimit {
+    pub(crate) fn new(max_connections: usize) -> Self {
+        assert!(max_connections > 0, "SSE connection limit must be positive");
+        Self {
+            permits: Arc::new(Semaphore::new(max_connections)),
+        }
+    }
+
+    fn try_acquire(&self) -> Result<OwnedSemaphorePermit, ConnectionLimitReached> {
+        Arc::clone(&self.permits)
+            .try_acquire_owned()
+            .map_err(|_| ConnectionLimitReached)
+    }
+}
+
+impl Default for SseConnectionLimit {
+    fn default() -> Self {
+        Self::new(DEFAULT_MAX_SSE_CONNECTIONS)
+    }
+}
+
 #[derive(Debug)]
 struct HubInner<R: RealtimeResource> {
     capacity: usize,
     state: Mutex<HubState<R>>,
     notify: Notify,
+    shutdown_notify: Notify,
+    closed: AtomicBool,
     connections: AtomicU64,
+    connection_limit: SseConnectionLimit,
 }
 
 /// A bounded invalidation stream over one surface's resources. Cloning it
@@ -184,11 +222,16 @@ pub(crate) struct RealtimeHub<R: RealtimeResource> {
 
 struct ConnectionGuard<R: RealtimeResource> {
     inner: Arc<HubInner<R>>,
+    permit: Option<OwnedSemaphorePermit>,
 }
 
 impl<R: RealtimeResource> Drop for ConnectionGuard<R> {
     fn drop(&mut self) {
-        self.inner.connections.fetch_sub(1, Ordering::Relaxed);
+        // Release the global permit before decrementing `connections` so any
+        // observer that sees `active_connections() == 0` can immediately open
+        // a replacement stream.
+        drop(self.permit.take());
+        self.inner.connections.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -199,7 +242,7 @@ impl<R: RealtimeResource> Default for RealtimeHub<R> {
     /// restart must be told to reset instead of waiting in silence until the
     /// new sequence climbs past it.
     fn default() -> Self {
-        Self::starting_at(DEFAULT_BUFFER_CAPACITY, process_sequence_start())
+        Self::with_connection_limit(SseConnectionLimit::default())
     }
 }
 
@@ -211,16 +254,54 @@ fn process_sequence_start() -> u64 {
     u64::try_from(OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000).unwrap_or(0)
 }
 
-/// What a bound Human stream may do after re-checking its Session.
+/// What a bound stream may do after re-checking its authorization.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BoundSession {
-    /// The Session is current: send this stream's events.
+enum StreamAuth {
+    /// Authorization is current: send this stream's events.
     Open,
-    /// The Server could not read the Session: keep the connection open, send
-    /// nothing, and ask again shortly (issue #267).
+    /// The Server could not read authorization state: keep the connection open,
+    /// send nothing, and retry with backoff without advancing the cursor.
     Hold,
-    /// The Session is over — revoked, expired, disabled, role changed.
+    /// Authorization ended — session revoked/expired/disabled/role changed, or
+    /// anonymous Home switched to Private.
     Close,
+}
+
+enum StreamAuthSource {
+    Session {
+        session_id: String,
+        connected_role: String,
+        session_expires_at: OffsetDateTime,
+    },
+    Guest,
+}
+
+impl StreamAuthSource {
+    fn expiry(&self) -> Option<OffsetDateTime> {
+        match self {
+            Self::Session {
+                session_expires_at, ..
+            } => Some(*session_expires_at),
+            Self::Guest => None,
+        }
+    }
+
+    async fn check(&self, db: &crate::database::ServerDatabase) -> StreamAuth {
+        match self {
+            Self::Session {
+                session_id,
+                connected_role,
+                session_expires_at,
+            } => bound_session(db, session_id, connected_role, *session_expires_at).await,
+            Self::Guest => bound_guest(db).await,
+        }
+    }
+}
+
+enum AuthStep {
+    Open,
+    Hold,
+    Exit,
 }
 
 /// Re-check a bound stream's Session against the database plus the absolute
@@ -228,32 +309,100 @@ enum BoundSession {
 ///
 /// The lifetime is local on purpose: an unreadable database must not extend a
 /// Session past `session_expires_at`, and holding a stream is not an
-/// authorization (issue #267).
+/// authorization.
 async fn bound_session(
     db: &crate::database::ServerDatabase,
     session_id: &str,
     connected_role: &str,
     session_expires_at: OffsetDateTime,
-) -> BoundSession {
+) -> StreamAuth {
     if crate::auth::now_utc() > session_expires_at {
-        return BoundSession::Close;
+        return StreamAuth::Close;
     }
     match crate::auth::session_state(db, session_id, Some(connected_role)).await {
-        crate::auth::SessionState::Current => BoundSession::Open,
-        crate::auth::SessionState::Ended => BoundSession::Close,
-        crate::auth::SessionState::Unknown => BoundSession::Hold,
+        crate::auth::SessionState::Current => StreamAuth::Open,
+        crate::auth::SessionState::Ended => StreamAuth::Close,
+        crate::auth::SessionState::Unknown => StreamAuth::Hold,
+    }
+}
+
+/// Re-check whether anonymous Home remains enabled for a Guest stream. A
+/// database read failure holds the stream open rather than mistaking an outage
+/// for Private mode.
+async fn bound_guest(db: &crate::database::ServerDatabase) -> StreamAuth {
+    match crate::auth::site_access_mode(db).await {
+        Ok(crate::auth::SiteAccessMode::Public) => StreamAuth::Open,
+        Ok(crate::auth::SiteAccessMode::Private) => StreamAuth::Close,
+        Err(error) => {
+            tracing::warn!(
+                error = %error,
+                "guest access recheck could not read the database; the stream stays open"
+            );
+            StreamAuth::Hold
+        }
+    }
+}
+
+async fn send_shutdown_event<R: RealtimeResource>(
+    hub: &RealtimeHub<R>,
+    sender: &tokio::sync::mpsc::Sender<Result<Event, Infallible>>,
+    cursor: &mut u64,
+) {
+    if let Some(event) = hub.shutdown_event(cursor) {
+        let _ = sender
+            .send(RealtimeHub::<R>::format_invalidation(&event))
+            .await;
+    }
+}
+
+async fn check_auth_or_exit<R: RealtimeResource>(
+    hub: &RealtimeHub<R>,
+    sender: &tokio::sync::mpsc::Sender<Result<Event, Infallible>>,
+    cursor: &mut u64,
+    db: &crate::database::ServerDatabase,
+    source: &StreamAuthSource,
+) -> AuthStep {
+    let auth = tokio::select! {
+        biased;
+        _ = sender.closed() => return AuthStep::Exit,
+        _ = hub.wait_closed() => {
+            send_shutdown_event(hub, sender, cursor).await;
+            return AuthStep::Exit;
+        }
+        auth = source.check(db) => auth,
+    };
+    match auth {
+        StreamAuth::Open => AuthStep::Open,
+        StreamAuth::Hold => AuthStep::Hold,
+        StreamAuth::Close => {
+            let _ = sender.send(RealtimeHub::<R>::reset_event()).await;
+            AuthStep::Exit
+        }
     }
 }
 
 impl<R: RealtimeResource> RealtimeHub<R> {
+    pub(crate) fn with_connection_limit(connection_limit: SseConnectionLimit) -> Self {
+        Self::starting_at(
+            DEFAULT_BUFFER_CAPACITY,
+            process_sequence_start(),
+            connection_limit,
+        )
+    }
+
     #[cfg(test)]
     pub(crate) fn new(capacity: usize) -> Self {
-        Self::starting_at(capacity, 0)
+        Self::new_with_limit(capacity, SseConnectionLimit::default())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_with_limit(capacity: usize, connection_limit: SseConnectionLimit) -> Self {
+        Self::starting_at(capacity, 0, connection_limit)
     }
 
     /// A hub whose first event ID is `start + 1`. Every cursor below `start`
     /// belongs to an earlier sequence and is answered with a reset.
-    fn starting_at(capacity: usize, start: u64) -> Self {
+    fn starting_at(capacity: usize, start: u64, connection_limit: SseConnectionLimit) -> Self {
         assert!(capacity > 0, "SSE buffer capacity must be positive");
         Self {
             inner: Arc::new(HubInner {
@@ -265,13 +414,16 @@ impl<R: RealtimeResource> RealtimeHub<R> {
                     closed: false,
                 }),
                 notify: Notify::new(),
+                shutdown_notify: Notify::new(),
+                closed: AtomicBool::new(false),
                 connections: AtomicU64::new(0),
+                connection_limit,
             }),
         }
     }
 
     pub(crate) fn active_connections(&self) -> u64 {
-        self.inner.connections.load(Ordering::Relaxed)
+        self.inner.connections.load(Ordering::Acquire)
     }
 
     pub(crate) fn buffered_event_count(&self) -> u64 {
@@ -295,11 +447,57 @@ impl<R: RealtimeResource> RealtimeHub<R> {
             .next_id
     }
 
-    fn connection_guard(&self) -> ConnectionGuard<R> {
-        self.inner.connections.fetch_add(1, Ordering::Relaxed);
-        ConnectionGuard {
+    fn try_connection_guard(&self) -> Result<ConnectionGuard<R>, ConnectionLimitReached> {
+        let permit = self.inner.connection_limit.try_acquire()?;
+        self.inner.connections.fetch_add(1, Ordering::AcqRel);
+        Ok(ConnectionGuard {
             inner: Arc::clone(&self.inner),
+            permit: Some(permit),
+        })
+    }
+
+    fn is_closed(&self) -> bool {
+        self.inner.closed.load(Ordering::Acquire)
+    }
+
+    async fn wait_closed(&self) {
+        let notified = self.inner.shutdown_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.is_closed() {
+            return;
         }
+        notified.await;
+    }
+
+    fn has_pending_after(&self, cursor: u64) -> bool {
+        let state = self.inner.state.lock().expect("SSE hub mutex poisoned");
+        cursor < state.dropped_through
+            || state
+                .events
+                .iter()
+                .any(|stored| stored.event.event_id > cursor)
+    }
+
+    fn shutdown_event(&self, cursor: &mut u64) -> Option<Invalidation<R>> {
+        let state = self.inner.state.lock().expect("SSE hub mutex poisoned");
+        if !state.closed {
+            return None;
+        }
+        let event = state
+            .events
+            .iter()
+            .rev()
+            .find(|stored| stored.event.closes_stream() && stored.event.event_id > *cursor)
+            .map(|stored| stored.event.clone())?;
+        *cursor = event.event_id;
+        Some(event)
+    }
+
+    fn format_invalidation(invalidation: &Invalidation<R>) -> Result<Event, Infallible> {
+        let id = invalidation.event_id.to_string();
+        let data = serde_json::to_string(invalidation).expect("invalidation serializes");
+        Ok(Event::default().id(id).event("invalidation").data(data))
     }
 
     /// A newly opened stream has already fetched its authoritative REST
@@ -387,8 +585,10 @@ impl<R: RealtimeResource> RealtimeHub<R> {
             event: Invalidation::reset(event_id, ResetReason::ServerShutdown),
         });
         state.closed = true;
+        self.inner.closed.store(true, Ordering::Release);
         drop(state);
         self.inner.notify.notify_waiters();
+        self.inner.shutdown_notify.notify_waiters();
     }
     fn next_after(&self, cursor: &mut u64) -> Option<Invalidation<R>> {
         let state = self.inner.state.lock().expect("SSE hub mutex poisoned");
@@ -433,21 +633,25 @@ impl<R: RealtimeResource> RealtimeHub<R> {
         &self,
         last_event_id: Option<u64>,
     ) -> impl Stream<Item = Result<Event, Infallible>> + Send + 'static + use<R> {
+        let guard = self
+            .try_connection_guard()
+            .expect("test hub connection limit");
         let (sender, receiver) = tokio::sync::mpsc::channel(16);
         let hub = self.clone();
         let mut cursor = hub.initial_cursor(last_event_id);
         tokio::spawn(async move {
-            let _connection = hub.connection_guard();
+            let _connection = guard;
             loop {
+                if sender.is_closed() {
+                    break;
+                }
+                let notified = hub.inner.notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
                 if let Some(invalidation) = hub.next_after(&mut cursor) {
                     let closing = invalidation.closes_stream();
-                    let data =
-                        serde_json::to_string(&invalidation).expect("invalidation serializes");
                     if sender
-                        .send(Ok(Event::default()
-                            .id(invalidation.event_id.to_string())
-                            .event("invalidation")
-                            .data(data)))
+                        .send(Self::format_invalidation(&invalidation))
                         .await
                         .is_err()
                         || closing
@@ -456,16 +660,14 @@ impl<R: RealtimeResource> RealtimeHub<R> {
                     }
                     continue;
                 }
-                if hub
-                    .inner
-                    .state
-                    .lock()
-                    .expect("SSE hub mutex poisoned")
-                    .closed
-                {
+                if hub.is_closed() {
                     break;
                 }
-                hub.inner.notify.notified().await;
+                tokio::select! {
+                    biased;
+                    _ = sender.closed() => break,
+                    _ = &mut notified => {}
+                }
             }
         });
         tokio_stream::wrappers::ReceiverStream::new(receiver)
@@ -480,6 +682,142 @@ impl<R: RealtimeResource> RealtimeHub<R> {
         Ok(Event::default().event("reset").data(data))
     }
 
+    fn spawn_bound_stream(
+        &self,
+        last_event_id: Option<u64>,
+        db: std::sync::Arc<crate::database::ServerDatabase>,
+        source: StreamAuthSource,
+    ) -> Result<
+        impl Stream<Item = Result<Event, Infallible>> + Send + 'static + use<R>,
+        ConnectionLimitReached,
+    > {
+        let guard = self.try_connection_guard()?;
+        let (sender, receiver) = tokio::sync::mpsc::channel(16);
+        let hub = self.clone();
+        let mut cursor = hub.initial_cursor(last_event_id);
+        tokio::spawn(async move {
+            let _connection = guard;
+            let mut check = tokio::time::interval_at(
+                tokio::time::Instant::now() + AUTH_CHECK_INTERVAL,
+                AUTH_CHECK_INTERVAL,
+            );
+            check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut hold_backoff: Option<Duration> = None;
+            let mut auth_verified = false;
+            loop {
+                if sender.is_closed() {
+                    break;
+                }
+                // Check shutdown before touching the database so an unreachable
+                // database never blocks graceful shutdown.
+                if hub.is_closed() {
+                    send_shutdown_event(&hub, &sender, &mut cursor).await;
+                    break;
+                }
+
+                if let Some(backoff) = hold_backoff {
+                    let wait = match source.expiry() {
+                        Some(expires_at) => {
+                            let remaining = expires_at - crate::auth::now_utc();
+                            if remaining <= time::Duration::ZERO {
+                                Duration::ZERO
+                            } else {
+                                let ms = u64::try_from(remaining.whole_milliseconds())
+                                    .unwrap_or(u64::MAX);
+                                backoff.min(Duration::from_millis(ms.saturating_add(1)))
+                            }
+                        }
+                        None => backoff,
+                    };
+                    if !wait.is_zero() {
+                        tokio::select! {
+                            biased;
+                            _ = sender.closed() => break,
+                            _ = hub.wait_closed() => {
+                                send_shutdown_event(&hub, &sender, &mut cursor).await;
+                                break;
+                            }
+                            _ = tokio::time::sleep(wait) => {}
+                        }
+                    }
+                    match check_auth_or_exit(&hub, &sender, &mut cursor, &db, &source).await {
+                        AuthStep::Open => {
+                            hold_backoff = None;
+                            auth_verified = true;
+                            check.reset();
+                        }
+                        AuthStep::Hold => {
+                            hold_backoff = Some((backoff * 2).min(HOLD_BACKOFF_MAX));
+                            continue;
+                        }
+                        AuthStep::Exit => break,
+                    }
+                }
+
+                // Register and enable the waiter before inspecting the hub state
+                // so a concurrent publish cannot slip in between the empty check
+                // and awaiting the notification.
+                let notified = hub.inner.notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+
+                if hub.is_closed() {
+                    send_shutdown_event(&hub, &sender, &mut cursor).await;
+                    break;
+                }
+
+                if hub.has_pending_after(cursor) {
+                    if !auth_verified {
+                        match check_auth_or_exit(&hub, &sender, &mut cursor, &db, &source).await {
+                            AuthStep::Open => check.reset(),
+                            AuthStep::Hold => {
+                                hold_backoff = Some(HOLD_BACKOFF_INITIAL);
+                                continue;
+                            }
+                            AuthStep::Exit => break,
+                        }
+                    }
+                    auth_verified = false;
+                    if hub.is_closed() {
+                        send_shutdown_event(&hub, &sender, &mut cursor).await;
+                        break;
+                    }
+                    if let Some(invalidation) = hub.next_after(&mut cursor) {
+                        let closing = invalidation.closes_stream();
+                        if sender
+                            .send(Self::format_invalidation(&invalidation))
+                            .await
+                            .is_err()
+                            || closing
+                        {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+
+                auth_verified = false;
+                tokio::select! {
+                    biased;
+                    _ = sender.closed() => break,
+                    _ = hub.wait_closed() => {
+                        send_shutdown_event(&hub, &sender, &mut cursor).await;
+                        break;
+                    }
+                    _ = &mut notified => {}
+                    _ = check.tick() => {
+                        match check_auth_or_exit(&hub, &sender, &mut cursor, &db, &source).await {
+                            AuthStep::Open => {}
+                            AuthStep::Hold => hold_backoff = Some(HOLD_BACKOFF_INITIAL),
+                            AuthStep::Exit => break,
+                        }
+                    }
+                }
+            }
+        });
+        Ok(tokio_stream::wrappers::ReceiverStream::new(receiver))
+    }
+
     /// Human-bound stream: closes with a `reset` event as soon as the
     /// bound Session is no longer current — revoked, past its absolute
     /// lifetime, user disabled, or role changed
@@ -488,8 +826,8 @@ impl<R: RealtimeResource> RealtimeHub<R> {
     /// when the route group itself would still accept the session.
     ///
     /// A Session the database cannot answer for is neither current nor ended:
-    /// the stream stays open and rechecks on the next tick, because a restart
-    /// or an unreachable database must not log a reader out (issue #267).
+    /// the stream stays open and rechecks with bounded backoff, because a
+    /// restart or an unreachable database must not log a reader out.
     /// Open is not authorized, though: while the answer is missing the stream
     /// sends nothing and the cursor does not move, and the absolute lifetime
     /// `session_expires_at` (verified when the stream was opened) still ends
@@ -501,108 +839,34 @@ impl<R: RealtimeResource> RealtimeHub<R> {
         session_id: String,
         connected_role: String,
         session_expires_at: OffsetDateTime,
-    ) -> impl Stream<Item = Result<Event, Infallible>> + Send + 'static + use<R> {
-        let (sender, receiver) = tokio::sync::mpsc::channel(16);
-        let hub = self.clone();
-        let mut cursor = hub.initial_cursor(last_event_id);
-        tokio::spawn(async move {
-            let _connection = hub.connection_guard();
-            let mut check = tokio::time::interval(Duration::from_secs(1));
-            loop {
-                tokio::select! {
-                    _ = check.tick() => {
-                        if bound_session(&db, &session_id, &connected_role, session_expires_at)
-                            .await
-                            == BoundSession::Close
-                        {
-                            let _ = sender.send(Self::reset_event()).await;
-                            break;
-                        }
-                    }
-                    result = async {
-                        match bound_session(&db, &session_id, &connected_role, session_expires_at)
-                            .await
-                        {
-                            BoundSession::Close => {
-                                let _ = sender.send(Self::reset_event()).await;
-                                return true;
-                            }
-                            // The Session is neither confirmed nor revoked, so
-                            // nothing may be sent on its behalf. The cursor
-                            // stays where it was (no event is skipped) and the
-                            // loop comes back to ask again.
-                            BoundSession::Hold => {
-                                let _ = tokio::time::timeout(
-                                    Duration::from_secs(1),
-                                    hub.inner.notify.notified(),
-                                )
-                                .await;
-                                return false;
-                            }
-                            BoundSession::Open => {}
-                        }
-                        if let Some(invalidation) = hub.next_after(&mut cursor) {
-                            let closing = invalidation.closes_stream();
-                            let id = invalidation.event_id.to_string();
-                            let data = serde_json::to_string(&invalidation).expect("invalidation serializes");
-                            if sender.send(Ok(Event::default().id(id).event("invalidation").data(data))).await.is_err() { return true; }
-                            closing
-                        } else if hub.inner.state.lock().expect("SSE hub mutex poisoned").closed { true } else { hub.inner.notify.notified().await; false }
-                    } => {
-                        if result { break; }
-                    }
-                }
-            }
-        });
-        tokio_stream::wrappers::ReceiverStream::new(receiver)
+    ) -> Result<
+        impl Stream<Item = Result<Event, Infallible>> + Send + 'static + use<R>,
+        ConnectionLimitReached,
+    > {
+        self.spawn_bound_stream(
+            last_event_id,
+            db,
+            StreamAuthSource::Session {
+                session_id,
+                connected_role,
+                session_expires_at,
+            },
+        )
     }
 
-    /// Guest-bound stream: no Human Session. It stays open only while
-    /// anonymous Home is enabled; disabling Guest access closes every
-    /// open Guest stream with a `reset` (anonymous Home
-    /// closing actively closes all Guest streams).
+    /// Guest-bound stream: no Human Session. It stays open while anonymous
+    /// Home is enabled; disabling Guest access closes every open Guest stream
+    /// with a `reset`, while a transient database read failure holds the stream
+    /// open without advancing the cursor.
     pub(crate) fn stream_with_guest(
         &self,
         last_event_id: Option<u64>,
         db: std::sync::Arc<crate::database::ServerDatabase>,
-    ) -> impl Stream<Item = Result<Event, Infallible>> + Send + 'static + use<R> {
-        let (sender, receiver) = tokio::sync::mpsc::channel(16);
-        let hub = self.clone();
-        let mut cursor = hub.initial_cursor(last_event_id);
-        tokio::spawn(async move {
-            let _connection = hub.connection_guard();
-            let mut check = tokio::time::interval(Duration::from_secs(1));
-            loop {
-                tokio::select! {
-                    _ = check.tick() => {
-                        if crate::auth::site_access_mode(&db).await.ok()
-                            != Some(crate::auth::SiteAccessMode::Public)
-                        {
-                            let _ = sender.send(Self::reset_event()).await;
-                            break;
-                        }
-                    }
-                    result = async {
-                        if crate::auth::site_access_mode(&db).await.ok()
-                            != Some(crate::auth::SiteAccessMode::Public)
-                        {
-                            let _ = sender.send(Self::reset_event()).await;
-                            return true;
-                        }
-                        if let Some(invalidation) = hub.next_after(&mut cursor) {
-                            let closing = invalidation.closes_stream();
-                            let id = invalidation.event_id.to_string();
-                            let data = serde_json::to_string(&invalidation).expect("invalidation serializes");
-                            if sender.send(Ok(Event::default().id(id).event("invalidation").data(data))).await.is_err() { return true; }
-                            closing
-                        } else if hub.inner.state.lock().expect("SSE hub mutex poisoned").closed { true } else { hub.inner.notify.notified().await; false }
-                    } => {
-                        if result { break; }
-                    }
-                }
-            }
-        });
-        tokio_stream::wrappers::ReceiverStream::new(receiver)
+    ) -> Result<
+        impl Stream<Item = Result<Event, Infallible>> + Send + 'static + use<R>,
+        ConnectionLimitReached,
+    > {
+        self.spawn_bound_stream(last_event_id, db, StreamAuthSource::Guest)
     }
 }
 
@@ -622,6 +886,37 @@ pub(crate) struct CursorQuery {
 /// authorization or replay state.
 pub(crate) fn parse_cursor(last_event_id: Option<&str>, after: Option<&str>) -> Option<u64> {
     parse_last_event_id(last_event_id).or_else(|| parse_last_event_id(after))
+}
+
+/// Build an SSE response (with shared keepalive) or the 503 response when the
+/// global SSE stream cap is reached.
+pub(crate) fn sse_response<S>(
+    result: Result<S, ConnectionLimitReached>,
+    request_id: &str,
+) -> axum::response::Response
+where
+    S: Stream<Item = Result<Event, Infallible>> + Send + 'static,
+{
+    use axum::response::IntoResponse;
+    use axum::response::sse::{KeepAlive, Sse};
+    match result {
+        Ok(stream) => Sse::new(stream)
+            .keep_alive(
+                KeepAlive::new()
+                    .interval(keepalive_interval())
+                    .text("keepalive"),
+            )
+            .into_response(),
+        Err(ConnectionLimitReached) => (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            axum::Json(crate::http::ApiErrorBody::new(
+                "sse_connection_limit_reached",
+                "too many concurrent event streams",
+                request_id,
+            )),
+        )
+            .into_response(),
+    }
 }
 
 /// Keepalive policy shared by the Public and Admin streams.
@@ -867,13 +1162,16 @@ mod tests {
         .await
         .unwrap();
         let hub = RealtimeHub::<AdminResource>::new(8);
-        let mut stream = Box::pin(hub.stream_with_session(
-            None,
-            Arc::clone(&db),
-            session.session_id.clone(),
-            session.role.clone(),
-            session.expires_at,
-        ));
+        let mut stream = Box::pin(
+            hub.stream_with_session(
+                None,
+                Arc::clone(&db),
+                session.session_id.clone(),
+                session.role.clone(),
+                session.expires_at,
+            )
+            .unwrap(),
+        );
         crate::auth::revoke_session(&db, &session.session_id)
             .await
             .unwrap();
@@ -912,13 +1210,16 @@ mod tests {
         .await
         .unwrap();
         let hub = RealtimeHub::<AdminResource>::new(8);
-        let mut stream = Box::pin(hub.stream_with_session(
-            None,
-            Arc::clone(&db),
-            session.session_id.clone(),
-            session.role.clone(),
-            session.expires_at,
-        ));
+        let mut stream = Box::pin(
+            hub.stream_with_session(
+                None,
+                Arc::clone(&db),
+                session.session_id.clone(),
+                session.role.clone(),
+                session.expires_at,
+            )
+            .unwrap(),
+        );
         db.pool().close().await;
         let item = tokio::time::timeout(Duration::from_millis(2_500), stream.next()).await;
         assert!(
@@ -950,15 +1251,18 @@ mod tests {
         .await
         .unwrap();
         let hub = RealtimeHub::<AdminResource>::new(8);
-        let mut stream = Box::pin(hub.stream_with_session(
-            None,
-            Arc::clone(&db),
-            session.session_id.clone(),
-            session.role.clone(),
-            // The lifetime the Server verified when this stream was opened,
-            // already past — as if the stream had been open long enough.
-            crate::auth::now_utc() - time::Duration::seconds(1),
-        ));
+        let mut stream = Box::pin(
+            hub.stream_with_session(
+                None,
+                Arc::clone(&db),
+                session.session_id.clone(),
+                session.role.clone(),
+                // The lifetime the Server verified when this stream was opened,
+                // already past — as if the stream had been open long enough.
+                crate::auth::now_utc() - time::Duration::seconds(1),
+            )
+            .unwrap(),
+        );
         db.pool().close().await;
         let item = tokio::time::timeout(Duration::from_secs(3), stream.next())
             .await
@@ -986,13 +1290,16 @@ mod tests {
         .await
         .unwrap();
         let hub = RealtimeHub::<AdminResource>::new(8);
-        let mut stream = Box::pin(hub.stream_with_session(
-            None,
-            Arc::clone(&db),
-            session.session_id.clone(),
-            session.role.clone(),
-            session.expires_at,
-        ));
+        let mut stream = Box::pin(
+            hub.stream_with_session(
+                None,
+                Arc::clone(&db),
+                session.session_id.clone(),
+                session.role.clone(),
+                session.expires_at,
+            )
+            .unwrap(),
+        );
         sqlx::query("UPDATE users SET role = 'viewer' WHERE username = 'admin'")
             .execute(db.pool())
             .await
@@ -1021,7 +1328,7 @@ mod tests {
         .await
         .unwrap();
         let hub = RealtimeHub::<AdminResource>::new(8);
-        let mut stream = Box::pin(hub.stream_with_guest(None, Arc::clone(&db)));
+        let mut stream = Box::pin(hub.stream_with_guest(None, Arc::clone(&db)).unwrap());
         sqlx::query(
             "UPDATE server_settings SET setting_value = 'private' WHERE setting_key = 'site_access_mode'",
         )
@@ -1038,5 +1345,296 @@ mod tests {
                 == crate::auth::SiteAccessMode::Private,
             "anonymous Home must be disabled again"
         );
+    }
+
+    async fn wait_for_connections<R: RealtimeResource>(hub: &RealtimeHub<R>, expected: u64) {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+        while hub.active_connections() != expected {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for active_connections == {expected}, still {}",
+                hub.active_connections()
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_session_stream_releases_connection_immediately_while_hub_is_quiet() {
+        let (_dir, db, config) = stream_db().await;
+        let (session, _) = crate::auth::login(
+            &db,
+            &config,
+            "admin",
+            "correct horse battery",
+            None,
+            "Unknown",
+        )
+        .await
+        .unwrap();
+        let hub = RealtimeHub::<AdminResource>::new(8);
+        let stream = Box::pin(
+            hub.stream_with_session(
+                None,
+                Arc::clone(&db),
+                session.session_id,
+                session.role,
+                session.expires_at,
+            )
+            .unwrap(),
+        );
+        wait_for_connections(&hub, 1).await;
+        drop(stream);
+        wait_for_connections(&hub, 0).await;
+    }
+
+    #[tokio::test]
+    async fn dropping_guest_stream_releases_connection_immediately_while_hub_is_quiet() {
+        let (_dir, db, _config) = stream_db().await;
+        sqlx::query(
+            "UPDATE server_settings SET setting_value = 'public' WHERE setting_key = 'site_access_mode'",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+        let hub = RealtimeHub::<PublicResource>::new(8);
+        let stream = Box::pin(hub.stream_with_guest(None, Arc::clone(&db)).unwrap());
+        wait_for_connections(&hub, 1).await;
+        drop(stream);
+        wait_for_connections(&hub, 0).await;
+    }
+
+    #[tokio::test]
+    async fn dropping_stream_while_database_is_unavailable_releases_connection_immediately() {
+        let (_dir, db, config) = stream_db().await;
+        let (session, _) = crate::auth::login(
+            &db,
+            &config,
+            "admin",
+            "correct horse battery",
+            None,
+            "Unknown",
+        )
+        .await
+        .unwrap();
+        let hub = RealtimeHub::<AdminResource>::new(8);
+        let stream = Box::pin(
+            hub.stream_with_session(
+                None,
+                Arc::clone(&db),
+                session.session_id,
+                session.role,
+                session.expires_at,
+            )
+            .unwrap(),
+        );
+        wait_for_connections(&hub, 1).await;
+        db.pool().close().await;
+        hub.publish(AdminResource::Node, Some("trigger-hold"));
+        tokio::task::yield_now().await;
+        drop(stream);
+        wait_for_connections(&hub, 0).await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_closes_bound_stream_promptly_when_database_is_unavailable() {
+        let (_dir, db, config) = stream_db().await;
+        sqlx::query(
+            "UPDATE server_settings SET setting_value = 'public' WHERE setting_key = 'site_access_mode'",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+        let (session, _) = crate::auth::login(
+            &db,
+            &config,
+            "admin",
+            "correct horse battery",
+            None,
+            "Unknown",
+        )
+        .await
+        .unwrap();
+        let admin_hub = RealtimeHub::<AdminResource>::new(8);
+        let public_hub = RealtimeHub::<PublicResource>::new(8);
+        let mut session_stream = Box::pin(
+            admin_hub
+                .stream_with_session(
+                    None,
+                    Arc::clone(&db),
+                    session.session_id,
+                    session.role,
+                    session.expires_at,
+                )
+                .unwrap(),
+        );
+        let mut guest_stream =
+            Box::pin(public_hub.stream_with_guest(None, Arc::clone(&db)).unwrap());
+
+        db.pool().close().await;
+        admin_hub.shutdown();
+        public_hub.shutdown();
+
+        let item = tokio::time::timeout(Duration::from_millis(500), session_stream.next())
+            .await
+            .expect("session stream must emit shutdown promptly while DB is unavailable")
+            .expect("session stream must emit ServerShutdown before closing");
+        assert!(item.is_ok());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), session_stream.next())
+                .await
+                .expect("session stream must terminate after shutdown")
+                .is_none()
+        );
+        wait_for_connections(&admin_hub, 0).await;
+
+        let item = tokio::time::timeout(Duration::from_millis(500), guest_stream.next())
+            .await
+            .expect("guest stream must emit shutdown promptly while DB is unavailable")
+            .expect("guest stream must emit ServerShutdown before closing");
+        assert!(item.is_ok());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), guest_stream.next())
+                .await
+                .expect("guest stream must terminate after shutdown")
+                .is_none()
+        );
+        wait_for_connections(&public_hub, 0).await;
+    }
+
+    #[tokio::test]
+    async fn unreadable_database_keeps_the_guest_stream_open() {
+        let (_dir, db, _config) = stream_db().await;
+        sqlx::query(
+            "UPDATE server_settings SET setting_value = 'public' WHERE setting_key = 'site_access_mode'",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+        let hub = RealtimeHub::<PublicResource>::new(8);
+        let mut stream = Box::pin(hub.stream_with_guest(None, Arc::clone(&db)).unwrap());
+        db.pool().close().await;
+        let item = tokio::time::timeout(Duration::from_millis(2_500), stream.next()).await;
+        assert!(
+            item.is_err(),
+            "an unreadable database must not end the guest stream with a reset event"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rapid_publishes_never_lose_wakeups() {
+        let (_dir, db, config) = stream_db().await;
+        let (session, _) = crate::auth::login(
+            &db,
+            &config,
+            "admin",
+            "correct horse battery",
+            None,
+            "Unknown",
+        )
+        .await
+        .unwrap();
+        let hub = RealtimeHub::<AdminResource>::new(64);
+        let mut stream = Box::pin(
+            hub.stream_with_session(
+                None,
+                Arc::clone(&db),
+                session.session_id,
+                session.role,
+                session.expires_at,
+            )
+            .unwrap(),
+        );
+        wait_for_connections(&hub, 1).await;
+
+        for round in 0..50 {
+            let expected_id = hub.publish(AdminResource::Node, Some(format!("node-{round}")));
+            let item = tokio::time::timeout(Duration::from_millis(250), stream.next())
+                .await
+                .unwrap_or_else(|_| panic!("round {round} timed out waiting for wakeup"))
+                .expect("stream must stay open")
+                .expect("event must serialize");
+            let debug_text = format!("{item:?}");
+            assert!(
+                debug_text.contains(&expected_id.to_string()),
+                "round {round}: expected event id {expected_id} in {debug_text}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_connection_limit_caps_concurrent_streams_across_hubs_and_recovers_on_drop() {
+        let (_dir, db, config) = stream_db().await;
+        sqlx::query(
+            "UPDATE server_settings SET setting_value = 'public' WHERE setting_key = 'site_access_mode'",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+        let (session, _) = crate::auth::login(
+            &db,
+            &config,
+            "admin",
+            "correct horse battery",
+            None,
+            "Unknown",
+        )
+        .await
+        .unwrap();
+        let limit = SseConnectionLimit::new(2);
+        let public_hub = RealtimeHub::<PublicResource>::new_with_limit(8, limit.clone());
+        let admin_hub = RealtimeHub::<AdminResource>::new_with_limit(8, limit);
+
+        let public_stream = Box::pin(
+            public_hub
+                .stream_with_guest(None, Arc::clone(&db))
+                .expect("first stream fits limit"),
+        );
+        let admin_stream = Box::pin(
+            admin_hub
+                .stream_with_session(
+                    None,
+                    Arc::clone(&db),
+                    session.session_id.clone(),
+                    session.role.clone(),
+                    session.expires_at,
+                )
+                .expect("second stream fits limit"),
+        );
+
+        assert!(
+            public_hub.stream_with_guest(None, Arc::clone(&db)).is_err(),
+            "public hub must reject stream above shared cap"
+        );
+        assert!(
+            admin_hub
+                .stream_with_session(
+                    None,
+                    Arc::clone(&db),
+                    session.session_id.clone(),
+                    session.role.clone(),
+                    session.expires_at,
+                )
+                .is_err(),
+            "admin hub must reject stream above shared cap"
+        );
+
+        drop(public_stream);
+        wait_for_connections(&public_hub, 0).await;
+
+        let reopened = admin_hub.stream_with_session(
+            None,
+            Arc::clone(&db),
+            session.session_id,
+            session.role,
+            session.expires_at,
+        );
+        assert!(
+            reopened.is_ok(),
+            "dropping a stream on one hub must free capacity for the other hub"
+        );
+        drop(reopened);
+        drop(admin_stream);
+        wait_for_connections(&admin_hub, 0).await;
     }
 }

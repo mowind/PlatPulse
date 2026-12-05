@@ -7,17 +7,13 @@
 //! route except `POST /login` requires a valid human Session; the session
 //! guard itself lives in `super` and is attached in `build_app`.
 
-use std::pin::Pin;
-
 use axum::body::Bytes;
 use axum::extract::{Extension, Path, Query, Request, State};
 use axum::http::header::{self, HeaderValue};
 use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::Next;
-use axum::response::sse::{KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use tokio_stream::Stream;
 
 use crate::http::realtime;
 
@@ -40,28 +36,27 @@ use crate::public_projection::{BlockHistoryRange, PublicProjection, Unavailable}
     get,
     path = "/api/public/v1/events",
     tag = "public",
-    responses((
-        status = 200,
-        description = "Public invalidation stream (human-bound or Guest-bound when anonymous Home is enabled). Each `invalidation` or `reset` event carries one Invalidation Event as JSON data.",
-        content_type = "text/event-stream",
-        body = realtime::Invalidation<realtime::PublicResource>
-    ))
+    responses(
+        (
+            status = 200,
+            description = "Public invalidation stream (human-bound or Guest-bound when anonymous Home is enabled). Each `invalidation` or `reset` event carries one Invalidation Event as JSON data.",
+            content_type = "text/event-stream",
+            body = realtime::Invalidation<realtime::PublicResource>
+        ),
+        (
+            status = 503,
+            description = "Server concurrent SSE connection limit reached",
+            body = crate::http::ApiErrorBody
+        ),
+    )
 )]
 pub(crate) async fn public_events(
     State(state): State<AppState>,
+    Extension(request_id): Extension<RequestId>,
     headers: HeaderMap,
     Query(query): Query<realtime::CursorQuery>,
     session: Option<Extension<AuthenticatedSession>>,
-) -> Sse<
-    axum::response::sse::KeepAliveStream<
-        Pin<
-            Box<
-                dyn Stream<Item = Result<axum::response::sse::Event, std::convert::Infallible>>
-                    + Send,
-            >,
-        >,
-    >,
-> {
+) -> Response {
     let cursor = realtime::parse_cursor(
         headers.get("last-event-id").and_then(|v| v.to_str().ok()),
         query.after.as_deref(),
@@ -69,27 +64,24 @@ pub(crate) async fn public_events(
     // Human sessions bind the stream to the connected role so revoke,
     // expiry, disable, and role change all close it; anonymous Guests are
     // bound to the Site Access Mode (design §10.2).
-    let stream: Pin<
-        Box<dyn Stream<Item = Result<axum::response::sse::Event, std::convert::Infallible>> + Send>,
-    > = match session {
-        Some(Extension(session)) => Box::pin(state.public_realtime().stream_with_session(
-            cursor,
-            state.database(),
-            session.0.session_id.clone(),
-            session.0.role.clone(),
-            session.0.expires_at,
-        )),
-        None => Box::pin(
+    match session {
+        Some(Extension(session)) => realtime::sse_response(
+            state.public_realtime().stream_with_session(
+                cursor,
+                state.database(),
+                session.0.session_id.clone(),
+                session.0.role.clone(),
+                session.0.expires_at,
+            ),
+            &request_id.0,
+        ),
+        None => realtime::sse_response(
             state
                 .public_realtime()
                 .stream_with_guest(cursor, state.database()),
+            &request_id.0,
         ),
-    };
-    Sse::new(stream).keep_alive(
-        KeepAlive::new()
-            .interval(realtime::keepalive_interval())
-            .text("keepalive"),
-    )
+    }
 }
 async fn group_middleware(request: Request, next: Next) -> Response {
     let mut response = next.run(request).await;
