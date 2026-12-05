@@ -40,28 +40,27 @@ use crate::public_projection::{BlockHistoryRange, PublicProjection, Unavailable}
     get,
     path = "/api/public/v1/events",
     tag = "public",
-    responses((
-        status = 200,
-        description = "Public invalidation stream (human-bound or Guest-bound when anonymous Home is enabled). Each `invalidation` or `reset` event carries one Invalidation Event as JSON data.",
-        content_type = "text/event-stream",
-        body = realtime::Invalidation<realtime::PublicResource>
-    ))
+    responses(
+        (
+            status = 200,
+            description = "Public invalidation stream (human-bound or Guest-bound when anonymous Home is enabled). Each `invalidation` or `reset` event carries one Invalidation Event as JSON data.",
+            content_type = "text/event-stream",
+            body = realtime::Invalidation<realtime::PublicResource>
+        ),
+        (
+            status = 503,
+            description = "Server concurrent SSE connection limit reached",
+            body = crate::http::ApiErrorBody
+        ),
+    )
 )]
 pub(crate) async fn public_events(
     State(state): State<AppState>,
+    Extension(request_id): Extension<RequestId>,
     headers: HeaderMap,
     Query(query): Query<realtime::CursorQuery>,
     session: Option<Extension<AuthenticatedSession>>,
-) -> Sse<
-    axum::response::sse::KeepAliveStream<
-        Pin<
-            Box<
-                dyn Stream<Item = Result<axum::response::sse::Event, std::convert::Infallible>>
-                    + Send,
-            >,
-        >,
-    >,
-> {
+) -> Response {
     let cursor = realtime::parse_cursor(
         headers.get("last-event-id").and_then(|v| v.to_str().ok()),
         query.after.as_deref(),
@@ -72,24 +71,45 @@ pub(crate) async fn public_events(
     let stream: Pin<
         Box<dyn Stream<Item = Result<axum::response::sse::Event, std::convert::Infallible>> + Send>,
     > = match session {
-        Some(Extension(session)) => Box::pin(state.public_realtime().stream_with_session(
+        Some(Extension(session)) => match state.public_realtime().stream_with_session(
             cursor,
             state.database(),
             session.0.session_id.clone(),
             session.0.role.clone(),
             session.0.expires_at,
-        )),
-        None => Box::pin(
-            state
-                .public_realtime()
-                .stream_with_guest(cursor, state.database()),
-        ),
+        ) {
+            Ok(stream) => Box::pin(stream),
+            Err(realtime::ConnectionLimitReached) => {
+                return error_response(
+                    &request_id.0,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "sse_connection_limit_reached",
+                    "too many concurrent event streams",
+                );
+            }
+        },
+        None => match state
+            .public_realtime()
+            .stream_with_guest(cursor, state.database())
+        {
+            Ok(stream) => Box::pin(stream),
+            Err(realtime::ConnectionLimitReached) => {
+                return error_response(
+                    &request_id.0,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "sse_connection_limit_reached",
+                    "too many concurrent event streams",
+                );
+            }
+        },
     };
-    Sse::new(stream).keep_alive(
-        KeepAlive::new()
-            .interval(realtime::keepalive_interval())
-            .text("keepalive"),
-    )
+    Sse::new(stream)
+        .keep_alive(
+            KeepAlive::new()
+                .interval(realtime::keepalive_interval())
+                .text("keepalive"),
+        )
+        .into_response()
 }
 async fn group_middleware(request: Request, next: Next) -> Response {
     let mut response = next.run(request).await;

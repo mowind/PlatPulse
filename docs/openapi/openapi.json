@@ -2337,6 +2337,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Server concurrent SSE connection limit reached",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
           }
         }
       }
@@ -7153,6 +7163,16 @@
               "text/event-stream": {
                 "schema": {
                   "$ref": "#/components/schemas/Invalidation_PublicResource"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Server concurrent SSE connection limit reached",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
                 }
               }
             }
