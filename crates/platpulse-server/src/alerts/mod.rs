@@ -1232,7 +1232,9 @@ pub async fn extract_input(
             let row = sqlx::query_as::<_, (Option<f64>, Option<String>)>(
                 // PostgreSQL computes MAX over a numeric expression as NUMERIC, which the
                 // Any driver cannot decode; both backends accept this cast (ADR 0013).
-                "SELECT CAST(MAX(used_bytes * 1.0 / total_bytes) AS DOUBLE PRECISION), MAX(updated_at) FROM current_host_disk_mounts WHERE agent_id = $1",
+                // Zero-capacity mounts (pseudo/FUSE filesystems) have no meaningful usage
+                // ratio and must be skipped rather than dividing by zero on PostgreSQL.
+                "SELECT CAST(MAX(CASE WHEN total_bytes > 0 THEN used_bytes * 1.0 / total_bytes END) AS DOUBLE PRECISION), MAX(updated_at) FROM current_host_disk_mounts WHERE agent_id = $1",
             )
             .bind(subject_key)
             .fetch_one(&mut *executor)
@@ -3301,6 +3303,46 @@ mod tests {
         )
         .await;
         assert_eq!(input.kind_str(), "unknown");
+    }
+
+    #[tokio::test]
+    async fn host_disk_pressure_ignores_zero_capacity_mounts() {
+        let (_dir, pool) = test_pool().await;
+        seed_subject(&pool, "agent-a", "node-a").await;
+        let now = base_time();
+        let now_text = format_rfc3339(now);
+
+        sqlx::query("INSERT INTO current_host_disk_mounts (agent_id, mount_path, total_bytes, used_bytes, updated_at) VALUES ('agent-a', '/sys/fs/fuse/connections', 0, 0, $1)")
+            .bind(&now_text)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let input = extract(
+            &pool,
+            "host.disk_pressure",
+            SubjectKind::Host,
+            "agent-a",
+            now,
+        )
+        .await;
+        assert_eq!(input.kind_str(), "unknown");
+
+        sqlx::query("INSERT INTO current_host_disk_mounts (agent_id, mount_path, total_bytes, used_bytes, updated_at) VALUES ('agent-a', '/var/lib/platon', 1000, 920, $1)")
+            .bind(&now_text)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let input = extract(
+            &pool,
+            "host.disk_pressure",
+            SubjectKind::Host,
+            "agent-a",
+            now,
+        )
+        .await;
+        assert_eq!(input.kind_str(), "known");
+        assert_eq!(input.value(), Some(92.0));
+        assert!(input.fires(90.0));
     }
 
     #[tokio::test]

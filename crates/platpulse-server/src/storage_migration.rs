@@ -3166,4 +3166,47 @@ mod tests {
         .await
         .expect("read the Audit Event sequence")
     }
+
+    #[tokio::test]
+    async fn a_resumed_cutover_deployment_keeps_resumed_state_after_storage_migration() {
+        let Some(target) = crate::test_support::optional_postgres_connect_config().await else {
+            eprintln!(
+                "skipping the resumed cutover migration check: {} is unset, so there is no PostgreSQL target; the PostgreSQL CI jobs set it",
+                crate::test_support::TEST_POSTGRES_URL_ENV
+            );
+            return;
+        };
+        let dir = TempDir::new().expect("a temporary directory");
+        let (source, _) = seeded_source(dir.path()).await;
+        let database = crate::database::initialize(source.clone())
+            .await
+            .expect("open the SQLite source deployment");
+        sqlx::query(
+            "INSERT INTO inventory_migration (singleton, protocol_major, preserved_revision, previous_sha256, fingerprint_sha256, converted_at) VALUES (1, 2, 1, 'prev-sha', 'fp-sha', '2026-10-20T00:00:00Z')",
+        )
+        .execute(database.pool())
+        .await
+        .expect("record the conversion");
+        sqlx::query(
+            "INSERT INTO inventory_cutover (singleton, state, resumed_at, checkpoint_manifest_sha256, conversion_manifest_sha256, agent_id, protocol_major, preserved_revision, previous_sha256, fingerprint_sha256) VALUES (1, 'resumed', '2026-10-20T00:05:00Z', 'cp-sha', 'conv-sha', 'agent-1', 2, 1, 'prev-sha', 'fp-sha')",
+        )
+        .execute(database.pool())
+        .await
+        .expect("record the resumed cutover");
+        database.close().await;
+
+        migrate_deployment(&source, &target, &mut |_| {})
+            .await
+            .expect("migrate resumed SQLite deployment");
+
+        let migrated = ServerDatabase::open_existing(target)
+            .await
+            .expect("open migrated PostgreSQL target");
+        assert_eq!(
+            migrated.inventory_cutover(),
+            crate::cutover::InventoryCutover::Resumed
+        );
+        assert!(migrated.inventory_cutover().v1_replay_only());
+        migrated.close().await;
+    }
 }

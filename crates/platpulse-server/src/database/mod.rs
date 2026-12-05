@@ -628,21 +628,14 @@ impl ServerDatabase {
                 unreachable!("a SQLite backend is always opened from a SQLite configuration")
             }
         }
-        // Resolve the durable Inventory protocol mode once at startup. A
-        // converted deployment (issue #191) stays gated until the coordinated
-        // cutover is resumed (issue #192); a fresh or pre-conversion
-        // deployment keeps the ordinary v1/v2 behaviour.
-        //
-        // The conversion marker is a SQLite file migration, so only a SQLite
-        // deployment can carry it. A PostgreSQL baseline is created directly in
-        // the current protocol and the cutover tooling refuses that backend
-        // (`require_sqlite_storage`), so there is nothing to gate.
-        match backend {
-            Backend::Sqlite(_) => crate::cutover::detect_inventory_cutover(pool)
-                .await
-                .map_err(ServerDatabaseError::IntegrityQuery),
-            Backend::Postgres(_) => Ok(crate::cutover::InventoryCutover::NotConverted),
-        }
+        // Resolve the durable Inventory protocol mode once at startup on both
+        // Storage Backends. A deployment migrated from SQLite to PostgreSQL
+        // carries its `inventory_migration` and `inventory_cutover` rows across
+        // the move, so PostgreSQL must honour the same resumed / awaiting-resume
+        // gate instead of reopening frozen v1 ingestion.
+        crate::cutover::detect_inventory_cutover(pool)
+            .await
+            .map_err(ServerDatabaseError::IntegrityQuery)
     }
 
     /// Filesystem path of the validated Server SQLite database. It is
@@ -1876,5 +1869,44 @@ mod tests {
             )),
             "INSERT INTO t (a, b) VALUES ($1,$2),($3,$4)"
         );
+    }
+
+    #[tokio::test]
+    async fn startup_resolves_inventory_cutover_markers_across_restarts() {
+        let dir = tempdir().unwrap();
+        let database = crate::test_support::test_database_in(dir.path()).await;
+        assert_eq!(
+            database.inventory_cutover(),
+            crate::cutover::InventoryCutover::NotConverted
+        );
+
+        sqlx::query(
+            "INSERT INTO inventory_migration (singleton, protocol_major, preserved_revision, previous_sha256, fingerprint_sha256, converted_at) VALUES (1, 2, 7, 'prev-sha', 'fp-sha', '2026-10-20T00:00:00Z')",
+        )
+        .execute(database.pool())
+        .await
+        .unwrap();
+        database.close().await;
+
+        let awaiting = crate::test_support::test_database_in(dir.path()).await;
+        assert_eq!(
+            awaiting.inventory_cutover(),
+            crate::cutover::InventoryCutover::AwaitingResume
+        );
+
+        sqlx::query(
+            "INSERT INTO inventory_cutover (singleton, state, resumed_at, checkpoint_manifest_sha256, conversion_manifest_sha256, agent_id, protocol_major, preserved_revision, previous_sha256, fingerprint_sha256) VALUES (1, 'resumed', '2026-10-20T00:05:00Z', 'cp-sha', 'conv-sha', 'agent-1', 2, 7, 'prev-sha', 'fp-sha')",
+        )
+        .execute(awaiting.pool())
+        .await
+        .unwrap();
+        awaiting.close().await;
+
+        let resumed = crate::test_support::test_database_in(dir.path()).await;
+        assert_eq!(
+            resumed.inventory_cutover(),
+            crate::cutover::InventoryCutover::Resumed
+        );
+        resumed.close().await;
     }
 }

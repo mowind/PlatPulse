@@ -164,22 +164,16 @@ struct CutoverRow {
 }
 
 /// Resolve the runtime Inventory protocol mode from a Server database pool.
+///
+/// Called after migrations and startup schema verification, so both
+/// `inventory_migration` and `inventory_cutover` exist on SQLite and
+/// PostgreSQL alike.
 pub async fn detect_inventory_cutover(
     pool: &sqlx::AnyPool,
 ) -> Result<InventoryCutover, sqlx::Error> {
-    let migrated_table: Option<String> = sqlx::query_scalar(
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'inventory_migration'",
-    )
-    .fetch_optional(pool)
-    .await?;
-    let converted: i64 = match migrated_table {
-        Some(_) => {
-            sqlx::query_scalar("SELECT COUNT(*) FROM inventory_migration")
-                .fetch_one(pool)
-                .await?
-        }
-        None => 0,
-    };
+    let converted: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM inventory_migration")
+        .fetch_one(pool)
+        .await?;
     if converted == 0 {
         return Ok(InventoryCutover::NotConverted);
     }
