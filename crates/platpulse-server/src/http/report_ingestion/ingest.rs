@@ -2267,4 +2267,67 @@ mod tests {
             2
         );
     }
+
+    #[tokio::test]
+    async fn report_with_zero_capacity_disk_mount_ingests_and_does_not_abort_alert_sweep() {
+        let (_dir, state, agent_id) = state_with_agent().await;
+        let mut raw: serde_json::Value = serde_json::from_slice(include_bytes!(
+            "../../../../platpulse-core/tests/fixtures/report_v1_minimal.json"
+        ))
+        .unwrap();
+        restamp_fixture(&mut raw, crate::auth::now_utc());
+        raw["host"]["disk"]["latest"]["mounts"] = serde_json::json!([
+            {
+                "mount_path": "/sys/fs/fuse/connections",
+                "total_bytes": 0,
+                "used_bytes": 0
+            }
+        ]);
+
+        let receipt = submit(&state, &agent_id, serde_json::to_vec(&raw).unwrap()).await;
+        assert_eq!(
+            receipt.disposition,
+            platpulse_core::ReceiptDisposition::Accepted
+        );
+
+        crate::alerts::sweep(&state)
+            .await
+            .expect("alerts::sweep succeeds with a zero-capacity mount");
+    }
+
+    #[tokio::test]
+    async fn resumed_cutover_refuses_new_v1_reports_after_restart() {
+        let (dir, state, agent_id) = state_with_agent().await;
+        sqlx::query(
+            "INSERT INTO inventory_migration (singleton, protocol_major, preserved_revision, previous_sha256, fingerprint_sha256, converted_at) VALUES (1, 2, 1, 'prev-sha', 'fp-sha', '2026-10-20T00:00:00Z')",
+        )
+        .execute(state.db().pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO inventory_cutover (singleton, state, resumed_at, checkpoint_manifest_sha256, conversion_manifest_sha256, agent_id, protocol_major, preserved_revision, previous_sha256, fingerprint_sha256) VALUES (1, 'resumed', '2026-10-20T00:05:00Z', 'cp-sha', 'conv-sha', $1, 2, 1, 'prev-sha', 'fp-sha')",
+        )
+        .bind(&agent_id)
+        .execute(state.db().pool())
+        .await
+        .unwrap();
+
+        state.db().pool().close().await;
+        drop(state);
+        let state = restart(&dir).await;
+        assert_eq!(
+            state.db().inventory_cutover(),
+            crate::cutover::InventoryCutover::Resumed
+        );
+
+        let mut raw: serde_json::Value = serde_json::from_slice(include_bytes!(
+            "../../../../platpulse-core/tests/fixtures/report_v1_minimal.json"
+        ))
+        .unwrap();
+        restamp_fixture(&mut raw, crate::auth::now_utc());
+        let response = submit_response(&state, &agent_id, serde_json::to_vec(&raw).unwrap()).await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = body_json(response).await;
+        assert_eq!(body["error"]["code"], "report_not_replayable");
+    }
 }
