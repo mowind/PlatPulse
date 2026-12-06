@@ -17,6 +17,7 @@ use crate::gap::HistoryGap;
 use crate::identity::{AgentId, BootId, NodeId, ReportId};
 use crate::inventory::{NodeInventory, ReportInventory};
 use crate::observation::{HostObservation, NodeChainObservation, NodeObservation, PeerSnapshot};
+use crate::protocol::{check_block_height, check_i64_range};
 use crate::time::{Rfc3339, check_timestamp};
 
 /// Envelope field name of the Block Summary chain timestamp; the single
@@ -378,25 +379,15 @@ impl<I: ReportInventory> AgentReport<I> {
             if let Some(rpc) = &obs.chain.rpc.latest {
                 check_len("rpc.client_version", &rpc.client_version, 256)?;
                 check_entries("rpc.namespaces", rpc.namespaces.len(), 64)?;
-                let mut seen_namespaces = HashSet::with_capacity(rpc.namespaces.len());
                 for namespace in &rpc.namespaces {
                     check_len("rpc.namespaces[]", namespace, 64)?;
-                    if !seen_namespaces.insert(namespace.as_str()) {
-                        return Err(WireError::ValueOutOfRange {
-                            field: "rpc.namespaces",
-                        });
-                    }
                 }
+                check_unique("rpc.namespaces", rpc.namespaces.iter().map(String::as_str))?;
                 check_entries("rpc.methods", rpc.methods.len(), 512)?;
-                let mut seen_methods = HashSet::with_capacity(rpc.methods.len());
                 for method in &rpc.methods {
                     check_len("rpc.methods[]", method, 128)?;
-                    if !seen_methods.insert(method.as_str()) {
-                        return Err(WireError::ValueOutOfRange {
-                            field: "rpc.methods",
-                        });
-                    }
                 }
+                check_unique("rpc.methods", rpc.methods.iter().map(String::as_str))?;
             }
             if let Some(metadata) = &obs.chain.static_metadata.latest {
                 if let Some(enode) = &metadata.enode {
@@ -585,14 +576,12 @@ fn validate_host_components(host: &HostObservation) -> Result<(), WireError> {
     }
     if let Some(disk) = &host.disk.latest {
         check_entries("disk.mounts", disk.mounts.len(), 128)?;
-        let mut seen_mounts = HashSet::with_capacity(disk.mounts.len());
+        check_unique(
+            "disk.mounts[].mount_path",
+            disk.mounts.iter().map(|mount| mount.mount_path.as_str()),
+        )?;
         for mount in &disk.mounts {
             check_len("disk.mounts[].mount_path", &mount.mount_path, 4096)?;
-            if !seen_mounts.insert(mount.mount_path.as_str()) {
-                return Err(WireError::ValueOutOfRange {
-                    field: "disk.mounts[].mount_path",
-                });
-            }
             check_i64_range("disk.mounts[].total_bytes", mount.total_bytes)?;
             check_i64_range("disk.mounts[].used_bytes", mount.used_bytes)?;
             if mount.used_bytes > mount.total_bytes {
@@ -624,13 +613,7 @@ fn validate_host_components(host: &HostObservation) -> Result<(), WireError> {
             check_timestamp("host.spool.last_delivery_at", at)?;
         }
         if let Some((from, to)) = spool.dropped_sequence_range {
-            check_i64_range("host.spool.dropped_sequence_range", from)?;
-            check_i64_range("host.spool.dropped_sequence_range", to)?;
-            if from > to {
-                return Err(WireError::ValueOutOfRange {
-                    field: "host.spool.dropped_sequence_range",
-                });
-            }
+            check_i64_pair("host.spool.dropped_sequence_range", from, to)?;
         }
         if let Some((from, to)) = spool.dropped_time_range {
             check_timestamp("host.spool.dropped_time_range", from)?;
@@ -667,13 +650,7 @@ fn validate_host_components(host: &HostObservation) -> Result<(), WireError> {
             check_timestamp("host.spool.shutdown_finished_at", at)?;
         }
         if let Some((from, to)) = spool.shutdown_unresolved_range {
-            check_i64_range("host.spool.shutdown_unresolved_range", from)?;
-            check_i64_range("host.spool.shutdown_unresolved_range", to)?;
-            if from > to {
-                return Err(WireError::ValueOutOfRange {
-                    field: "host.spool.shutdown_unresolved_range",
-                });
-            }
+            check_i64_pair("host.spool.shutdown_unresolved_range", from, to)?;
         }
     }
     Ok(())
@@ -791,15 +768,23 @@ fn validate_peer_snapshot(
     Ok(())
 }
 
-fn check_i64_range(field: &'static str, value: u64) -> Result<(), WireError> {
-    if value > i64::MAX as u64 {
-        return Err(WireError::ValueOutOfRange { field });
+fn check_unique<'a>(
+    field: &'static str,
+    values: impl IntoIterator<Item = &'a str>,
+) -> Result<(), WireError> {
+    let mut seen = HashSet::new();
+    for value in values {
+        if !seen.insert(value) {
+            return Err(WireError::ValueOutOfRange { field });
+        }
     }
     Ok(())
 }
 
-fn check_block_height(field: &'static str, value: u64) -> Result<(), WireError> {
-    if value > crate::protocol::MAX_BLOCK_HEIGHT {
+fn check_i64_pair(field: &'static str, from: u64, to: u64) -> Result<(), WireError> {
+    check_i64_range(field, from)?;
+    check_i64_range(field, to)?;
+    if from > to {
         return Err(WireError::ValueOutOfRange { field });
     }
     Ok(())

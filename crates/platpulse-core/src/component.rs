@@ -262,16 +262,8 @@ pub(crate) fn validate_component<T>(
         // time; an Agent report carrying it falsifies freshness evidence.
         return Err(WireError::ComponentCarriesReceivedAt { component });
     }
-    if obs.state_revision > i64::MAX as u64 {
-        return Err(WireError::ValueOutOfRange {
-            field: "component.state_revision",
-        });
-    }
-    if obs.value_revision > i64::MAX as u64 {
-        return Err(WireError::ValueOutOfRange {
-            field: "component.value_revision",
-        });
-    }
+    crate::protocol::check_i64_range("component.state_revision", obs.state_revision)?;
+    crate::protocol::check_i64_range("component.value_revision", obs.value_revision)?;
     if let Some(at) = obs.attempted_at {
         crate::time::check_timestamp("component.attempted_at", at)?;
     }

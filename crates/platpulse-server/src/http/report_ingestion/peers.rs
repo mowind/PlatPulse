@@ -6,6 +6,15 @@ use sqlx::{Any, FromRow, Transaction};
 use crate::peer_history::PeerPresenceDelta;
 use platpulse_core::observation::{PeerDirection, PeerSnapshot};
 
+fn redact_client_name(client_name: Option<&str>) -> Option<String> {
+    client_name.map(|name| {
+        crate::redaction::redact_sensitive_bounded(
+            name,
+            platpulse_core::protocol::MAX_PEER_CLIENT_NAME_BYTES,
+        )
+    })
+}
+
 /// Record the Peer presence intervals of one successful Peer snapshot.
 ///
 /// `observed_at` is the snapshot's observation instant on the Server clock, not
@@ -29,7 +38,7 @@ pub(super) async fn save_peer_presence(
     // the Report has already read it once for its diff write (issue #271), so
     // the boundary is derived from that read instead of a second query.
     let previous_peer_ids = &stored.peers;
-    let mut open_peer_ids: HashSet<String> = sqlx::query_scalar(
+    let open_peer_ids: HashSet<String> = sqlx::query_scalar(
         "SELECT peer_id FROM peer_presence_intervals WHERE node_id=$1 AND closed_at IS NULL",
     )
     .bind(node_id)
@@ -67,12 +76,7 @@ pub(super) async fn save_peer_presence(
             PeerDirection::Inbound => "inbound",
             PeerDirection::Outbound => "outbound",
         };
-        let safe_client_name = peer.client_name.as_deref().map(|name| {
-            crate::redaction::redact_sensitive_bounded(
-                name,
-                platpulse_core::protocol::MAX_PEER_CLIENT_NAME_BYTES,
-            )
-        });
+        let safe_client_name = redact_client_name(peer.client_name.as_deref());
         sqlx::query("INSERT INTO peer_presence_intervals (node_id, peer_id, direction, trusted, static_peer, consensus_peer, client_name, opened_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)")
             .bind(node_id)
             .bind(&safe_peer_id)
@@ -84,7 +88,6 @@ pub(super) async fn save_peer_presence(
             .bind(observed_at)
             .execute(&mut **tx)
             .await?;
-        open_peer_ids.insert(safe_peer_id);
     }
 
     for peer_id in open_peer_ids {
@@ -229,12 +232,7 @@ pub(super) async fn save_current_peers(
                     trusted: peer.trusted as i64,
                     static_peer: peer.static_peer as i64,
                     consensus_peer: peer.consensus_peer as i64,
-                    client_name: peer.client_name.as_deref().map(|name| {
-                        crate::redaction::redact_sensitive_bounded(
-                            name,
-                            platpulse_core::protocol::MAX_PEER_CLIENT_NAME_BYTES,
-                        )
-                    }),
+                    client_name: redact_client_name(peer.client_name.as_deref()),
                     cbft_protocol_version: peer.cbft_protocol_version.map(|value| value as i64),
                     cbft_highest_qc_block: peer.cbft_highest_qc_block.map(|value| value as i64),
                     cbft_locked_block: peer.cbft_locked_block.map(|value| value as i64),

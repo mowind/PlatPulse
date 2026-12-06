@@ -518,27 +518,15 @@ pub fn collect_host(
         ),
         disk: ok(
             DiskCurrent {
-                mounts: {
-                    let mut seen_mounts = std::collections::HashSet::new();
-                    disks
-                        .list()
-                        .iter()
-                        .filter_map(|disk| {
-                            let mount_path = disk.mount_point().to_string_lossy().into_owned();
-                            if !seen_mounts.insert(mount_path.clone()) {
-                                return None;
-                            }
-                            let total = disk.total_space();
-                            let available = disk.available_space();
-                            Some(platpulse_core::MountUsage {
-                                mount_path,
-                                total_bytes: total,
-                                used_bytes: total.saturating_sub(available),
-                            })
-                        })
-                        .take(128)
-                        .collect()
-                },
+                mounts: dedup_mounts(disks.list().iter().map(|disk| {
+                    let total = disk.total_space();
+                    let available = disk.available_space();
+                    platpulse_core::MountUsage {
+                        mount_path: disk.mount_point().to_string_lossy().into_owned(),
+                        total_bytes: total,
+                        used_bytes: total.saturating_sub(available),
+                    }
+                })),
             },
             at,
         ),
@@ -576,6 +564,17 @@ pub fn collect_host(
             at,
         ),
     }
+}
+
+fn dedup_mounts(
+    mounts: impl IntoIterator<Item = platpulse_core::MountUsage>,
+) -> Vec<platpulse_core::MountUsage> {
+    let mut seen = std::collections::HashSet::new();
+    mounts
+        .into_iter()
+        .filter(|mount| seen.insert(mount.mount_path.clone()))
+        .take(128)
+        .collect()
 }
 
 pub(crate) fn add_sample_capabilities(report: &mut AgentReport) {
@@ -5115,5 +5114,23 @@ mod tests {
         let diagnostics = current_spool_diagnostics(&mut store).await.unwrap();
 
         assert_eq!(diagnostics.shutdown_unresolved_range, Some((5, 9)));
+    }
+
+    #[test]
+    fn dedup_mounts_keeps_first_entry_per_mount_path_and_caps_at_128() {
+        let input = (0..135).map(|i| platpulse_core::MountUsage {
+            mount_path: if i == 1 {
+                "/mnt/0".into()
+            } else {
+                format!("/mnt/{i}")
+            },
+            total_bytes: 1000,
+            used_bytes: i as u64,
+        });
+        let mounts = dedup_mounts(input);
+        assert_eq!(mounts.len(), 128);
+        assert_eq!(mounts[0].mount_path, "/mnt/0");
+        assert_eq!(mounts[0].used_bytes, 0);
+        assert_eq!(mounts[1].mount_path, "/mnt/2");
     }
 }

@@ -84,3 +84,25 @@ pub const AGENT_API_REPORTS_PATH: &str = "/api/agent/v1/reports";
 
 /// HTTP path of the v2 AgentReport endpoint (Server-managed Inventory Revision).
 pub const AGENT_API_REPORTS_PATH_V2: &str = "/api/agent/v2/reports";
+
+/// Rejects an unsigned integer that exceeds signed 64-bit SQL storage.
+pub(crate) fn check_i64_range(
+    field: &'static str,
+    value: u64,
+) -> Result<(), crate::error::WireError> {
+    if value > i64::MAX as u64 {
+        return Err(crate::error::WireError::ValueOutOfRange { field });
+    }
+    Ok(())
+}
+
+/// Rejects a block height above [`MAX_BLOCK_HEIGHT`].
+pub(crate) fn check_block_height(
+    field: &'static str,
+    value: u64,
+) -> Result<(), crate::error::WireError> {
+    if value > MAX_BLOCK_HEIGHT {
+        return Err(crate::error::WireError::ValueOutOfRange { field });
+    }
+    Ok(())
+}
