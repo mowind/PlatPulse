@@ -21,8 +21,14 @@ pub const PEPPER_BYTES: usize = 32;
 const PEPPER_HEX_CHARS: usize = PEPPER_BYTES * 2;
 
 /// A 256-bit Server secret loaded from the pepper file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Pepper([u8; PEPPER_BYTES]);
+
+impl std::fmt::Debug for Pepper {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Pepper([REDACTED])")
+    }
+}
 
 impl Pepper {
     /// HMAC-SHA-256 of `message` keyed with this pepper.
@@ -290,6 +296,19 @@ mod tests {
 
         let error = load_pepper_file(&path).unwrap_err();
         assert!(matches!(error, PepperError::Malformed { .. }));
+    }
+
+    #[test]
+    fn pepper_debug_is_redacted() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("server-pepper");
+        create_pepper_file(&path).unwrap();
+        let raw_hex = std::fs::read_to_string(&path).unwrap();
+        let pepper = load_pepper_file(&path).unwrap();
+        let debug = format!("{pepper:?}");
+        assert_eq!(debug, "Pepper([REDACTED])");
+        assert!(!debug.contains(raw_hex.trim()));
+        assert!(!debug.contains(&format!("{:?}", pepper.0[0])));
     }
 
     #[test]

@@ -1218,6 +1218,39 @@ pub async fn run_serve(config: &ServerConfig) -> Result<(), Box<dyn std::error::
             .with_delivery_provider(std::sync::Arc::new(crate::notifications::DevNullProvider));
     }
     let app = crate::http::build_app_with_native_tls(state.clone(), native_tls.is_some());
+    enum BoundMainListener {
+        Tls {
+            listener: std::net::TcpListener,
+            tls_config: axum_server::tls_rustls::RustlsConfig,
+        },
+        Plain(tokio::net::TcpListener),
+    }
+    let bound_listener = match native_tls.clone() {
+        Some(tls_config) => {
+            let listener = match std::net::TcpListener::bind(config.listen) {
+                Ok(listener) => listener,
+                Err(error) => {
+                    state.db().close().await;
+                    return Err(Box::new(error));
+                }
+            };
+            if let Err(error) = listener.set_nonblocking(true) {
+                state.db().close().await;
+                return Err(Box::new(error));
+            }
+            BoundMainListener::Tls {
+                listener,
+                tls_config,
+            }
+        }
+        None => match tokio::net::TcpListener::bind(config.listen).await {
+            Ok(listener) => BoundMainListener::Plain(listener),
+            Err(error) => {
+                state.db().close().await;
+                return Err(Box::new(error));
+            }
+        },
+    };
     state.metrics().set_listener_enabled(config.metrics.enabled);
     let mut metrics_handle = None;
     if config.metrics.enabled {
@@ -1234,12 +1267,14 @@ pub async fn run_serve(config: &ServerConfig) -> Result<(), Box<dyn std::error::
             config.trusted_proxy_scheme.as_deref(),
         ) {
             state.metrics().observe_listener_failure();
+            state.db().close().await;
             return Err(Box::new(error));
         }
         match start_metrics_listener(&state, config.metrics.listen, native_tls.clone()) {
             Ok(handle) => metrics_handle = Some(handle),
             Err(error) => {
                 state.metrics().observe_listener_failure();
+                state.db().close().await;
                 return Err(error);
             }
         }
@@ -1598,67 +1633,117 @@ pub async fn run_serve(config: &ServerConfig) -> Result<(), Box<dyn std::error::
     tokio::pin!(ownership_lost);
 
     tracing::info!(listen = %config.listen, "listening");
-    if let Some(tls_config) = native_tls {
-        let handle = axum_server::Handle::new();
-        let server = axum_server::tls_rustls::bind_rustls(config.listen, tls_config)
-            .handle(handle.clone())
-            .serve(app.into_make_service_with_connect_info::<std::net::SocketAddr>());
-        tokio::pin!(server);
-        let mut cause = ShutdownCause::Signal;
-        tokio::select! {
-            result = &mut server => result?,
-            _ = shutdown_signals.recv() => {}
-            _ = &mut ownership_lost => cause = ShutdownCause::OwnershipLost,
-        }
-        log_shutdown_cause(cause);
-        state.begin_shutdown();
-        let outcome = drain_runtime(
-            &state,
-            &mut server,
-            || handle.graceful_shutdown(Some(SHUTDOWN_DRAIN_TIMEOUT)),
-            &mut worker_handles,
-            &mut metrics_handle,
-        )
-        .await;
-        let checkpointed = state.checkpoint_wal().await.is_ok();
-        state.db().close().await;
-        finish_shutdown(cause, outcome, checkpointed)?;
-    } else {
-        let listener = tokio::net::TcpListener::bind(config.listen).await?;
-        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
-        let server = axum::serve(
+    match bound_listener {
+        BoundMainListener::Tls {
             listener,
-            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-        )
-        .with_graceful_shutdown(async move {
-            let _ = shutdown_rx.await;
-        })
-        .into_future();
-        tokio::pin!(server);
-        let mut cause = ShutdownCause::Signal;
-        tokio::select! {
-            result = &mut server => result?,
-            _ = shutdown_signals.recv() => {}
-            _ = &mut ownership_lost => cause = ShutdownCause::OwnershipLost,
+            tls_config,
+        } => {
+            let handle = axum_server::Handle::new();
+            let server = match axum_server::from_tcp_rustls(listener, tls_config) {
+                Ok(server) => server
+                    .handle(handle.clone())
+                    .serve(app.into_make_service_with_connect_info::<std::net::SocketAddr>()),
+                Err(error) => {
+                    state.begin_shutdown();
+                    let _ = drain_runtime::<std::future::Ready<Result<(), std::io::Error>>, _>(
+                        &state,
+                        None,
+                        || {},
+                        &mut worker_handles,
+                        &mut metrics_handle,
+                    )
+                    .await;
+                    let _ = state.checkpoint_wal().await;
+                    state.db().close().await;
+                    return Err(Box::new(error));
+                }
+            };
+            serve_listener(
+                &state,
+                server,
+                || handle.graceful_shutdown(Some(SHUTDOWN_DRAIN_TIMEOUT)),
+                &mut shutdown_signals,
+                ownership_lost,
+                &mut worker_handles,
+                &mut metrics_handle,
+            )
+            .await?;
         }
-        log_shutdown_cause(cause);
-        state.begin_shutdown();
-        let outcome = drain_runtime(
-            &state,
-            &mut server,
-            || {
-                let _ = shutdown_tx.send(());
-            },
-            &mut worker_handles,
-            &mut metrics_handle,
-        )
-        .await;
-        let checkpointed = state.checkpoint_wal().await.is_ok();
-        state.db().close().await;
-        finish_shutdown(cause, outcome, checkpointed)?;
+        BoundMainListener::Plain(listener) => {
+            let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+            let server = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
+                let _ = shutdown_rx.await;
+            })
+            .into_future();
+            serve_listener(
+                &state,
+                server,
+                || {
+                    let _ = shutdown_tx.send(());
+                },
+                &mut shutdown_signals,
+                ownership_lost,
+                &mut worker_handles,
+                &mut metrics_handle,
+            )
+            .await?;
+        }
     }
     tracing::info!(outcome = "complete", "shutdown complete");
     Ok(())
+}
+
+async fn serve_listener<F, E>(
+    state: &crate::AppState,
+    server: F,
+    stop_listener: impl FnOnce(),
+    shutdown_signals: &mut ShutdownSignals,
+    ownership_lost: impl std::future::Future<Output = ()>,
+    worker_handles: &mut [tokio::task::JoinHandle<()>],
+    metrics_handle: &mut Option<tokio::task::JoinHandle<Result<(), String>>>,
+) -> Result<(), Box<dyn std::error::Error>>
+where
+    F: std::future::Future<Output = Result<(), E>>,
+    E: std::fmt::Display,
+{
+    tokio::pin!(server);
+    tokio::pin!(ownership_lost);
+    let mut cause = ShutdownCause::Signal;
+    let mut server_exited: Option<Result<(), String>> = None;
+    tokio::select! {
+        result = &mut server => {
+            server_exited = Some(result.map_err(|error| error.to_string()));
+            cause = ShutdownCause::ListenerExited;
+        }
+        _ = shutdown_signals.recv() => {}
+        _ = &mut ownership_lost => cause = ShutdownCause::OwnershipLost,
+    }
+    log_shutdown_cause(
+        cause,
+        server_exited
+            .as_ref()
+            .and_then(|result| result.as_ref().err())
+            .map(String::as_str),
+    );
+    state.begin_shutdown();
+    let mut outcome = drain_runtime(
+        state,
+        server_exited.is_none().then_some(&mut server),
+        stop_listener,
+        worker_handles,
+        metrics_handle,
+    )
+    .await;
+    if let Some(exited) = &server_exited {
+        outcome.listener_stopped = exited.is_ok();
+    }
+    let checkpointed = state.checkpoint_wal().await.is_ok();
+    state.db().close().await;
+    finish_shutdown(cause, outcome, checkpointed)
 }
 
 fn start_metrics_listener(
@@ -1672,7 +1757,8 @@ fn start_metrics_listener(
         .set_nonblocking(true)
         .map_err(|_| "metrics listener setup failed")?;
     let require_trusted_proxy = !listen.ip().is_loopback() && tls.is_none();
-    let app = crate::metrics::build_app(state, require_trusted_proxy);
+    let app =
+        crate::metrics::build_app_with_native_tls(state, require_trusted_proxy, tls.is_some());
     if let Some(tls_config) = tls {
         let server = axum_server::from_tcp_rustls(listener, tls_config)
             .map_err(|_| "metrics TLS listener could not be prepared")?;
@@ -1734,6 +1820,8 @@ enum ShutdownCause {
     /// The Storage Backend proved this process no longer owns the schema
     /// (ADR 0013, issue #255). The process must stop writing and exit non-zero.
     OwnershipLost,
+    /// The HTTP listener exited before a stop signal or ownership loss.
+    ListenerExited,
 }
 
 /// What the graceful drain managed before its deadline.
@@ -1759,7 +1847,7 @@ impl DrainOutcome {
 }
 
 /// Record why the Server is draining, at the severity the cause deserves.
-fn log_shutdown_cause(cause: ShutdownCause) {
+fn log_shutdown_cause(cause: ShutdownCause, listener_error: Option<&str>) {
     match cause {
         ShutdownCause::Signal => {
             tracing::info!("shutdown signal received; draining for up to 10s");
@@ -1769,6 +1857,12 @@ fn log_shutdown_cause(cause: ShutdownCause) {
                 "storage backend ownership lost; stopping the Server and draining for up to 10s"
             );
         }
+        ShutdownCause::ListenerExited => match listener_error {
+            Some(error) => {
+                tracing::error!(error = %error, "HTTP listener exited with error; draining")
+            }
+            None => tracing::warn!("HTTP listener exited unexpectedly; draining"),
+        },
     }
 }
 
@@ -1776,7 +1870,7 @@ fn log_shutdown_cause(cause: ShutdownCause) {
 /// metrics listener within [`SHUTDOWN_DRAIN_TIMEOUT`].
 async fn drain_runtime<F, E>(
     state: &crate::AppState,
-    mut server: F,
+    server: Option<F>,
     stop_listener: impl FnOnce(),
     worker_handles: &mut [tokio::task::JoinHandle<()>],
     metrics_handle: &mut Option<tokio::task::JoinHandle<Result<(), String>>>,
@@ -1785,19 +1879,31 @@ where
     F: std::future::Future<Output = Result<(), E>> + Unpin,
 {
     let deadline = tokio::time::Instant::now() + SHUTDOWN_DRAIN_TIMEOUT;
-    stop_listener();
-    let shutdown_result = tokio::time::timeout_at(deadline, async {
-        tokio::join!(&mut server, state.wait_for_ingestion(deadline))
-    })
-    .await;
-    let (listener_stopped, drained) = match shutdown_result {
-        Ok((server_result, drained)) => (server_result.is_ok(), drained),
-        Err(_) => (false, false),
+    let (listener_stopped, drained) = match server {
+        Some(mut server) => {
+            stop_listener();
+            let shutdown_result = tokio::time::timeout_at(deadline, async {
+                tokio::join!(&mut server, state.wait_for_ingestion(deadline))
+            })
+            .await;
+            match shutdown_result {
+                Ok((server_result, drained)) => (server_result.is_ok(), drained),
+                Err(_) => (false, false),
+            }
+        }
+        None => (
+            true,
+            tokio::time::timeout_at(deadline, state.wait_for_ingestion(deadline))
+                .await
+                .unwrap_or(false),
+        ),
     };
+    let workers_drained = drain_workers(worker_handles, deadline).await;
+    let refreshes_drained = state.geo_refresh().drain(deadline).await;
     DrainOutcome {
         listener_stopped,
         drained,
-        workers_drained: drain_workers(worker_handles, deadline).await,
+        workers_drained: workers_drained && refreshes_drained,
         metrics_drained: drain_metrics_listener(metrics_handle, deadline).await,
     }
 }
@@ -1824,6 +1930,11 @@ fn finish_shutdown(
             outcome.summary()
         )
         .into()),
+        ShutdownCause::ListenerExited => Err(format!(
+            "HTTP listener exited ({}, checkpointed={checkpointed})",
+            outcome.summary()
+        )
+        .into()),
     }
 }
 
@@ -1845,18 +1956,26 @@ async fn drain_workers(
     deadline: tokio::time::Instant,
 ) -> bool {
     let mut drained = true;
+    let mut timed_out = false;
     for worker in workers.iter_mut() {
         match tokio::time::timeout_at(deadline, worker).await {
             Ok(Ok(())) => {}
-            Ok(Err(_)) | Err(_) => {
+            Ok(Err(error)) => {
+                tracing::error!(error = %error, "background worker panicked during shutdown");
                 drained = false;
+            }
+            Err(_) => {
+                drained = false;
+                timed_out = true;
                 break;
             }
         }
     }
-    if !drained {
+    if timed_out {
         for worker in workers.iter() {
-            worker.abort();
+            if !worker.is_finished() {
+                worker.abort();
+            }
         }
     }
     drained
@@ -2104,5 +2223,61 @@ password_file = \"/etc/platpulse/postgres-password\"
         assert_eq!("a b c".trim_end_matches(['\r', '\n']), "a b c");
         assert_eq!("secret\r\n".trim_end_matches(['\r', '\n']), "secret");
         assert_eq!(" secret ".trim_end_matches(['\r', '\n']), " secret ");
+    }
+
+    #[tokio::test]
+    async fn drain_workers_does_not_abort_healthy_workers_when_one_panics() {
+        let healthy_finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&healthy_finished);
+        let panicked = tokio::spawn(async {
+            panic!("simulated worker panic");
+        });
+        let healthy = tokio::spawn(async move {
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            flag.store(true, std::sync::atomic::Ordering::Release);
+        });
+        while !panicked.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        let mut workers = vec![panicked, healthy];
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        let drained = super::drain_workers(&mut workers, deadline).await;
+        assert!(
+            !drained,
+            "a panicked worker must mark worker drain incomplete"
+        );
+        assert!(
+            healthy_finished.load(std::sync::atomic::Ordering::Acquire),
+            "healthy worker must finish draining instead of being aborted"
+        );
+    }
+
+    #[tokio::test]
+    async fn drain_runtime_skips_completed_server_future_without_double_poll() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::test_support::test_database_in(dir.path()).await;
+        let pepper_path = dir.path().join("pepper");
+        crate::secrets::create_pepper_file(&pepper_path).unwrap();
+        let auth = crate::auth::AuthConfig::development(
+            crate::secrets::load_pepper_file(&pepper_path).unwrap(),
+            "http://127.0.0.1:8080".to_owned(),
+        );
+        let state = crate::AppState::new(db, None, auth);
+        let mut workers = vec![tokio::spawn(async {})];
+        let mut metrics = None;
+        let outcome = super::drain_runtime::<std::future::Ready<Result<(), std::io::Error>>, _>(
+            &state,
+            None,
+            || panic!("stop_listener must not be called when server already exited"),
+            &mut workers,
+            &mut metrics,
+        )
+        .await;
+        assert!(outcome.complete());
+        let error = finish_shutdown(ShutdownCause::ListenerExited, outcome, true)
+            .expect_err("unexpected listener exit must return an error");
+        assert!(error.to_string().contains("listener exited"));
     }
 }

@@ -8,8 +8,8 @@
 //! it from `GET /api/public/v1/session` without the Server storing another
 //! secret.
 
-use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use argon2::Argon2;
@@ -52,8 +52,16 @@ pub const MAX_PASSWORD_LENGTH: usize = 1024;
 
 /// Failed login attempts per (client, username) inside the window.
 pub const LOGIN_MAX_ATTEMPTS: u32 = 5;
+/// Failed login attempts per client IP across all usernames inside the window.
+pub const LOGIN_IP_MAX_ATTEMPTS: u32 = 20;
+/// Maximum tracked keys per `RateLimiter` so unauthenticated probes cannot exhaust memory.
+pub const RATE_LIMITER_MAX_ENTRIES: usize = 10_000;
 /// Fixed window for the login rate limiter (design §10.2).
 pub const LOGIN_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(15 * 60);
+/// Global cap on persisted `login_failed` audit rows per throttle window.
+pub const LOGIN_FAILED_AUDIT_GLOBAL_LIMIT: u32 = 30;
+/// Global fixed window for `login_failed` audit write-amplification throttling.
+pub const LOGIN_FAILED_AUDIT_GLOBAL_WINDOW: Duration = Duration::from_secs(60);
 
 /// `last_seen_at` is written at most this often (design §10.2). It is
 /// activity evidence shown to Owners, never an input to Session validity.
@@ -134,7 +142,7 @@ where
 
 /// Authenticated-session policy: cookie name/attributes, strict origin, and
 /// the Session's absolute lifetime.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AuthConfig {
     pub pepper: Pepper,
     pub cookie_name: String,
@@ -142,6 +150,18 @@ pub struct AuthConfig {
     /// Exact origin login requests must present (design §10.2).
     pub origin: String,
     pub absolute_lifetime: Duration,
+}
+
+impl std::fmt::Debug for AuthConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthConfig")
+            .field("pepper", &"[REDACTED]")
+            .field("cookie_name", &self.cookie_name)
+            .field("cookie_secure", &self.cookie_secure)
+            .field("origin", &self.origin)
+            .field("absolute_lifetime", &self.absolute_lifetime)
+            .finish()
+    }
 }
 
 impl AuthConfig {
@@ -289,46 +309,178 @@ pub enum IdentityError {
     Database(#[from] sqlx::Error),
 }
 
-/// A fixed-window attempt limiter. One instance per protected endpoint kind
-/// (login, Enrollment, Recovery, AgentReport are independent).
+#[derive(Default)]
+struct RateLimiterState {
+    entries: HashMap<(String, String), (Instant, u32)>,
+    order: VecDeque<((String, String), Instant)>,
+}
+
+impl RateLimiterState {
+    fn compact(&mut self, max_entries: usize) {
+        if self.order.len() <= max_entries.saturating_mul(2).max(16) {
+            return;
+        }
+        let entries = &self.entries;
+        self.order.retain(|(key, started)| {
+            entries
+                .get(key)
+                .is_some_and(|(current_started, _)| current_started == started)
+        });
+    }
+}
+
+/// A bounded fixed-window attempt limiter. One instance per protected endpoint
+/// kind (login, Enrollment, Recovery, AgentReport are independent).
 pub struct RateLimiter {
-    inner: Mutex<HashMap<(String, String), (Instant, u32)>>,
+    inner: Mutex<RateLimiterState>,
     max_attempts: u32,
     window: Duration,
+    max_entries: usize,
 }
 
 impl RateLimiter {
     pub fn new(max_attempts: u32, window: Duration) -> Self {
+        Self::with_max_entries(max_attempts, window, RATE_LIMITER_MAX_ENTRIES)
+    }
+
+    pub fn with_max_entries(max_attempts: u32, window: Duration, max_entries: usize) -> Self {
         Self {
-            inner: Mutex::new(HashMap::new()),
+            inner: Mutex::new(RateLimiterState::default()),
             max_attempts,
             window,
+            max_entries: max_entries.max(1),
         }
     }
 
     /// Whether a new attempt for `key` is currently blocked.
     pub fn is_blocked(&self, key: (&str, &str)) -> bool {
         let mut inner = self.inner.lock().expect("rate limiter mutex poisoned");
-        inner.retain(|_, (started, _)| started.elapsed() < self.window);
-        inner
-            .get(&key_tuple(key))
-            .is_some_and(|(_, attempts)| *attempts >= self.max_attempts)
+        let key_owned = key_tuple(key);
+        let Some((started, attempts)) = inner.entries.get(&key_owned).copied() else {
+            return false;
+        };
+        if started.elapsed() >= self.window {
+            inner.entries.remove(&key_owned);
+            return false;
+        }
+        attempts >= self.max_attempts
     }
 
     /// Record a failed attempt for `key`.
     pub fn record_failure(&self, key: (&str, &str)) {
+        let now = Instant::now();
         let mut inner = self.inner.lock().expect("rate limiter mutex poisoned");
-        inner.retain(|_, (started, _)| started.elapsed() < self.window);
-        let entry = inner
-            .entry(key_tuple(key))
-            .or_insert_with(|| (Instant::now(), 0));
-        entry.1 += 1;
+        let key_owned = key_tuple(key);
+        if let Some((started, attempts)) = inner.entries.get_mut(&key_owned) {
+            if started.elapsed() < self.window {
+                *attempts = attempts.saturating_add(1);
+                return;
+            }
+            *started = now;
+            *attempts = 1;
+            inner.order.push_back((key_owned, now));
+            inner.compact(self.max_entries);
+            return;
+        }
+        while let Some((_, front_started)) = inner.order.front() {
+            if front_started.elapsed() < self.window {
+                break;
+            }
+            if let Some((stale_key, stale_started)) = inner.order.pop_front()
+                && inner
+                    .entries
+                    .get(&stale_key)
+                    .is_some_and(|(started, _)| *started == stale_started)
+            {
+                inner.entries.remove(&stale_key);
+            }
+        }
+        while inner.entries.len() >= self.max_entries {
+            let Some((oldest_key, oldest_started)) = inner.order.pop_front() else {
+                inner.entries.clear();
+                break;
+            };
+            if inner
+                .entries
+                .get(&oldest_key)
+                .is_some_and(|(started, _)| *started == oldest_started)
+            {
+                inner.entries.remove(&oldest_key);
+            }
+        }
+        inner.entries.insert(key_owned.clone(), (now, 1));
+        inner.order.push_back((key_owned, now));
+        inner.compact(self.max_entries);
     }
 
     /// Forget failures for `key` after a successful attempt.
     pub fn record_success(&self, key: (&str, &str)) {
         let mut inner = self.inner.lock().expect("rate limiter mutex poisoned");
-        inner.remove(&key_tuple(key));
+        inner.entries.remove(&key_tuple(key));
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.inner
+            .lock()
+            .expect("rate limiter mutex poisoned")
+            .entries
+            .len()
+    }
+
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// Bounded throttle for persisted `login_failed` audit rows, preventing
+/// unauthenticated login floods from amplifying durable storage writes.
+pub struct LoginAuditThrottle {
+    per_key: RateLimiter,
+    global: Mutex<(Instant, u32)>,
+    global_max_events: u32,
+    global_window: Duration,
+}
+
+impl LoginAuditThrottle {
+    pub fn new(per_key_window: Duration, global_max_events: u32, global_window: Duration) -> Self {
+        Self {
+            per_key: RateLimiter::new(1, per_key_window),
+            global: Mutex::new((Instant::now(), 0)),
+            global_max_events,
+            global_window,
+        }
+    }
+
+    /// Returns `true` when this `(client_ip, username)` failure should write a
+    /// persistent `login_failed` audit row.
+    pub fn should_record(&self, client_ip: &str, username: &str) -> bool {
+        if self.per_key.is_blocked((client_ip, username)) {
+            return false;
+        }
+        {
+            let mut global = self.global.lock().expect("login audit throttle poisoned");
+            if global.0.elapsed() >= self.global_window {
+                *global = (Instant::now(), 0);
+            }
+            if global.1 >= self.global_max_events {
+                return false;
+            }
+            global.1 = global.1.saturating_add(1);
+        }
+        self.per_key.record_failure((client_ip, username));
+        true
+    }
+}
+
+impl Default for LoginAuditThrottle {
+    fn default() -> Self {
+        Self::new(
+            LOGIN_RATE_LIMIT_WINDOW,
+            LOGIN_FAILED_AUDIT_GLOBAL_LIMIT,
+            LOGIN_FAILED_AUDIT_GLOBAL_WINDOW,
+        )
     }
 }
 
@@ -355,6 +507,64 @@ pub fn verify_password(stored_hash: &str, password: &[u8]) -> bool {
 }
 
 static DUMMY_HASH: OnceLock<String> = OnceLock::new();
+static PASSWORD_HASH_SEMAPHORE: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+
+fn password_work_semaphore() -> &'static Arc<tokio::sync::Semaphore> {
+    PASSWORD_HASH_SEMAPHORE.get_or_init(|| {
+        let permits = std::thread::available_parallelism()
+            .map(|count| count.get().clamp(2, 8))
+            .unwrap_or(4);
+        Arc::new(tokio::sync::Semaphore::new(permits))
+    })
+}
+
+/// Hash a human password with Argon2id on a semaphore-bounded blocking pool.
+pub async fn hash_password_async(
+    password: Vec<u8>,
+) -> Result<String, argon2::password_hash::Error> {
+    let permit = Arc::clone(password_work_semaphore())
+        .acquire_owned()
+        .await
+        .map_err(|_| argon2::password_hash::Error::Password)?;
+    match tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        hash_password(&password)
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(error) => {
+            tracing::error!(error = %error, "password hashing task failed");
+            Err(argon2::password_hash::Error::Password)
+        }
+    }
+}
+
+/// Verify a human password (or a timing-equalizing dummy hash when `stored_hash`
+/// is `None`) on a semaphore-bounded blocking pool.
+pub async fn verify_password_async(stored_hash: Option<String>, password: Vec<u8>) -> bool {
+    let Ok(permit) = Arc::clone(password_work_semaphore()).acquire_owned().await else {
+        return false;
+    };
+    match tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        match stored_hash {
+            Some(hash) => verify_password(&hash, &password),
+            None => {
+                let _ = verify_password(dummy_hash(), &password);
+                false
+            }
+        }
+    })
+    .await
+    {
+        Ok(verified) => verified,
+        Err(error) => {
+            tracing::error!(error = %error, "password verification task failed");
+            false
+        }
+    }
+}
 
 /// A valid Argon2id hash verified when the username is unknown, so login
 /// timing does not reveal whether a username exists.
@@ -453,14 +663,35 @@ pub(crate) fn parse_rfc3339(value: &str) -> Option<OffsetDateTime> {
     OffsetDateTime::parse(value, &Rfc3339).ok()
 }
 
-/// Extract one cookie value from a `Cookie` header. Cookie names are
-/// case-sensitive per RFC 6265.
+/// Return the single header value for `name`, or `None` when absent or repeated.
+pub(crate) fn single_header(
+    headers: &HeaderMap,
+    name: impl axum::http::header::AsHeaderName,
+) -> Option<&HeaderValue> {
+    let mut values = headers.get_all(name).iter();
+    let first = values.next()?;
+    values.next().is_none().then_some(first)
+}
+
+/// Extract one cookie value from all `Cookie` headers. Cookie names are
+/// case-sensitive per RFC 6265; repeated same-named cookies fail closed.
 pub fn cookie_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
-    let value = headers.get(axum::http::header::COOKIE)?.to_str().ok()?;
-    value.split(';').find_map(|part| {
-        let (key, value) = part.trim().split_once('=')?;
-        (key == name).then_some(value)
-    })
+    let mut matched = None;
+    for header in headers.get_all(axum::http::header::COOKIE) {
+        let value = header.to_str().ok()?;
+        for part in value.split(';') {
+            let Some((key, cookie_val)) = part.trim().split_once('=') else {
+                continue;
+            };
+            if key == name {
+                if matched.is_some() {
+                    return None;
+                }
+                matched = Some(cookie_val);
+            }
+        }
+    }
+    matched
 }
 
 /// Build a `Set-Cookie` value for the session cookie (design §10.2, §10.3).
@@ -878,6 +1109,16 @@ pub async fn authenticate_token(
         return Err(SessionError::Invalid);
     };
 
+    let expected_digest = config.pepper.hmac_digest(full_token.as_bytes());
+    if !bool::from(expected_digest.ct_eq(&row.token_digest)) {
+        return Err(SessionError::Invalid);
+    }
+    let csrf_token = derive_csrf_token(config, full_token);
+    let expected_csrf_digest = config.pepper.hmac_digest(csrf_token.as_bytes());
+    if !bool::from(expected_csrf_digest.ct_eq(&row.csrf_token_digest)) {
+        return Err(SessionError::Invalid);
+    }
+
     if row.revoked_at.is_some() {
         return Err(SessionError::Invalid);
     }
@@ -888,15 +1129,6 @@ pub async fn authenticate_token(
     let now = now_utc();
     let expires_at = session_expiry(&row.expires_at);
     let last_seen_at = parse_rfc3339(&row.last_seen_at).unwrap_or(now);
-    let expected_digest = config.pepper.hmac_digest(full_token.as_bytes());
-    if !bool::from(expected_digest.ct_eq(&row.token_digest)) {
-        return Err(SessionError::Invalid);
-    }
-    let csrf_token = derive_csrf_token(config, full_token);
-    let expected_csrf_digest = config.pepper.hmac_digest(csrf_token.as_bytes());
-    if !bool::from(expected_csrf_digest.ct_eq(&row.csrf_token_digest)) {
-        return Err(SessionError::Invalid);
-    }
 
     if now > expires_at {
         expire_session(db, &row.session_id).await.map_err(|error| {
@@ -970,13 +1202,18 @@ pub async fn login(
         .map_err(LoginError::Database)?;
     let user = match user {
         Some(user) => {
-            if !verify_password(&user.password_hash, password.as_bytes()) {
+            if !verify_password_async(
+                Some(user.password_hash.clone()),
+                password.as_bytes().to_vec(),
+            )
+            .await
+            {
                 return Err(LoginError::InvalidCredentials);
             }
             user
         }
         None => {
-            verify_password(dummy_hash(), password.as_bytes());
+            let _ = verify_password_async(None, password.as_bytes().to_vec()).await;
             return Err(LoginError::InvalidCredentials);
         }
     };
@@ -1157,6 +1394,29 @@ mod tests {
     }
 
     #[test]
+    fn rate_limiter_bounds_capacity_under_random_usernames() {
+        let limiter = RateLimiter::with_max_entries(2, Duration::from_secs(60), 3);
+        for index in 0..20 {
+            let username = format!("user-{index}");
+            limiter.record_failure(("203.0.113.10", &username));
+            assert!(limiter.len() <= 3);
+        }
+        assert_eq!(limiter.len(), 3);
+        assert!(!limiter.is_blocked(("203.0.113.10", "user-0")));
+        limiter.record_failure(("203.0.113.10", "user-19"));
+        assert!(limiter.is_blocked(("203.0.113.10", "user-19")));
+    }
+
+    #[test]
+    fn login_audit_throttle_suppresses_repeats_and_bounds_global_writes() {
+        let throttle = LoginAuditThrottle::new(Duration::from_secs(60), 2, Duration::from_secs(60));
+        assert!(throttle.should_record("203.0.113.1", "alice"));
+        assert!(!throttle.should_record("203.0.113.1", "alice"));
+        assert!(throttle.should_record("203.0.113.2", "bob"));
+        assert!(!throttle.should_record("203.0.113.3", "carol"));
+    }
+
+    #[test]
     fn cookie_parsing_and_headers() {
         let mut headers = HeaderMap::new();
         assert_eq!(cookie_value(&headers, "__Host-platpulse_session"), None);
@@ -1170,6 +1430,30 @@ mod tests {
         );
         assert_eq!(cookie_value(&headers, "other"), Some("1"));
         assert_eq!(cookie_value(&headers, "missing"), None);
+
+        // Multiple Cookie headers (e.g. HTTP/2) are joined, and duplicate
+        // session cookie names fail closed.
+        let mut split_headers = HeaderMap::new();
+        split_headers.append(
+            axum::http::header::COOKIE,
+            HeaderValue::from_static("other=1"),
+        );
+        split_headers.append(
+            axum::http::header::COOKIE,
+            HeaderValue::from_static("__Host-platpulse_session=abc123"),
+        );
+        assert_eq!(
+            cookie_value(&split_headers, "__Host-platpulse_session"),
+            Some("abc123")
+        );
+        split_headers.append(
+            axum::http::header::COOKIE,
+            HeaderValue::from_static("__Host-platpulse_session=attacker"),
+        );
+        assert_eq!(
+            cookie_value(&split_headers, "__Host-platpulse_session"),
+            None
+        );
 
         let production = session_cookie_header(SESSION_COOKIE_PRODUCTION, "tok", true);
         assert!(production.contains("__Host-platpulse_session=tok"));
@@ -1637,6 +1921,51 @@ mod tests {
                 .await
                 .unwrap_err(),
             SessionError::UserDisabled
+        );
+    }
+
+    #[test]
+    fn auth_config_debug_redacts_pepper() {
+        let dir = tempdir().unwrap();
+        let config = test_config(dir.path());
+        let raw_hex = std::fs::read_to_string(dir.path().join("server-pepper")).unwrap();
+        let debug = format!("{config:?}");
+        assert!(debug.contains("[REDACTED]"));
+        assert!(!debug.contains(raw_hex.trim()));
+        assert!(debug.contains(&config.origin));
+    }
+
+    #[tokio::test]
+    async fn forged_session_secret_never_discloses_expired_or_disabled_status() {
+        let dir = tempdir().unwrap();
+        let db = test_db(dir.path()).await;
+        create_test_owner(&db).await;
+        let config = test_config(dir.path());
+
+        let now = format_rfc3339(now_utc());
+        let (expired_id, _) =
+            insert_owner_session(&db, &config, &now, "2020-01-01T00:00:00Z").await;
+        let forged_expired = format!("{SESSION_TOKEN_PREFIX}{expired_id}_{}", "0".repeat(64));
+        assert_eq!(
+            authenticate_token(&db, &config, &forged_expired)
+                .await
+                .unwrap_err(),
+            SessionError::Invalid
+        );
+
+        let (active_id, _) = insert_owner_session(&db, &config, &now, "2099-01-01T00:00:00Z").await;
+        sqlx::query(
+            "UPDATE users SET disabled_at = '2026-01-01T00:00:00Z' WHERE username = 'admin'",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+        let forged_disabled = format!("{SESSION_TOKEN_PREFIX}{active_id}_{}", "f".repeat(64));
+        assert_eq!(
+            authenticate_token(&db, &config, &forged_disabled)
+                .await
+                .unwrap_err(),
+            SessionError::Invalid
         );
     }
 }

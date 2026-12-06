@@ -1651,3 +1651,177 @@ async fn a_recorded_link_answers_only_for_the_stretch_the_server_held_it() {
         "{incidents}"
     );
 }
+
+#[tokio::test]
+async fn host_metrics_investigation_excludes_destination_agents_pre_transfer_samples() {
+    let harness = Harness::boot().await;
+    let session = owner_session(&harness).await;
+    let (first_agent, first_credential) = enroll_agent(&harness, &session).await;
+    let (second_agent, second_credential) = enroll_agent(&harness, &session).await;
+
+    let now = auth::now_utc();
+    let t_transfer = now - time::Duration::minutes(20);
+    let pre_1 = auth::format_rfc3339(now - time::Duration::minutes(40));
+    let pre_2 = auth::format_rfc3339(now - time::Duration::minutes(35));
+    let post_1 = auth::format_rfc3339(now - time::Duration::minutes(10));
+
+    // Register NODE_ID under first_agent first.
+    let (status, value) = submit(
+        &harness,
+        &first_credential,
+        report(
+            &first_agent,
+            1,
+            &auth::format_rfc3339(now - time::Duration::minutes(45)),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["receipt"]["disposition"], "accepted", "{value}");
+
+    // Seed pre-transfer Host metrics on second_agent while it was reporting a different node.
+    for (seq, at) in [(1u64, &pre_1), (2u64, &pre_2)] {
+        let mut val: Value = serde_json::from_slice(&report(&second_agent, seq, at)).unwrap();
+        let other_node = Value::String("0195f2a1-0015-4015-8015-000000000015".to_owned());
+        val["report_id"] = Value::String(format!(
+            "0195f2a1-20{seq:02x}-4013-8013-0000000000{seq:02x}"
+        ));
+        val["inventory"]["nodes"][0]["node_id"] = other_node.clone();
+        val["nodes"][0]["node_id"] = other_node;
+        let (status, body) = submit(
+            &harness,
+            &second_credential,
+            serde_json::to_vec(&val).unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["receipt"]["disposition"], "accepted", "{body}");
+    }
+
+    // Complete a real transfer of NODE_ID from first_agent to second_agent, then
+    // submit a post-transfer report from second_agent at now - 10m.
+    let response = harness
+        .send(admin_post(
+            &format!("/api/admin/v1/nodes/{NODE_ID}/transfers"),
+            &session,
+            &format!(
+                r#"{{"targetAgentId":"{second_agent}","expiresInHours":24,"operatorReason":"move node to second agent"}}"#
+            ),
+        ))
+        .await;
+    assert!(response.status().is_success());
+
+    let mut post_val: Value =
+        serde_json::from_slice(&report_verified(&second_agent, 3, &post_1)).unwrap();
+    post_val["inventory"]["revision"] = Value::from(2);
+    let (status, value) = submit(
+        &harness,
+        &second_credential,
+        serde_json::to_vec(&post_val).unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["receipt"]["disposition"], "accepted", "{value}");
+
+    // Pin deterministic relationship intervals around t_transfer so the test does
+    // not depend on wall-clock sleeps.
+    let old_from = auth::format_rfc3339(now - time::Duration::minutes(90));
+    let transfer_at = auth::format_rfc3339(t_transfer);
+    seed_relations(
+        &harness,
+        &[
+            (
+                "agent",
+                &first_agent,
+                "enrollment",
+                old_from.clone(),
+                Some(transfer_at.clone()),
+            ),
+            (
+                "agent",
+                &second_agent,
+                "transfer",
+                transfer_at.clone(),
+                None,
+            ),
+            ("network", "platon-mainnet", "enrollment", old_from, None),
+        ],
+    )
+    .await;
+
+    // 1. Straddling window [now - 60m, now] must exclude second_agent's -40m/-35m samples.
+    let win_from = auth::format_rfc3339(now - time::Duration::minutes(60));
+    let win_to = auth::format_rfc3339(now);
+    let body = investigate(
+        &harness,
+        &session.cookie,
+        NODE_ID,
+        &format!("from={win_from}&to={win_to}"),
+    )
+    .await;
+    let host = source(&body, "host_metrics");
+    assert_eq!(host["subject"], second_agent, "{host}");
+    let first_obs = instant(&host["firstObservedAt"]);
+    assert!(
+        first_obs >= t_transfer,
+        "host_metrics firstObservedAt leaked pre-transfer timestamp: {host}"
+    );
+    let raw = host["grains"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["grain"] == "raw")
+        .unwrap();
+    // Each report writes 2 host network_throughput raw points (rx and tx); 1 post-transfer
+    // report => 2 points (NOT 6 points from pre-transfer reports).
+    assert_eq!(
+        raw["pointCount"], 2,
+        "expected only post-transfer points: {host}"
+    );
+    let paths = host["answerPaths"].as_array().unwrap();
+    assert_eq!(paths.len(), 1, "{host}");
+    let answer_path = paths[0]["path"].as_str().unwrap();
+    assert!(
+        answer_path.contains(&format!("from={transfer_at}")),
+        "answerPath must start at transfer boundary {transfer_at}: {answer_path}"
+    );
+
+    // 2. Pre-transfer window [now - 90m, now - 25m] (at least 1h wide) must return 0 points
+    // from second_agent and leak no pre-transfer timestamps.
+    let pre_from = auth::format_rfc3339(now - time::Duration::minutes(90));
+    let pre_to = auth::format_rfc3339(now - time::Duration::minutes(25));
+    let pre_body = investigate(
+        &harness,
+        &session.cookie,
+        NODE_ID,
+        &format!("from={pre_from}&to={pre_to}"),
+    )
+    .await;
+    let pre_host = source(&pre_body, "host_metrics");
+    let pre_raw = pre_host["grains"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["grain"] == "raw")
+        .unwrap();
+    assert_eq!(
+        pre_raw["pointCount"], 0,
+        "pre-transfer window must not include second_agent points: {pre_host}"
+    );
+    assert_eq!(
+        pre_raw["firstObservedAt"],
+        Value::Null,
+        "pre-transfer window raw grain must not expose pre-transfer firstObservedAt: {pre_host}"
+    );
+    assert!(
+        instant(&pre_host["firstObservedAt"]) >= t_transfer,
+        "pre-transfer window host_metrics firstObservedAt must remain clipped to transfer boundary: {pre_host}"
+    );
+    let pre_paths = pre_host["answerPaths"].as_array().unwrap();
+    assert!(
+        pre_paths
+            .iter()
+            .all(|entry| !entry["path"].as_str().unwrap().contains(&second_agent)),
+        "pre-transfer window must not expose answerPath querying destination agent {second_agent}: {pre_host}"
+    );
+}

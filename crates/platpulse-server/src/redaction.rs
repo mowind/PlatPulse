@@ -42,26 +42,23 @@ fn sensitive_json_key(key: &str) -> bool {
         .collect::<String>();
     matches!(
         normalized.as_str(),
-        "password"
-            | "passwordhash"
-            | "credential"
-            | "credentialdigest"
-            | "token"
-            | "accesstoken"
-            | "refreshtoken"
-            | "authtoken"
-            | "csrftoken"
-            | "secret"
-            | "clientsecret"
-            | "cookie"
-            | "csrf"
-            | "authorization"
-            | "rpcurl"
-            | "rpcendpoint"
-            | "apikey"
-            | "privatekey"
-            | "key"
-    )
+        "cookie" | "setcookie" | "csrf" | "authorization" | "rpcurl" | "rpcendpoint" | "key"
+    ) || normalized.ends_with("token")
+        || normalized.ends_with("secret")
+        || normalized.ends_with("password")
+        || normalized.ends_with("passwordhash")
+        || normalized.ends_with("passwd")
+        || normalized.ends_with("passphrase")
+        || normalized.ends_with("credential")
+        || normalized.ends_with("credentialdigest")
+        || normalized.ends_with("tokendigest")
+        || normalized.ends_with("apikey")
+        || normalized.ends_with("privatekey")
+        || normalized.ends_with("secretkey")
+        || normalized.ends_with("signingkey")
+        || normalized.ends_with("encryptionkey")
+        || normalized.ends_with("masterkey")
+        || normalized.ends_with("pepper")
 }
 
 const REDACTED_PEER_PREFIX: &str = "[REDACTED_PEER_";
@@ -110,42 +107,9 @@ pub fn redact_sensitive(input: &str) -> String {
 /// Remove keyed secrets and URL userinfo but keep IP literals. Only for
 /// operator-supplied configuration such as the listen address.
 pub fn redact_credentials(input: &str) -> String {
-    let mut output = redact_auth_scheme_tokens(input);
-    for key in [
-        "password",
-        "password_hash",
-        "passwordhash",
-        "credential",
-        "credential_digest",
-        "credentialdigest",
-        "token",
-        "access_token",
-        "accesstoken",
-        "refresh_token",
-        "refreshtoken",
-        "auth_token",
-        "authtoken",
-        "csrf_token",
-        "csrftoken",
-        "secret",
-        "client_secret",
-        "clientsecret",
-        "cookie",
-        "csrf",
-        "authorization",
-        "rpc_url",
-        "rpcurl",
-        "rpc_endpoint",
-        "rpcendpoint",
-        "api_key",
-        "apikey",
-        "private_key",
-        "privatekey",
-        "key",
-    ] {
-        output = redact_key_value(&output, key);
-    }
-    redact_url_credentials(&output)
+    let auth_masked = redact_auth_scheme_tokens(input);
+    let keyed_masked = redact_sensitive_key_values(&auth_masked);
+    redact_url_credentials(&keyed_masked)
 }
 
 /// Mask the credential that follows an HTTP auth scheme word
@@ -315,19 +279,22 @@ fn is_word_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_'
 }
 
-fn redact_key_value(input: &str, key: &str) -> String {
-    let lower = input.to_ascii_lowercase();
+fn redact_sensitive_key_values(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut output = String::with_capacity(input.len());
     let mut cursor = 0;
-    while let Some(relative) = lower[cursor..].find(key) {
-        let start = cursor + relative;
-        let key_end = start + key.len();
-        if (start > 0 && is_word_byte(bytes[start - 1]))
-            || (key_end < bytes.len() && is_word_byte(bytes[key_end]))
-        {
-            output.push_str(&input[cursor..key_end]);
-            cursor = key_end;
+    let mut index = 0;
+    while index < bytes.len() {
+        if !is_word_byte(bytes[index]) {
+            index += 1;
+            continue;
+        }
+        let start = index;
+        while index < bytes.len() && is_word_byte(bytes[index]) {
+            index += 1;
+        }
+        let key_end = index;
+        if !sensitive_json_key(&input[start..key_end]) {
             continue;
         }
 
@@ -353,8 +320,6 @@ fn redact_key_value(input: &str, key: &str) -> String {
                 .get(value_start)
                 .is_none_or(|byte| matches!(byte, b'"' | b',' | b'}' | b'&'))
         {
-            output.push_str(&input[cursor..key_end]);
-            cursor = key_end;
             continue;
         }
 
@@ -370,7 +335,7 @@ fn redact_key_value(input: &str, key: &str) -> String {
             while end < bytes.len()
                 && !matches!(
                     bytes[end],
-                    b' ' | b'\t' | b',' | b'}' | b'&' | b'\n' | b'\r'
+                    b' ' | b'\t' | b',' | b'}' | b'&' | b'\n' | b'\r' | b'"'
                 )
             {
                 end += 1;
@@ -378,8 +343,6 @@ fn redact_key_value(input: &str, key: &str) -> String {
             end
         };
         if value_end <= value_start {
-            output.push_str(&input[cursor..key_end]);
-            cursor = key_end;
             continue;
         }
         output.push_str(&input[cursor..value_start]);
@@ -389,6 +352,7 @@ fn redact_key_value(input: &str, key: &str) -> String {
             output.push_str("[REDACTED]");
         }
         cursor = value_end;
+        index = value_end;
     }
     output.push_str(&input[cursor..]);
     output
@@ -449,11 +413,13 @@ mod tests {
             "csrf-x",
             "wss://node",
             "secret=rpc",
-            "pass",
+            "=pass",
             "private",
         ] {
             assert!(!redacted.contains(secret), "leaked {secret}: {redacted}");
         }
+        assert!(redacted.contains("password=[REDACTED]"), "{redacted}");
+        assert!(redacted.contains("key=[REDACTED]"), "{redacted}");
         assert!(redacted.matches("[REDACTED]").count() >= 5);
     }
 
@@ -572,5 +538,37 @@ mod tests {
             0,
             "hex-only runs must be skipped without any IpAddr parse attempt"
         );
+    }
+
+    #[test]
+    fn redacts_underscored_compound_secret_keys_without_overredacting_identifiers() {
+        let text = redact_sensitive(
+            "bot_token=12345:secret-bot enrollment_token=pp_enroll_x recovery_token=pp_recover_y webhook_secret=whsec_123 signing_key=sk_123 server_pepper=pepper-secret-val token_id=tid-1 network_key=platon-mainnet subject_key=node-1",
+        );
+        for leaked in [
+            "12345:secret-bot",
+            "pp_enroll_x",
+            "pp_recover_y",
+            "whsec_123",
+            "sk_123",
+            "pepper-secret-val",
+        ] {
+            assert!(!text.contains(leaked), "leaked {leaked}: {text}");
+        }
+        assert!(text.contains("token_id=tid-1"), "{text}");
+        assert!(text.contains("network_key=platon-mainnet"), "{text}");
+        assert!(text.contains("subject_key=node-1"), "{text}");
+
+        let json_val = serde_json::json!({
+            "telegram_bot_token": "tg-secret",
+            "enrollment_token": "en-secret",
+            "token_id": "tid-1",
+            "network_key": "platon-mainnet"
+        });
+        let redacted_json = redact_json_value(&json_val);
+        assert_eq!(redacted_json["telegram_bot_token"], "[REDACTED]");
+        assert_eq!(redacted_json["enrollment_token"], "[REDACTED]");
+        assert_eq!(redacted_json["token_id"], "tid-1");
+        assert_eq!(redacted_json["network_key"], "platon-mainnet");
     }
 }

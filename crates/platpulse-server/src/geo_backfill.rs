@@ -21,7 +21,7 @@
 //! never the statistics, the retention rules, or the Peer record counts.
 
 use crate::http::realtime::{AdminResource, PublicResource};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::net::IpAddr;
 use std::sync::Arc;
 
@@ -166,6 +166,15 @@ pub(crate) fn provider_concurrency(state: &AppState, config: &GeoConfig) -> usiz
         .unwrap_or(1)
 }
 
+fn selection_is_active(state: &AppState, config: &GeoConfig) -> bool {
+    !state.is_shutting_down() && {
+        let current = state.geo_config();
+        current.provider != GeoProvider::Disabled
+            && current.provider == config.provider
+            && current.generation == config.generation
+    }
+}
+
 /// Resolve one address through the selected provider's own path. It is the one
 /// per-address resolver the background pass and an Owner-triggered refresh
 /// share, so a forced re-query can never take a different route from an
@@ -176,6 +185,9 @@ pub(crate) async fn resolve_address(
     ip: IpAddr,
     now: &str,
 ) -> GeoLookup {
+    if !selection_is_active(state, config) {
+        return GeoLookup::Unavailable;
+    }
     if config.provider.needs_local_database() {
         // The MMDB read is synchronous and must not occupy the async runtime:
         // a slow or replaced database cannot delay report ingestion, which
@@ -252,31 +264,62 @@ async fn run_bounded_pass(
     addresses: Vec<IpAddr>,
 ) -> Result<BackfillSummary, sqlx::Error> {
     let mut summary = BackfillSummary::default();
-    if addresses.is_empty() {
+    if addresses.is_empty() || !selection_is_active(state, config) {
         return Ok(summary);
     }
-    let semaphore = Arc::new(tokio::sync::Semaphore::new(concurrency.max(1)));
-    let mut lookups = tokio::task::JoinSet::new();
+    let mut queue: VecDeque<IpAddr> = addresses.into();
+    let mut in_flight = tokio::task::JoinSet::new();
+    let concurrency = concurrency.max(1);
     let clock: Arc<str> = Arc::from(now);
-    for ip in addresses {
-        let permit = Arc::clone(&semaphore);
-        let state = state.clone();
-        let config = config.clone();
-        let clock = Arc::clone(&clock);
-        lookups.spawn(async move {
-            let _permit = permit
-                .acquire_owned()
-                .await
-                .expect("Geo backfill semaphore is never closed");
-            (ip, resolve_address(&state, &config, ip, &clock).await)
-        });
-    }
-    while let Some(joined) = lookups.join_next().await {
+    let config_changed = state.geo_config_changed();
+
+    loop {
+        while in_flight.len() < concurrency {
+            if !selection_is_active(state, config) {
+                break;
+            }
+            if let Some(client) = state.external_geo(config.provider)
+                && client.throttled_until(now).is_some()
+            {
+                break;
+            }
+            let Some(ip) = queue.pop_front() else {
+                break;
+            };
+            let task_state = state.clone();
+            let task_config = config.clone();
+            let task_clock = Arc::clone(&clock);
+            in_flight.spawn(async move {
+                let outcome = resolve_address(&task_state, &task_config, ip, &task_clock).await;
+                (ip, outcome)
+            });
+        }
+        if in_flight.is_empty() || !selection_is_active(state, config) {
+            break;
+        }
+        let joined = tokio::select! {
+            biased;
+            _ = state.shutdown_signal() => break,
+            _ = config_changed.notified() => {
+                if !selection_is_active(state, config) {
+                    break;
+                }
+                continue;
+            }
+            joined = in_flight.join_next() => joined,
+        };
+        let Some(joined) = joined else {
+            break;
+        };
         let Ok((ip, outcome)) = joined else {
             continue;
         };
+        if !selection_is_active(state, config) {
+            break;
+        }
         record_outcome(state, config, &mut summary, ip, outcome, now).await?;
     }
+    in_flight.shutdown().await;
     Ok(summary)
 }
 
@@ -1965,5 +2008,60 @@ mod tests {
             "restarting does not repeat the outbound query"
         );
         state.db().close().await;
+    }
+
+    #[tokio::test]
+    async fn switching_to_disabled_mid_batch_stops_further_outbound_lookups() {
+        let dir = tempdir().unwrap();
+        let mut replies = vec![StubReply::Slow(
+            200,
+            r#"{"country":"Sweden","country_code":"SE"}"#.to_owned(),
+        )];
+        for _ in 0..10 {
+            replies.push(StubReply::document(
+                r#"{"country":"Sweden","country_code":"SE"}"#,
+            ));
+        }
+        let stub = StubServer::start(replies).await;
+        let state = geojs_state(&dir, &stub).await;
+        seed_node(&state, "geo-node-a").await;
+        for idx in 1..=10u8 {
+            insert_peer(
+                &state,
+                "geo-node-a",
+                &format!("p-{idx}"),
+                &format!("89.160.20.{idx}"),
+            )
+            .await;
+        }
+        let addresses = pending_addresses(state.db().pool(), GeoProvider::GeoJs, NOW, None)
+            .await
+            .unwrap();
+        assert_eq!(addresses.len(), 10);
+        let config = state.geo_config();
+        let pass_state = state.clone();
+        let handle =
+            tokio::spawn(
+                async move { run_bounded_pass(&pass_state, &config, NOW, 1, addresses).await },
+            );
+
+        // Wait until the first lookup reaches the stub, then disable Geo.
+        let wait_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while stub.request_count() == 0 && tokio::time::Instant::now() < wait_deadline {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(stub.request_count(), 1);
+        state.apply_geo_provider(GeoSelection {
+            provider: GeoProvider::Disabled,
+            generation: 2,
+        });
+
+        let summary = handle.await.unwrap().unwrap();
+        assert_eq!(
+            stub.request_count(),
+            1,
+            "disabling Geo mid-batch must stop scheduling the remaining 9 queued IPs"
+        );
+        assert_eq!(summary.resolved, 0);
     }
 }
