@@ -1145,32 +1145,17 @@ async fn plan_spool_cleanup(
             plan.defect = Some((row, reason));
             return Ok(plan);
         }
-        let (sample_count, height_range, block_summaries, history_gaps) =
-            spool_report_loss_shape(&row.body)?;
         bytes -= candidate.body_bytes.max(0);
-        plan.drops.push(PlannedSpoolDrop {
-            row,
-            sample_count,
-            height_range,
-            block_summaries,
-            history_gaps,
-        });
+        plan.drops.push(planned_spool_drop(row)?);
     }
     Ok(plan)
 }
 
-type SpoolLossShape = (
-    u64,
-    Option<(u64, u64)>,
-    Vec<platpulse_core::block::BlockSummary>,
-    Vec<platpulse_core::gap::HistoryGap>,
-);
-
-/// What one dropped Report contributes to the bounded loss diagnostics: how many
-/// samples it carried, the height range those samples covered, and the decoded
-/// samples so eviction can retire them cleanly.
-fn spool_report_loss_shape(body: &[u8]) -> Result<SpoolLossShape, ReportStoreError> {
-    let report = NewReport::from_body(body.to_vec())?;
+/// Build one validated drop plan from a queued Report: how many samples it
+/// carried, the height range those samples covered, and the decoded samples so
+/// eviction can retire them cleanly.
+fn planned_spool_drop(row: SpoolReportRow) -> Result<PlannedSpoolDrop, ReportStoreError> {
+    let report = NewReport::from_body(row.body.clone())?;
     let mut sample_count = 0u64;
     let mut height_range: Option<(u64, u64)> = None;
     for sample in report.block_summaries() {
@@ -1190,7 +1175,13 @@ fn spool_report_loss_shape(body: &[u8]) -> Result<SpoolLossShape, ReportStoreErr
         );
     }
     let (block_summaries, history_gaps) = report.into_samples();
-    Ok((sample_count, height_range, block_summaries, history_gaps))
+    Ok(PlannedSpoolDrop {
+        row,
+        sample_count,
+        height_range,
+        block_summaries,
+        history_gaps,
+    })
 }
 
 fn validate_spool_report(row: &SpoolReportRow) -> Option<String> {
