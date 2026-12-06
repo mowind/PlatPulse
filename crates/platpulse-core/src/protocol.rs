@@ -39,6 +39,19 @@ pub const MAX_HISTORY_GAPS: usize = 256;
 pub const MAX_HISTORY_GAP_HEIGHT_SPAN: u64 = 1_000_000;
 /// Maximum capabilities advertised by one Agent.
 pub const MAX_AGENT_CAPABILITIES: usize = 32;
+/// Maximum inclusive block height stored as a signed 64-bit integer where
+/// callers also compute `height + 1` (for example coverage interval bounds).
+pub const MAX_BLOCK_HEIGHT: u64 = (i64::MAX - 1) as u64;
+/// Allowed values of `SpoolDiagnostics::shutdown_state`.
+pub const VALID_SHUTDOWN_STATES: &[&str] = &[
+    "unknown",
+    "running",
+    "stopping",
+    "draining",
+    "final_stored",
+    "send_failed",
+    "forced_kill_recovery",
+];
 /// Earliest and latest representable protocol wall-clock years.
 pub const MIN_TIMESTAMP_UNIX_SECONDS: i64 = 0;
 pub const MAX_TIMESTAMP_UNIX_SECONDS: i64 = 4_102_444_800; // 2100-01-01T00:00:00Z
@@ -71,3 +84,25 @@ pub const AGENT_API_REPORTS_PATH: &str = "/api/agent/v1/reports";
 
 /// HTTP path of the v2 AgentReport endpoint (Server-managed Inventory Revision).
 pub const AGENT_API_REPORTS_PATH_V2: &str = "/api/agent/v2/reports";
+
+/// Rejects an unsigned integer that exceeds signed 64-bit SQL storage.
+pub(crate) fn check_i64_range(
+    field: &'static str,
+    value: u64,
+) -> Result<(), crate::error::WireError> {
+    if value > i64::MAX as u64 {
+        return Err(crate::error::WireError::ValueOutOfRange { field });
+    }
+    Ok(())
+}
+
+/// Rejects a block height above [`MAX_BLOCK_HEIGHT`].
+pub(crate) fn check_block_height(
+    field: &'static str,
+    value: u64,
+) -> Result<(), crate::error::WireError> {
+    if value > MAX_BLOCK_HEIGHT {
+        return Err(crate::error::WireError::ValueOutOfRange { field });
+    }
+    Ok(())
+}

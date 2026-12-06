@@ -15,7 +15,7 @@ use platpulse_core::{AgentReport, Rejection, RejectionCode, ReportInventory, Rfc
 use super::identity::{BlockIdentityRejection, RegisteredNetworkIdentity, observe_block_identity};
 use super::{
     GapSettlement, TouchedRange, backfill_admitted, close_coverage_height, mark_covered_height,
-    open_gap_containing, open_uncovered_gap, settle_touched_history_gaps,
+    open_gaps_containing, open_uncovered_gap, settle_touched_history_gaps,
 };
 
 /// Why the Server refused a sample, or every sample of a Node, outright.
@@ -396,8 +396,11 @@ async fn admit_sample(
     // Any accepted height leaves the open gap that contained it (a live
     // summary can land inside a declared range too) and becomes covered, so it
     // can never be admitted, rewritten, or counted again.
-    if let Some(coverage_id) = open_gap_containing(tx, &node_id, sample.block_number).await? {
-        close_coverage_height(tx, coverage_id, sample.block_number, received_at).await?;
+    let open_gaps = open_gaps_containing(tx, &node_id, sample.block_number).await?;
+    if !open_gaps.is_empty() {
+        for coverage_id in open_gaps {
+            close_coverage_height(tx, coverage_id, sample.block_number, received_at).await?;
+        }
         touched.push(TouchedRange {
             node_id: node_id.clone(),
             from_height: sample.block_number,

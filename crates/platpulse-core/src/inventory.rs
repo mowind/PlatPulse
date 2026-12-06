@@ -82,6 +82,7 @@ impl ReportInventory for NodeInventory {
         if self.revision == 0 {
             return Err(WireError::InventoryRevisionZero);
         }
+        crate::protocol::check_i64_range("inventory.revision", self.revision)?;
         Ok(())
     }
 

@@ -332,23 +332,25 @@ pub(super) async fn save_current<I: ReportInventory>(
         .bind(received_at)
         .execute(&mut **tx)
         .await?;
-    sqlx::query("INSERT INTO agent_spool_diagnostics (agent_id, max_bytes, max_age_seconds, dropped_sequence_from, dropped_sequence_to, dropped_time_from, dropped_time_to, dropped_height_from, dropped_height_to, pending_history_gaps, report_too_large, store_fatal, store_error, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) ON CONFLICT(agent_id) DO UPDATE SET max_bytes=excluded.max_bytes, max_age_seconds=excluded.max_age_seconds, dropped_sequence_from=excluded.dropped_sequence_from, dropped_sequence_to=excluded.dropped_sequence_to, dropped_time_from=excluded.dropped_time_from, dropped_time_to=excluded.dropped_time_to, dropped_height_from=excluded.dropped_height_from, dropped_height_to=excluded.dropped_height_to, pending_history_gaps=excluded.pending_history_gaps, report_too_large=excluded.report_too_large, store_fatal=excluded.store_fatal, store_error=excluded.store_error, updated_at=excluded.updated_at")
-        .bind(&agent_id)
-        .bind(host.spool.latest.as_ref().and_then(|v| v.capacity_bytes.map(|x| x as i64)))
-        .bind(host.spool.latest.as_ref().and_then(|v| v.max_age_seconds.map(|x| x as i64)))
-        .bind(host.spool.latest.as_ref().and_then(|v| v.dropped_sequence_range.map(|x| x.0 as i64)))
-        .bind(host.spool.latest.as_ref().and_then(|v| v.dropped_sequence_range.map(|x| x.1 as i64)))
-        .bind(host.spool.latest.as_ref().and_then(|v| v.dropped_time_range.as_ref().map(|x| x.0.to_string())))
-        .bind(host.spool.latest.as_ref().and_then(|v| v.dropped_time_range.as_ref().map(|x| x.1.to_string())))
-        .bind(host.spool.latest.as_ref().and_then(|v| v.dropped_height_range.map(|x| x.0 as i64)))
-        .bind(host.spool.latest.as_ref().and_then(|v| v.dropped_height_range.map(|x| x.1 as i64)))
-        .bind(host.spool.latest.as_ref().and_then(|v| v.pending_history_gaps.map(|x| x as i64)))
-        .bind(host.spool.latest.as_ref().and_then(|v| v.report_too_large.map(|x| x as i64)))
-        .bind(host.spool.latest.as_ref().and_then(|v| v.store_fatal.map(|x| x as i64)))
-        .bind(spool_store_error.as_deref())
-        .bind(received_at)
-        .execute(&mut **tx)
-        .await?;
+    if let Some(spool) = host.spool.latest.as_ref() {
+        sqlx::query("INSERT INTO agent_spool_diagnostics (agent_id, max_bytes, max_age_seconds, dropped_sequence_from, dropped_sequence_to, dropped_time_from, dropped_time_to, dropped_height_from, dropped_height_to, pending_history_gaps, report_too_large, store_fatal, store_error, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) ON CONFLICT(agent_id) DO UPDATE SET max_bytes=excluded.max_bytes, max_age_seconds=excluded.max_age_seconds, dropped_sequence_from=excluded.dropped_sequence_from, dropped_sequence_to=excluded.dropped_sequence_to, dropped_time_from=excluded.dropped_time_from, dropped_time_to=excluded.dropped_time_to, dropped_height_from=excluded.dropped_height_from, dropped_height_to=excluded.dropped_height_to, pending_history_gaps=excluded.pending_history_gaps, report_too_large=excluded.report_too_large, store_fatal=excluded.store_fatal, store_error=excluded.store_error, updated_at=excluded.updated_at")
+            .bind(&agent_id)
+            .bind(spool.capacity_bytes.map(|x| x as i64))
+            .bind(spool.max_age_seconds.map(|x| x as i64))
+            .bind(spool.dropped_sequence_range.map(|x| x.0 as i64))
+            .bind(spool.dropped_sequence_range.map(|x| x.1 as i64))
+            .bind(spool.dropped_time_range.as_ref().map(|x| x.0.to_string()))
+            .bind(spool.dropped_time_range.as_ref().map(|x| x.1.to_string()))
+            .bind(spool.dropped_height_range.map(|x| x.0 as i64))
+            .bind(spool.dropped_height_range.map(|x| x.1 as i64))
+            .bind(spool.pending_history_gaps.map(|x| x as i64))
+            .bind(spool.report_too_large.map(|x| x as i64))
+            .bind(spool.store_fatal.map(|x| x as i64))
+            .bind(spool_store_error.as_deref())
+            .bind(received_at)
+            .execute(&mut **tx)
+            .await?;
+    }
     if let Some(disk) = host.disk.latest.as_ref() {
         sqlx::query("DELETE FROM current_host_disk_mounts WHERE agent_id = $1")
             .bind(&agent_id)
@@ -802,21 +804,14 @@ pub(super) async fn save_current<I: ReportInventory>(
                 .await?;
             }
         }
-        if node.chain.rpc.latest.is_some()
-            || node.chain.sync.latest.is_some()
-            || node.chain.consensus.latest.is_some()
-            || node.chain.network_identity.latest.is_some()
-            || node.chain.static_metadata.latest.is_some()
-        {
-            let sync = node.chain.sync.latest;
-            let current = sync.map(|v| v.current_block as i64);
+        if let Some(sync) = node.chain.sync.latest {
+            let current = sync.current_block as i64;
             let current_timestamp = report.generated_at.to_string();
             // `observation_at` answers "when was this head seen" and is the instant
             // head freshness and head-lag evidence are judged on; `updated_at` stays
             // the receipt instant because the resync grace window measures how long
             // the Server has been watching the episode (ADR 0014, issue #274).
-            let head_observed_at = stamp
-                .observed_at(metric_observed_at(&node.chain.sync).or(Some(report.generated_at)));
+            let head_observed_at = stamp.observed_at(metric_observed_at(&node.chain.sync));
             // Only a head that actually advances is progress. Every report
             // re-sends the latest sample, so bumping the timestamp
             // unconditionally would turn the "(last progress ...)" diagnostic
@@ -856,7 +851,13 @@ pub(super) async fn save_current<I: ReportInventory>(
                 .bind(&node_id)
                 .execute(&mut **tx)
                 .await?;
-
+        }
+        if node.chain.rpc.latest.is_some()
+            || node.chain.sync.latest.is_some()
+            || node.chain.consensus.latest.is_some()
+            || node.chain.network_identity.latest.is_some()
+            || node.chain.static_metadata.latest.is_some()
+        {
             let rpc = node.chain.rpc.latest.as_ref();
             let sync = node.chain.sync.latest;
             let consensus = node.chain.consensus.latest;
@@ -1974,5 +1975,113 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(state, "error");
+    }
+
+    #[tokio::test]
+    pub(super) async fn missing_spool_and_sync_latest_preserve_last_good_diagnostics_and_head() {
+        let (_dir, state, agent_id) = state_with_agent().await;
+        let mut initial = report_near_now();
+        let node_id = initial.nodes[0].node_id.to_string();
+        let sync_observed_at = initial.nodes[0].chain.sync.latest_observed_at.unwrap();
+        let expected_head = initial.nodes[0].chain.sync.latest.unwrap().current_block as i64;
+        initial.host.clock_skew.latest = Some(0);
+        initial.host.spool.latest = Some(platpulse_core::observation::SpoolDiagnostics {
+            queued_bytes: 128,
+            queued_reports: 2,
+            oldest_queued_age_ms: 500,
+            dropped_reports: 1,
+            dropped_samples: 3,
+            in_flight: Some(false),
+            last_delivery_error: None,
+            last_delivery_at: None,
+            capacity_bytes: Some(4096),
+            max_age_seconds: Some(3600),
+            dropped_sequence_range: Some((1, 2)),
+            dropped_time_range: None,
+            dropped_height_range: Some((10, 20)),
+            pending_history_gaps: Some(1),
+            report_too_large: Some(false),
+            store_fatal: Some(false),
+            store_error: Some("spool error".into()),
+            shutdown_state: None,
+            shutdown_started_at: None,
+            shutdown_deadline_at: None,
+            shutdown_finished_at: None,
+            shutdown_unresolved_range: None,
+            shutdown_last_error: None,
+            shutdown_forced: None,
+            shutdown_report_id: None,
+        });
+        initial.validate().unwrap();
+        submit(&state, &agent_id, serde_json::to_vec(&initial).unwrap()).await;
+
+        let initial_head_row: (Option<i64>, Option<String>) = sqlx::query_as(
+            "SELECT current_head, observation_at FROM block_history_state WHERE node_id=$1",
+        )
+        .bind(&node_id)
+        .fetch_one(state.db().pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            initial_head_row,
+            (Some(expected_head), Some(sync_observed_at.to_string()))
+        );
+
+        let mut degraded = initial.clone();
+        degraded.report_sequence = 2;
+        degraded.report_id = "0195f2a1-0013-4013-8013-000000000310".parse().unwrap();
+        let later = crate::auth::format_rfc3339(
+            initial.generated_at.as_datetime() + time::Duration::minutes(5),
+        )
+        .parse()
+        .unwrap();
+        degraded.generated_at = later;
+        degraded.host.spool.status = ComponentStatus::Error;
+        degraded.host.spool.attempted_at = Some(later);
+        degraded.host.spool.latest_observed_at = None;
+        degraded.host.spool.latest = None;
+        degraded.host.spool.error = Some(platpulse_core::component::BoundedError {
+            code: "spool_unavailable".into(),
+            message: "spool read failed".into(),
+        });
+        degraded.nodes[0].chain.sync.status = ComponentStatus::Error;
+        degraded.nodes[0].chain.sync.attempted_at = Some(later);
+        degraded.nodes[0].chain.sync.latest_observed_at = None;
+        degraded.nodes[0].chain.sync.latest = None;
+        degraded.nodes[0].chain.sync.error = Some(platpulse_core::component::BoundedError {
+            code: "sync_unavailable".into(),
+            message: "sync probe failed".into(),
+        });
+        // Keep another chain component present so the chain projection branch runs.
+        degraded.nodes[0].chain.rpc.attempted_at = Some(later);
+        degraded.nodes[0].chain.rpc.latest_observed_at = Some(later);
+        degraded.validate().unwrap();
+        submit(&state, &agent_id, serde_json::to_vec(&degraded).unwrap()).await;
+
+        let spool_row: (Option<i64>, Option<i64>, Option<String>) = sqlx::query_as(
+            "SELECT max_bytes, dropped_sequence_from, store_error FROM agent_spool_diagnostics WHERE agent_id=$1",
+        )
+        .bind(&agent_id)
+        .fetch_one(state.db().pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            spool_row,
+            (Some(4096), Some(1), Some("spool error".to_owned())),
+            "missing host.spool.latest must preserve last-good agent_spool_diagnostics"
+        );
+
+        let head_row: (Option<i64>, Option<String>) = sqlx::query_as(
+            "SELECT current_head, observation_at FROM block_history_state WHERE node_id=$1",
+        )
+        .bind(&node_id)
+        .fetch_one(state.db().pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            head_row,
+            (Some(expected_head), Some(sync_observed_at.to_string())),
+            "missing sync.latest must preserve last-good current_head and observation_at"
+        );
     }
 }

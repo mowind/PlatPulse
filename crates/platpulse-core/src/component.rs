@@ -262,6 +262,14 @@ pub(crate) fn validate_component<T>(
         // time; an Agent report carrying it falsifies freshness evidence.
         return Err(WireError::ComponentCarriesReceivedAt { component });
     }
+    crate::protocol::check_i64_range("component.state_revision", obs.state_revision)?;
+    crate::protocol::check_i64_range("component.value_revision", obs.value_revision)?;
+    if let Some(at) = obs.attempted_at {
+        crate::time::check_timestamp("component.attempted_at", at)?;
+    }
+    if let Some(at) = obs.latest_observed_at {
+        crate::time::check_timestamp("component.latest_observed_at", at)?;
+    }
     if let Some(error) = &obs.error {
         if !error.code.chars().all(|character| {
             character.is_ascii_lowercase() || character.is_ascii_digit() || character == '_'

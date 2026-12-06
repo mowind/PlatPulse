@@ -1290,3 +1290,90 @@ async fn coverage_compaction_settles_history_gaps_in_bounded_steps() {
     let idle = compact(pool, now, window_start, &mut cursor).await.unwrap();
     assert_eq!(idle.settlement, GapSettlement::default());
 }
+
+#[tokio::test]
+async fn overlapping_and_adjacent_open_gaps_merge_and_close_without_double_counting() {
+    let history = History::new().await;
+    let base = block_base();
+    history
+        .admit(&blocks(&[
+            (10, 1_000, at(base, 1), 1, Subscription),
+            (21, 21_000, at(base, 2), 1, Subscription),
+        ]))
+        .await;
+
+    for range in [(11, 13), (16, 18), (12, 17), (19, 20)] {
+        history.admit(&blocks_and_gaps(&[], &[range])).await;
+    }
+
+    assert_eq!(
+        history.coverage().await,
+        vec![
+            (10, 10, "covered".to_owned()),
+            (11, 20, "open_recoverable_gap".to_owned()),
+            (21, 21, "covered".to_owned()),
+        ],
+        "all overlapping and adjacent open gaps must collapse into one interval"
+    );
+
+    let backfills: Vec<Sample> = (11_u64..=20)
+        .map(|h| (h, h * 1_000, at(base, 3 + h as i64), 1, GapBackfill))
+        .collect();
+    let result = history.admit(&blocks(&backfills)).await;
+    assert!(
+        result
+            .samples
+            .iter()
+            .all(|outcome| *outcome == BlockOutcome::Accepted)
+    );
+    assert_eq!(
+        history.coverage().await,
+        vec![(10, 21, "covered".to_owned())],
+        "backfilling every height must close the entire merged gap"
+    );
+    assert!(
+        history
+            .backfill_gaps()
+            .await
+            .into_iter()
+            .all(|(_, _, resolved)| resolved),
+        "every declared unrecoverable_backfill gap must resolve once covered"
+    );
+    assert_eq!(history.cumulative_block_count().await, 12);
+
+    // Expire raw Block Summaries and replay a height inside the former overlap.
+    history
+        .execute("DELETE FROM block_summaries WHERE node_id=$1")
+        .await;
+    let replay = history
+        .admit(&blocks(&[(17, 17_000, at(base, 30), 1, GapBackfill)]))
+        .await;
+    assert_eq!(replay.samples, vec![BlockOutcome::OutsideOpenGap]);
+    assert_eq!(history.cumulative_block_count().await, 12);
+}
+
+#[tokio::test]
+async fn coverage_compaction_handles_i64_max_height_without_overflow() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let database = crate::test_support::test_database_in(dir.path()).await;
+    let pool = database.pool();
+    let now = time::OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+    let window_start = crate::retention::raw_block_summary_cutoff(now);
+    let fresh = crate::auth::format_rfc3339(now - time::Duration::hours(1));
+    sqlx::query("INSERT INTO agents (agent_id, agent_epoch, created_at, updated_at) VALUES ('max-agent', 1, $1, $2)")
+        .bind(&fresh).bind(&fresh).execute(pool).await.unwrap();
+    sqlx::query("INSERT INTO networks (network_key, display_name, genesis_hash, chain_id, p2p_network_id, address_hrp, created_at, updated_at) VALUES ('max-network', 'Max', '0xgenesis', 1, 1, 'lat', $1, $2)")
+        .bind(&fresh).bind(&fresh).execute(pool).await.unwrap();
+    sqlx::query("INSERT INTO nodes (node_id, agent_id, network_key, rpc_endpoint, lifecycle, visibility, inventory_revision, first_seen_at, updated_at) VALUES ('max-node', 'max-agent', 'max-network', 'ws://127.0.0.1:1', 'active', 'private', 1, $1, $2)")
+        .bind(&fresh).bind(&fresh).execute(pool).await.unwrap();
+    sqlx::query("INSERT INTO block_coverage_intervals (node_id, first_height, last_height, status, created_at, updated_at) VALUES ('max-node', $1, $2, 'covered', $3, $4)")
+        .bind(i64::MAX - 1)
+        .bind(i64::MAX)
+        .bind(&fresh)
+        .bind(&fresh)
+        .execute(pool)
+        .await
+        .unwrap();
+
+    compact(pool, now, window_start, &mut 0).await.unwrap();
+}
