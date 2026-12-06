@@ -128,8 +128,8 @@ zero.
 - `/` and React Router paths such as `/admin` receive `index.html`;
 - `/assets/<hashed-file>` receives immutable caching headers;
 - `index.html` is served with `Cache-Control: no-cache`;
-- `/api/admin/v1`, `/api/public/v1`, and `/api/agent/v1` API routes default to
-  `Cache-Control: no-store`;
+- `/api/admin/v1`, `/api/public/v1`, `/api/agent/v1`, and `/api/agent/v2` API
+  routes default to `Cache-Control: no-store`;
 - unmatched `/api/*` paths remain JSON error responses and never fall through
 to the SPA;
 - REST, SSE, cookies, and the SPA use the same origin.

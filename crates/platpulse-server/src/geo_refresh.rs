@@ -1557,7 +1557,7 @@ mod tests {
             RefreshStart::Joined(_) => panic!("expected new run"),
         };
         spawn_refresh(&state, prepared);
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        wait_for_requests(&stub, 1).await;
 
         state.begin_shutdown();
         let drained = state

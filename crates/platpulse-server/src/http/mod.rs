@@ -2942,9 +2942,36 @@ mod tests {
         let app = build_app(state.clone());
         seed_owner(&state).await;
 
-        // Distinct random usernames from the same client IP hit the per-IP
-        // ceiling even though no individual (IP, username) pair reaches 5.
-        for index in 0..crate::auth::LOGIN_IP_MAX_ATTEMPTS {
+        // 1. Repeated failures for the same (IP, username) write at most one
+        // login_failed audit row within the throttle window.
+        for _ in 0..4 {
+            let request = Request::builder()
+                .method("POST")
+                .uri("/api/public/v1/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::ORIGIN, "http://127.0.0.1:8080")
+                .body(Body::from(
+                    r#"{"username":"repeat-user","password":"wrong password"}"#,
+                ))
+                .unwrap();
+            let status = app.clone().oneshot(request).await.unwrap().status();
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+        }
+        let repeat_audit_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_events WHERE event_kind = 'login_failed'",
+        )
+        .fetch_one(state.db().pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            repeat_audit_count, 1,
+            "same-(IP, username) failures must write at most one login_failed audit row"
+        );
+
+        // 2. Remaining distinct random usernames from the same client IP exhaust
+        // the per-IP limit even though no single username hits 5 failures.
+        let remaining_ip_attempts = crate::auth::LOGIN_IP_MAX_ATTEMPTS - 4;
+        for index in 0..remaining_ip_attempts {
             let body = format!(r#"{{"username":"random-{index}","password":"wrong password"}}"#);
             let request = Request::builder()
                 .method("POST")
@@ -2957,38 +2984,36 @@ mod tests {
             assert_eq!(status, StatusCode::UNAUTHORIZED);
         }
 
-        // Subsequent login for the real owner from the same IP is rate limited.
-        let blocked = app.clone().oneshot(login_request()).await.unwrap();
-        assert_eq!(blocked.status(), StatusCode::TOO_MANY_REQUESTS);
+        // Subsequent login for the real owner from the same IP is rate limited
+        // (even if an untrusted caller spoofs X-Forwarded-For).
+        let blocked = Request::builder()
+            .method("POST")
+            .uri("/api/public/v1/login")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ORIGIN, "http://127.0.0.1:8080")
+            .header(
+                header::HeaderName::from_static("x-forwarded-for"),
+                "198.51.100.77",
+            )
+            .body(Body::from(
+                r#"{"username":"admin","password":"correct horse battery"}"#,
+            ))
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(blocked).await.unwrap().status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
 
-        // Repeat failures for the same (IP, username) write at most one audit row.
-        for _ in 0..4 {
-            let request = Request::builder()
-                .method("POST")
-                .uri("/api/public/v1/login")
-                .header(header::CONTENT_TYPE, "application/json")
-                .header(header::ORIGIN, "http://127.0.0.1:8080")
-                .header(
-                    header::HeaderName::from_static("x-forwarded-for"),
-                    "198.51.100.77",
-                )
-                .body(Body::from(
-                    r#"{"username":"repeat-user","password":"wrong password"}"#,
-                ))
-                .unwrap();
-            let _ = app.clone().oneshot(request).await.unwrap();
-        }
-        // Without trusted_proxy_cidrs, client IP stays "unknown"; verify total
-        // login_failed rows stayed capped below total failed attempts.
-        let count: i64 = sqlx::query_scalar(
+        let total_audit_count: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM audit_events WHERE event_kind = 'login_failed'",
         )
         .fetch_one(state.db().pool())
         .await
         .unwrap();
-        assert!(
-            count <= crate::auth::LOGIN_IP_MAX_ATTEMPTS as i64,
-            "audit rows must stay bounded: {count}"
+        assert_eq!(
+            total_audit_count,
+            1 + remaining_ip_attempts as i64,
+            "audit rows must reflect throttled repeat-user + unique random attempts only"
         );
     }
 

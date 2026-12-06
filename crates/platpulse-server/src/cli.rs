@@ -2233,9 +2233,14 @@ password_file = \"/etc/platpulse/postgres-password\"
             panic!("simulated worker panic");
         });
         let healthy = tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
             flag.store(true, std::sync::atomic::Ordering::Release);
         });
+        while !panicked.is_finished() {
+            tokio::task::yield_now().await;
+        }
         let mut workers = vec![panicked, healthy];
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
         let drained = super::drain_workers(&mut workers, deadline).await;
