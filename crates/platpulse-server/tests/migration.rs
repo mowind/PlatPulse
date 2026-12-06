@@ -1320,63 +1320,42 @@ async fn verify_conversion_rejects_unsafe_manifest_directory_names() {
         .to_string_lossy()
         .into_owned();
 
-    let server_candidates = [
-        format!("../{converted_name}/server"),
-        deployment.converted.join("server").display().to_string(),
-        "./server".to_owned(),
-        String::new(),
-        ".".to_owned(),
-        "..".to_owned(),
-    ];
-    for unsafe_dir in server_candidates {
-        let mut tampered = original.clone();
-        tampered.server_directory = unsafe_dir.clone();
-        fs::write(
-            &manifest_path,
-            serde_json::to_vec_pretty(&tampered).unwrap(),
-        )
-        .unwrap();
-        let error = verify_conversion(&deployment.checkpoint, &deployment.converted)
-            .await
-            .unwrap_err();
-        match error {
-            MigrationError::Invalid(message) => {
-                assert!(
-                    message.contains("unsafe conversion entry name"),
-                    "unexpected message for server_directory `{unsafe_dir}`: {message}"
-                );
+    for (label, default_dir, is_server) in [
+        ("server_directory", "server", true),
+        ("agent_directory", "agent", false),
+    ] {
+        let candidates = [
+            format!("../{converted_name}/{default_dir}"),
+            deployment.converted.join(default_dir).display().to_string(),
+            format!("./{default_dir}"),
+            String::new(),
+            ".".to_owned(),
+            "..".to_owned(),
+        ];
+        for unsafe_dir in candidates {
+            let mut tampered = original.clone();
+            if is_server {
+                tampered.server_directory = unsafe_dir.clone();
+            } else {
+                tampered.agent_directory = unsafe_dir.clone();
             }
-            other => panic!("expected Invalid for server_directory `{unsafe_dir}`, got {other}"),
-        }
-    }
-
-    let agent_candidates = [
-        format!("../{converted_name}/agent"),
-        deployment.converted.join("agent").display().to_string(),
-        "./agent".to_owned(),
-        String::new(),
-        ".".to_owned(),
-        "..".to_owned(),
-    ];
-    for unsafe_dir in agent_candidates {
-        let mut tampered = original.clone();
-        tampered.agent_directory = unsafe_dir.clone();
-        fs::write(
-            &manifest_path,
-            serde_json::to_vec_pretty(&tampered).unwrap(),
-        )
-        .unwrap();
-        let error = verify_conversion(&deployment.checkpoint, &deployment.converted)
-            .await
-            .unwrap_err();
-        match error {
-            MigrationError::Invalid(message) => {
-                assert!(
-                    message.contains("unsafe conversion entry name"),
-                    "unexpected message for agent_directory `{unsafe_dir}`: {message}"
-                );
+            fs::write(
+                &manifest_path,
+                serde_json::to_vec_pretty(&tampered).unwrap(),
+            )
+            .unwrap();
+            let error = verify_conversion(&deployment.checkpoint, &deployment.converted)
+                .await
+                .unwrap_err();
+            match error {
+                MigrationError::Invalid(message) => {
+                    assert!(
+                        message.contains("unsafe conversion entry name"),
+                        "unexpected message for {label} `{unsafe_dir}`: {message}"
+                    );
+                }
+                other => panic!("expected Invalid for {label} `{unsafe_dir}`, got {other}"),
             }
-            other => panic!("expected Invalid for agent_directory `{unsafe_dir}`, got {other}"),
         }
     }
 }

@@ -972,13 +972,14 @@ pub async fn cleanup_expired_metric_aggregates(
 /// more than one sweep.
 pub const SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
 
-/// Shorter pause between sweep passes while raw block summary cleanup hits its
-/// full batch limit, releasing [`SWEEP_GATE`] between passes so Reports are
-/// never starved while draining a backlog.
+/// Shorter pause between sweep passes while a pass removed at least
+/// [`RAW_BLOCK_SUMMARY_CLEANUP_BATCH`] rows across families, releasing
+/// [`SWEEP_GATE`] between passes so Reports are never starved while draining a
+/// backlog.
 pub const SWEEP_DRAIN_PAUSE: std::time::Duration = std::time::Duration::from_secs(1);
 
-fn next_sweep_delay(removed: u64) -> std::time::Duration {
-    if removed >= RAW_BLOCK_SUMMARY_CLEANUP_BATCH as u64 {
+fn next_sweep_delay(sweep_removed: u64) -> std::time::Duration {
+    if sweep_removed >= RAW_BLOCK_SUMMARY_CLEANUP_BATCH as u64 {
         SWEEP_DRAIN_PAUSE
     } else {
         SWEEP_INTERVAL

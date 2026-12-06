@@ -714,10 +714,15 @@ pub async fn apply(
         return Err(error.into());
     }
     if let Err(error) = crate::file_security::secure_new_file(&config.db_path) {
-        let rollback = rollback_to_safety_copy(&config.db_path, &safety_copy);
-        sanitize_or_remove(&safety_copy).await;
-        if let Err(rollback_error) = rollback {
-            tracing::error!(error = %rollback_error, "restore rollback failed");
+        match rollback_to_safety_copy(&config.db_path, &safety_copy) {
+            Ok(()) => sanitize_or_remove(&safety_copy).await,
+            Err(rollback_error) => {
+                tracing::error!(
+                    error = %rollback_error,
+                    "restore rollback failed; manual recovery from {} is needed",
+                    safety_copy.display()
+                );
+            }
         }
         let _ = std::fs::remove_file(&temp_db);
         return Err(RestoreError::domain(ERROR_IO, error));
@@ -758,14 +763,16 @@ pub async fn apply(
             // safety copy back so the previous database stays
             // authoritative, then record the recoverable typed failure.
             let message = error.to_string();
-            if let Err(rollback_error) = rollback_to_safety_copy(&config.db_path, &safety_copy) {
-                tracing::error!(
-                    error = %rollback_error,
-                    "restore rollback failed; manual recovery from {} is needed",
-                    safety_copy.display()
-                );
+            match rollback_to_safety_copy(&config.db_path, &safety_copy) {
+                Ok(()) => sanitize_or_remove(&safety_copy).await,
+                Err(rollback_error) => {
+                    tracing::error!(
+                        error = %rollback_error,
+                        "restore rollback failed; manual recovery from {} is needed",
+                        safety_copy.display()
+                    );
+                }
             }
-            sanitize_or_remove(&safety_copy).await;
             let _ = record_execution_failure(
                 config,
                 artifact_id,

@@ -504,19 +504,14 @@ impl CapacityProtection {
         } else {
             None
         };
-        let Some(mount_path) = self.mount_path.clone() else {
-            self.record_measurement(
-                None,
-                None,
-                Some("the Server database has no parent directory to measure".to_owned()),
-            );
-            return match adoption_error {
-                Some(error) => Err(CapacityError::Storage(error)),
-                None => Ok(ProtectionTransition::Unchanged),
-            };
+        let sample_result = match self.mount_path.as_deref() {
+            Some(mount_path) => {
+                sample_filesystem(mount_path).map(|sample| (mount_path.to_path_buf(), sample))
+            }
+            None => Err("the Server database has no parent directory to measure".to_owned()),
         };
-        let sample = match sample_filesystem(&mount_path) {
-            Ok(sample) => sample,
+        let (mount_path, sample) = match sample_result {
+            Ok(measured) => measured,
             Err(error) => {
                 self.record_measurement(None, None, Some(error));
                 return match adoption_error {
