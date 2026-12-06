@@ -12,7 +12,10 @@ use platpulse_core::gap::GapKind;
 use platpulse_core::identity::NodeId;
 use platpulse_core::{AgentReport, Rejection, RejectionCode, ReportInventory, Rfc3339};
 
-use super::identity::{BlockIdentityRejection, RegisteredNetworkIdentity, observe_block_identity};
+use super::identity::{
+    BlockIdentityRejection, IdentityObservation, RegisteredNetworkIdentity,
+    observe_block_identity_sample, prune_expired_block_identity, trim_block_identity_window,
+};
 use super::{
     GapSettlement, TouchedRange, backfill_admitted, close_coverage_height, mark_covered_height,
     open_gaps_containing, open_uncovered_gap, settle_touched_history_gaps,
@@ -178,6 +181,8 @@ pub(crate) struct BlockAdmission {
     /// The History Gap settlement pass and how long it took, or `None` when
     /// the Report touched no gap.
     pub(crate) settlement: Option<(GapSettlement, std::time::Duration)>,
+    #[cfg(test)]
+    pub(crate) identity_window_deletes: usize,
 }
 
 /// What admission keeps about one Node for the rest of the Report. Ingestion
@@ -189,6 +194,8 @@ pub(crate) struct BlockAdmission {
 struct NodeHistory {
     registered: RegisteredNetworkIdentity,
     high_watermark: Option<i64>,
+    identity_pruned: bool,
+    identity_inserted: bool,
 }
 
 impl NodeHistory {
@@ -218,6 +225,8 @@ impl NodeHistory {
         Ok(Self {
             registered,
             high_watermark,
+            identity_pruned: false,
+            identity_inserted: false,
         })
     }
 }
@@ -243,6 +252,8 @@ pub(crate) async fn admit<I: ReportInventory>(
     let mut touched = Vec::new();
     let mut samples = Vec::with_capacity(report.block_summaries.len());
     let mut identity_contradicted = false;
+    #[cfg(test)]
+    let mut identity_window_deletes = 0usize;
     for sample in &report.block_summaries {
         let refusal = nodes.refusal(sample.node_id);
         // A purged Node has no Network projection left to compare against and
@@ -273,11 +284,28 @@ pub(crate) async fn admit<I: ReportInventory>(
                     received_at,
                     history_at(sample.observed_at),
                     &mut touched,
+                    #[cfg(test)]
+                    &mut identity_window_deletes,
                 )
                 .await?
             }
         };
         samples.push(outcome);
+    }
+
+    let mut nodes_to_trim: Vec<String> = histories
+        .iter()
+        .filter(|(_, history)| history.identity_inserted)
+        .map(|(node_id, _)| node_id.to_string())
+        .collect();
+    nodes_to_trim.sort();
+    for node_id in nodes_to_trim {
+        if trim_block_identity_window(tx, &node_id).await? {
+            #[cfg(test)]
+            {
+                identity_window_deletes += 1;
+            }
+        }
     }
 
     for (sample, outcome) in report.block_summaries.iter().zip(&samples) {
@@ -361,6 +389,8 @@ pub(crate) async fn admit<I: ReportInventory>(
         gaps,
         identity_contradicted,
         settlement,
+        #[cfg(test)]
+        identity_window_deletes,
     })
 }
 
@@ -372,6 +402,7 @@ async fn admit_sample(
     received_at: &str,
     observed_at: Rfc3339,
     touched: &mut Vec<TouchedRange>,
+    #[cfg(test)] identity_window_deletes: &mut usize,
 ) -> Result<BlockOutcome, sqlx::Error> {
     let node_id = sample.node_id.to_string();
     let height = sample.block_number as i64;
@@ -387,8 +418,18 @@ async fn admit_sample(
             }
         }
     }
-    if observe_block_identity(tx, sample, observed_at, received_at).await? {
-        return Ok(BlockOutcome::ChainDivergence);
+    if !history.identity_pruned {
+        prune_expired_block_identity(tx, &node_id, received_at).await?;
+        history.identity_pruned = true;
+        #[cfg(test)]
+        {
+            *identity_window_deletes += 1;
+        }
+    }
+    match observe_block_identity_sample(tx, sample, observed_at, received_at).await? {
+        IdentityObservation::Diverged => return Ok(BlockOutcome::ChainDivergence),
+        IdentityObservation::Inserted => history.identity_inserted = true,
+        IdentityObservation::Refreshed => {}
     }
     if !insert_summary(tx, sample, observed_at, received_at).await? {
         return Ok(BlockOutcome::AlreadyRecorded);

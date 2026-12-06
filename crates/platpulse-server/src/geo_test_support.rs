@@ -30,4 +30,5 @@ pub(crate) async fn geo_readings(
         crate::auth::now_utc(),
     )
     .await
+    .unwrap()
 }

@@ -129,7 +129,7 @@ impl<'a> PublicProjection<'a> {
             None,
             at,
         )
-        .await;
+        .await?;
         geo_readings.restrict_to_listed_nodes(&listed_nodes);
         let mut networks: Vec<PublicNetwork> = Vec::new();
         for row in rows {
@@ -241,7 +241,7 @@ impl<'a> PublicProjection<'a> {
             Some(GeoScope::Node(&node.node_id)),
             at,
         )
-        .await;
+        .await?;
         node.peer_countries = geo_readings.node_peer_countries(&node.node_id);
         let geo = geo_readings.insight(GeoScope::Node(&node.node_id));
         Ok(Some(PublicNodeDetail { node, geo }))

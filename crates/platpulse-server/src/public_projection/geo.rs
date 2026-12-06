@@ -139,7 +139,7 @@ pub(crate) struct PublicGeoReadings {
     status: crate::geo::GeoStatus,
     database_age_seconds: Option<u64>,
     stale_since: Option<String>,
-    /// `None` when Geo is Disabled or the read failed: no scope has a basis.
+    /// `None` when Geo is Disabled: no scope has a basis.
     nodes: Option<std::collections::BTreeMap<String, PublicNodeGeo>>,
 }
 
@@ -153,7 +153,7 @@ impl PublicGeoReadings {
         status: crate::geo::GeoStatus,
         scope: Option<GeoScope<'_>>,
         at: OffsetDateTime,
-    ) -> Self {
+    ) -> Result<Self, sqlx::Error> {
         let (database_age_seconds, stale_since) = geo_timing(&status, at);
         let readings = Self {
             provider,
@@ -163,18 +163,14 @@ impl PublicGeoReadings {
             nodes: None,
         };
         if readings.status.state == "disabled" {
-            return readings;
+            return Ok(readings);
         }
         let now = crate::auth::format_rfc3339(at);
-        match load_node_geo(db, provider, scope, &now).await {
-            Some(nodes) => Self {
-                nodes: Some(nodes),
-                ..readings
-            },
-            // A failed read keeps the database status and timing, and leaves
-            // every scope without a basis.
-            None => readings,
-        }
+        let nodes = load_node_geo(db, provider, scope, &now).await?;
+        Ok(Self {
+            nodes: Some(nodes),
+            ..readings
+        })
     }
 
     /// Restrict the reading to exactly the Nodes a response lists, keyed by the
@@ -259,13 +255,6 @@ impl PublicGeoReadings {
         if self.status.state == "disabled" {
             return unknown_public_geo_insight();
         }
-        if self.nodes.is_none() {
-            return public_geo_error_insight(
-                &self.status,
-                self.database_age_seconds,
-                self.stale_since.clone(),
-            );
-        }
         public_geo_insight(
             self.provider,
             &self.status,
@@ -282,30 +271,6 @@ impl PublicGeoReadings {
             return unknown_public_node_peer_countries();
         };
         node_peer_countries(&node_geo.distribution)
-    }
-}
-
-fn public_geo_error_insight(
-    status: &crate::geo::GeoStatus,
-    database_age_seconds: Option<u64>,
-    stale_since: Option<String>,
-) -> PublicGeoInsight {
-    PublicGeoInsight {
-        state: "error".to_owned(),
-        last_good_at: status.loaded_at.clone(),
-        database_age_seconds,
-        stale_since,
-        // Loader errors can contain filesystem/parser details. Public
-        // responses expose only a stable, non-sensitive explanation.
-        error_reason: Some(PUBLIC_GEO_ERROR.to_owned()),
-        scope: "unavailable".to_owned(),
-        known_country_count: None,
-        unknown_country_count: None,
-        available_peer_count: None,
-        unknown_without_remote_ip_count: None,
-        unknown_with_public_ip_count: None,
-        countries: None,
-        attribution: None,
     }
 }
 
@@ -402,7 +367,7 @@ async fn load_node_geo(
     provider: GeoProvider,
     scope: Option<GeoScope<'_>>,
     now: &str,
-) -> Option<std::collections::BTreeMap<String, PublicNodeGeo>> {
+) -> Result<std::collections::BTreeMap<String, PublicNodeGeo>, sqlx::Error> {
     let rebuild_before = crate::geo::cache_rebuild_cutoff(now);
     let filter = match scope {
         Some(scope) => format!(" AND {} = ?", scope.filter().0),
@@ -425,7 +390,7 @@ async fn load_node_geo(
     if let Some(scope) = scope {
         rows = rows.bind(scope.filter().1);
     }
-    let rows = rows.fetch_all(db.pool()).await.ok()?;
+    let rows = rows.fetch_all(db.pool()).await?;
     // The denominator is one row per Active Node in scope, whether or not it
     // currently has any Peer record.
     let sql = format!(
@@ -436,7 +401,7 @@ async fn load_node_geo(
     if let Some(scope) = scope {
         denominator = denominator.bind(scope.filter().1);
     }
-    let denominator = denominator.fetch_all(db.pool()).await.ok()?;
+    let denominator = denominator.fetch_all(db.pool()).await?;
 
     let mut nodes = std::collections::BTreeMap::new();
     for (node_id, network_key, observed) in denominator {
@@ -489,7 +454,7 @@ async fn load_node_geo(
             }
         }
     }
-    Some(nodes)
+    Ok(nodes)
 }
 
 #[cfg(test)]

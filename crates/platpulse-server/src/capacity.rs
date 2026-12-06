@@ -472,6 +472,7 @@ impl CapacityProtection {
             state.interval_id = Some(open.interval_id);
         }
         state.adoption_pending = false;
+        state.transition_error = None;
         Ok(())
     }
 
@@ -489,30 +490,41 @@ impl CapacityProtection {
     /// fails the in-memory state is left alone and retried on the next tick.
     pub async fn check_now(&self, pool: &AnyPool) -> Result<ProtectionTransition, CapacityError> {
         let _tick = self.tick.lock().await;
-        if self.adoption_pending() {
-            if let Err(error) = self.adopt_open_interval(pool).await {
-                // Keep sampling: the ticket's rule is that pressure never
-                // stops the clock. The gate stays as it is for this tick, the
-                // failed adoption stays visible, and the next tick retries it.
-                self.record_transition_error(&error);
+        let adoption_error = if self.adoption_pending() {
+            match self.adopt_open_interval(pool).await {
+                Ok(()) => None,
+                Err(error) => {
+                    // Keep sampling so capacity visibility stays current, but
+                    // never evaluate or execute transitions until adoption
+                    // succeeds.
+                    self.record_transition_error(&error);
+                    Some(error)
+                }
             }
-        }
-        let Some(mount_path) = self.mount_path.clone() else {
-            self.record_measurement(
-                None,
-                None,
-                Some("the Server database has no parent directory to measure".to_owned()),
-            );
-            return Ok(ProtectionTransition::Unchanged);
+        } else {
+            None
         };
-        let sample = match sample_filesystem(&mount_path) {
-            Ok(sample) => sample,
+        let sample_result = match self.mount_path.as_deref() {
+            Some(mount_path) => {
+                sample_filesystem(mount_path).map(|sample| (mount_path.to_path_buf(), sample))
+            }
+            None => Err("the Server database has no parent directory to measure".to_owned()),
+        };
+        let (mount_path, sample) = match sample_result {
+            Ok(measured) => measured,
             Err(error) => {
                 self.record_measurement(None, None, Some(error));
-                return Ok(ProtectionTransition::Unchanged);
+                return match adoption_error {
+                    Some(error) => Err(CapacityError::Storage(error)),
+                    None => Ok(ProtectionTransition::Unchanged),
+                };
             }
         };
         let sampled_at = format_rfc3339(now_utc());
+        if let Some(error) = adoption_error {
+            self.record_measurement(Some(sample), Some(sampled_at), None);
+            return Err(CapacityError::Storage(error));
+        }
         let (protected, interval_id) = {
             let state = self.state.read().unwrap_or_else(|error| error.into_inner());
             (state.protected, state.interval_id.clone())
@@ -1241,5 +1253,52 @@ mod tests {
         assert_eq!(records[0].skipped_sample_count, 6);
         assert_eq!(records[0].skipped_series_total, 4);
         database.close().await;
+    }
+
+    #[tokio::test]
+    async fn check_now_does_not_fall_through_when_adoption_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("server.db");
+        let db_closed = database(dir.path()).await;
+        let closed_pool = db_closed.pool().clone();
+        db_closed.close().await;
+
+        let protection = CapacityProtection::new(policy(true, Some(1), Some(1)), Some(&db_path));
+        let result = protection.check_now(&closed_pool).await;
+        assert!(
+            matches!(result, Err(CapacityError::Storage(_))),
+            "failed adoption must not fall through to Ok(Unchanged): {result:?}"
+        );
+        assert!(protection.status().sample.is_some());
+        assert!(protection.status().transition_error.is_some());
+        assert!(protection.adoption_pending());
+
+        let forced = CapacityProtection::new(forced_policy(), Some(&db_path));
+        let forced_result = forced.check_now(&closed_pool).await;
+        assert!(matches!(forced_result, Err(CapacityError::Storage(_))));
+        assert!(!forced.status().protected);
+        assert!(forced.status().sample.is_some());
+        assert!(forced.status().transition_error.is_some());
+        assert!(forced.adoption_pending());
+
+        let db_live = database(dir.path()).await;
+        let pool = db_live.pool();
+        let opener = CapacityProtection::new(forced_policy(), Some(&db_path));
+        let ProtectionTransition::Opened { interval_id } = opener.check_now(pool).await.unwrap()
+        else {
+            panic!("expected interval to open");
+        };
+
+        let recovered = protection.check_now(pool).await.unwrap();
+        assert_eq!(
+            recovered,
+            ProtectionTransition::Closed {
+                interval_id,
+                reason: "resumed".to_owned()
+            }
+        );
+        assert!(!protection.adoption_pending());
+        assert_eq!(protection.status().transition_error, None);
+        db_live.close().await;
     }
 }

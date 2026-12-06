@@ -1703,21 +1703,18 @@ mod tests {
         assert_eq!(list["nodes"][0]["peerCountries"]["knownCountryCount"], 1);
         assert_network_geo_is_the_node_sum(&list);
 
-        // An unreadable store is the one case with no reading at all: neither
-        // the Network nor a listed Node may fabricate a count.
+        // A database failure during the Geo read must propagate as Unavailable
+        // (503) rather than degrading into a 200 response.
         sqlx::query("DROP TABLE geo_location_cache")
             .execute(state.db().pool())
             .await
             .unwrap();
-        let list = public_network_list(&state).await;
-        assert_eq!(list["geo"]["state"], "error");
-        assert_eq!(list["geo"]["scope"], "unavailable");
-        assert!(list["geo"]["knownCountryCount"].is_null());
-        assert!(list["geo"]["countries"].is_null());
-        let buckets = &list["nodes"][0]["peerCountries"];
-        assert_eq!(buckets["scope"], "unavailable");
-        assert!(buckets["knownCountryCount"].is_null());
-        assert!(buckets["countries"].as_array().unwrap().is_empty());
+        assert!(matches!(
+            public_projection(&state)
+                .networks(crate::auth::now_utc())
+                .await,
+            Err(Unavailable)
+        ));
     }
 
     /// A selected Local MMDB provider whose loader reports Current.
@@ -6176,5 +6173,78 @@ mod tests {
             .unwrap();
         assert!(node["validator"].is_null());
         assert!(manual["validators"].as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn public_endpoints_return_503_when_geo_query_fails() {
+        use tower::ServiceExt;
+
+        let (_dir, state) = test_state().await;
+        sqlx::query(
+            "UPDATE server_settings SET setting_value = 'public' WHERE setting_key = 'site_access_mode'",
+        )
+        .execute(state.db().pool())
+        .await
+        .unwrap();
+        seed_geo_network(&state, "mainnet", &["geo-db-fail-node"]).await;
+        mark_peer_snapshot(&state, "geo-db-fail-node", 1).await;
+        insert_geo_peer(&state, "geo-db-fail-node", "peer-1", Some("8.8.8.8")).await;
+        insert_geo_cache(&state, "8.8.8.8", "US", 60, 3600).await;
+
+        let disabled_app = crate::http::build_app(state.clone());
+        sqlx::query("DROP TABLE geo_location_cache")
+            .execute(state.db().pool())
+            .await
+            .unwrap();
+
+        // When Geo is disabled, PublicGeoReadings::load returns without
+        // querying geo_location_cache, so both endpoints still succeed.
+        let disabled_networks = disabled_app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/public/v1/networks")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(disabled_networks.status(), StatusCode::OK);
+
+        // When Geo is enabled, a failed Geo database query must fail closed
+        // with 503 Service Unavailable instead of returning 200 OK.
+        let enabled_state = geo_enabled(state);
+        let enabled_app = crate::http::build_app(enabled_state);
+
+        let networks_response = enabled_app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/public/v1/networks")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            networks_response.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "GET /api/public/v1/networks must return 503 when geo query fails"
+        );
+
+        let node_response = enabled_app
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/public/v1/nodes/geo-db-fail-node")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            node_response.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "GET /api/public/v1/nodes/{{node_id}} must return 503 when geo query fails"
+        );
     }
 }
