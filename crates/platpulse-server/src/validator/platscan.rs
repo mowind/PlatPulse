@@ -40,8 +40,7 @@ impl PlatScanValidatorProvider {
         for (network_key, base_url) in &deployments {
             normalized.insert(network_key.clone(), normalize_provider_base_url(base_url)?);
         }
-        let client = reqwest::Client::builder()
-            .timeout(timeout)
+        let client = crate::outbound_http::client_builder(timeout)
             .build()
             .map_err(|_| "unable to construct PlatScan client".to_owned())?;
         Ok(Self {
@@ -106,26 +105,30 @@ impl ValidatorProvider for PlatScanValidatorProvider {
                     "PlatScan stakingDetails endpoint is unsupported".to_owned(),
                 );
             }
-            status if status.is_client_error() || status.is_server_error() => {
+            status if !status.is_success() => {
                 return ValidatorProviderResult::Error(
                     "PlatScan returned an unsuccessful response".to_owned(),
                 );
             }
             _ => {}
         }
-        let body = match response.bytes().await {
-            Ok(body) if body.len() <= MAX_PROVIDER_BODY_LEN => body,
-            Ok(_) => {
-                return ValidatorProviderResult::Error(
-                    "PlatScan response exceeded the size limit".to_owned(),
-                );
-            }
-            Err(_) => {
-                return ValidatorProviderResult::Error(
-                    "PlatScan response could not be read".to_owned(),
-                );
-            }
-        };
+        let body =
+            match crate::outbound_http::read_bounded_body(response, MAX_PROVIDER_BODY_LEN).await {
+                Ok(body) => body,
+                Err(crate::outbound_http::BoundedBodyError::TooLarge) => {
+                    return ValidatorProviderResult::Error(
+                        "PlatScan response exceeded the size limit".to_owned(),
+                    );
+                }
+                Err(
+                    crate::outbound_http::BoundedBodyError::Timeout
+                    | crate::outbound_http::BoundedBodyError::Read(_),
+                ) => {
+                    return ValidatorProviderResult::Error(
+                        "PlatScan response could not be read".to_owned(),
+                    );
+                }
+            };
         let value: Value = match serde_json::from_slice(&body) {
             Ok(value) => value,
             Err(_) => {
@@ -184,21 +187,29 @@ impl ValidatorProvider for PlatScanValidatorProvider {
                         "PlatScan aliveStakingList endpoint is unsupported".to_owned(),
                     );
                 }
-                status if status.is_client_error() || status.is_server_error() => {
+                status if !status.is_success() => {
                     return RankingProviderResult::Error(
                         "PlatScan returned an unsuccessful ranking response".to_owned(),
                     );
                 }
                 _ => {}
             }
-            let bytes = match response.bytes().await {
-                Ok(bytes) if bytes.len() <= MAX_PROVIDER_BODY_LEN => bytes,
-                Ok(_) => {
+            let bytes = match crate::outbound_http::read_bounded_body(
+                response,
+                MAX_PROVIDER_BODY_LEN,
+            )
+            .await
+            {
+                Ok(bytes) => bytes,
+                Err(crate::outbound_http::BoundedBodyError::TooLarge) => {
                     return RankingProviderResult::Error(
                         "PlatScan ranking response exceeded the size limit".to_owned(),
                     );
                 }
-                Err(_) => {
+                Err(
+                    crate::outbound_http::BoundedBodyError::Timeout
+                    | crate::outbound_http::BoundedBodyError::Read(_),
+                ) => {
                     return RankingProviderResult::Error(
                         "PlatScan ranking response could not be read".to_owned(),
                     );
@@ -1805,5 +1816,108 @@ mod tests {
         handle_b.abort();
         assert_eq!(state_a.requests.lock().unwrap().len(), 1);
         assert_eq!(state_b.requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn platscan_provider_rejects_redirects_and_aborts_oversized_streams() {
+        use std::convert::Infallible;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let hits = Arc::clone(&target_hits);
+        let app = axum::Router::new()
+            .route(
+                "/redirect/browser-server/staking/stakingDetails",
+                axum::routing::post(|| async {
+                    axum::response::Response::builder()
+                        .status(302)
+                        .header(axum::http::header::LOCATION, "/leak")
+                        .body(axum::body::Body::empty())
+                        .unwrap()
+                }),
+            )
+            .route(
+                "/redirect/browser-server/staking/aliveStakingList",
+                axum::routing::post(|| async {
+                    axum::response::Response::builder()
+                        .status(302)
+                        .header(axum::http::header::LOCATION, "/leak")
+                        .body(axum::body::Body::empty())
+                        .unwrap()
+                }),
+            )
+            .route(
+                "/stream/browser-server/staking/stakingDetails",
+                axum::routing::post(|| async move {
+                    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, Infallible>>(4);
+                    tokio::spawn(async move {
+                        let chunk_size = 64 * 1024;
+                        let count = (MAX_PROVIDER_BODY_LEN / chunk_size) + 2;
+                        for _ in 0..count {
+                            if tx.send(Ok(vec![b'x'; chunk_size])).await.is_err() {
+                                return;
+                            }
+                        }
+                        std::future::pending::<()>().await;
+                        drop(tx);
+                    });
+                    axum::response::Response::builder()
+                        .status(200)
+                        .body(axum::body::Body::from_stream(
+                            tokio_stream::wrappers::ReceiverStream::new(rx),
+                        ))
+                        .unwrap()
+                }),
+            )
+            .route(
+                "/leak",
+                axum::routing::any(move || {
+                    let hits = Arc::clone(&hits);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        axum::response::Response::builder()
+                            .status(200)
+                            .body(axum::body::Body::from("{}"))
+                            .unwrap()
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let mut deployments = BTreeMap::new();
+        deployments.insert("redir".to_owned(), format!("http://{addr}/redirect"));
+        deployments.insert("stream".to_owned(), format!("http://{addr}/stream"));
+        let provider =
+            PlatScanValidatorProvider::new(deployments, std::time::Duration::from_secs(5)).unwrap();
+
+        let node_id = ranking_node_id(1);
+        assert!(matches!(
+            provider.fetch("redir", &node_id).await,
+            ValidatorProviderResult::Error(_)
+        ));
+        assert!(matches!(
+            provider.fetch_ranking("redir").await,
+            RankingProviderResult::Error(_)
+        ));
+        assert_eq!(target_hits.load(Ordering::SeqCst), 0);
+
+        let stream_result = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            provider.fetch("stream", &node_id),
+        )
+        .await
+        .expect("oversized stream must abort early");
+        assert!(matches!(
+            stream_result,
+            ValidatorProviderResult::Error(msg) if msg.contains("size limit")
+        ));
+
+        handle.abort();
     }
 }

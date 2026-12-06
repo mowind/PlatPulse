@@ -126,8 +126,7 @@ impl PlatScanBalanceSource {
     /// A source reading from `base_url`. Production uses [`Self::platscan`];
     /// tests inject a mock deployment.
     pub fn new(base_url: &str, timeout: Duration) -> Result<Self, String> {
-        let client = reqwest::Client::builder()
-            .timeout(timeout)
+        let client = crate::outbound_http::client_builder(timeout)
             .build()
             .map_err(|_| "unable to construct PlatScan client".to_owned())?;
         Ok(Self {
@@ -153,13 +152,19 @@ impl PlatScanBalanceSource {
         if !status.is_success() {
             return Err(FetchFailure::unavailable(format!("HTTP status {status}")));
         }
-        let bytes = response
-            .bytes()
+        let bytes = crate::outbound_http::read_bounded_body(response, MAX_RESPONSE_BYTES)
             .await
-            .map_err(|error| FetchFailure::unavailable(format!("body read failed: {error}")))?;
-        if bytes.len() > MAX_RESPONSE_BYTES {
-            return Err(FetchFailure::invalid("response exceeded the size limit"));
-        }
+            .map_err(|error| match error {
+                crate::outbound_http::BoundedBodyError::TooLarge => {
+                    FetchFailure::invalid("response exceeded the size limit")
+                }
+                crate::outbound_http::BoundedBodyError::Timeout => {
+                    FetchFailure::unavailable("body read timed out")
+                }
+                crate::outbound_http::BoundedBodyError::Read(error) => {
+                    FetchFailure::unavailable(format!("body read failed: {error}"))
+                }
+            })?;
         balance_from_response(&bytes).map_err(FetchFailure::invalid)
     }
 }
@@ -795,5 +800,85 @@ mod tests {
             assert!(!is_nonnegative_decimal(invalid), "{invalid}");
         }
         assert!(!is_nonnegative_decimal(&"9".repeat(MAX_BALANCE_LEN + 1)));
+    }
+
+    #[tokio::test]
+    async fn balance_source_rejects_redirects_and_aborts_oversized_streams() {
+        use std::convert::Infallible;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let hits = Arc::clone(&target_hits);
+        let app = axum::Router::new()
+            .route(
+                "/redir/browser-server/address/details",
+                axum::routing::post(|| async {
+                    axum::response::Response::builder()
+                        .status(302)
+                        .header(axum::http::header::LOCATION, "/leak")
+                        .body(axum::body::Body::empty())
+                        .unwrap()
+                }),
+            )
+            .route(
+                "/stream/browser-server/address/details",
+                axum::routing::post(|| async move {
+                    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, Infallible>>(4);
+                    tokio::spawn(async move {
+                        let chunk_size = 64 * 1024;
+                        let count = (MAX_RESPONSE_BYTES / chunk_size) + 2;
+                        for _ in 0..count {
+                            if tx.send(Ok(vec![b'x'; chunk_size])).await.is_err() {
+                                return;
+                            }
+                        }
+                        std::future::pending::<()>().await;
+                        drop(tx);
+                    });
+                    axum::response::Response::builder()
+                        .status(200)
+                        .body(axum::body::Body::from_stream(
+                            tokio_stream::wrappers::ReceiverStream::new(rx),
+                        ))
+                        .unwrap()
+                }),
+            )
+            .route(
+                "/leak",
+                axum::routing::any(move || {
+                    let hits = Arc::clone(&hits);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        axum::response::Response::builder()
+                            .status(200)
+                            .body(axum::body::Body::from(MAINNET_BODY))
+                            .unwrap()
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let redir_source =
+            PlatScanBalanceSource::new(&format!("http://{addr}/redir"), Duration::from_secs(5))
+                .unwrap();
+        let redir_err = redir_source.fetch().await.unwrap_err();
+        assert_eq!(redir_err.category, ErrorCategory::UpstreamUnavailable);
+        assert_eq!(target_hits.load(Ordering::SeqCst), 0);
+
+        let stream_source =
+            PlatScanBalanceSource::new(&format!("http://{addr}/stream"), Duration::from_secs(5))
+                .unwrap();
+        let stream_err = tokio::time::timeout(Duration::from_secs(2), stream_source.fetch())
+            .await
+            .expect("oversized stream must abort early")
+            .unwrap_err();
+        assert_eq!(stream_err.category, ErrorCategory::InvalidResponse);
+
+        handle.abort();
     }
 }

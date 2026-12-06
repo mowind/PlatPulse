@@ -336,6 +336,9 @@ async fn realtime_cursor_middleware(
 #[derive(Clone)]
 pub(crate) struct AuthenticatedSession(pub SessionInfo);
 
+pub(crate) const ALERT_WORKER_HEARTBEAT_INDEX: usize = 0;
+pub(crate) const NOTIFICATION_WORKER_HEARTBEAT_INDEX: usize = 1;
+pub(crate) const OPERATION_WORKER_HEARTBEAT_INDEX: usize = 2;
 const CRITICAL_WORKER_COUNT: usize = 3;
 const CRITICAL_WORKER_HEARTBEAT_STALE_AFTER_MS: u64 = 120_000;
 
@@ -751,6 +754,17 @@ impl AppState {
 
     pub(crate) fn mark_critical_worker_heartbeat(&self, worker_index: usize) {
         self.runtime.mark_worker_heartbeat_for(worker_index);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_critical_worker_heartbeat_for_test(
+        &self,
+        worker_index: usize,
+        heartbeat_ms: u64,
+    ) {
+        if let Some(slot) = self.runtime.critical_worker_heartbeats_ms.get(worker_index) {
+            slot.store(heartbeat_ms, Ordering::Release);
+        }
     }
 
     pub(crate) fn public_realtime(&self) -> RealtimeHub<PublicResource> {

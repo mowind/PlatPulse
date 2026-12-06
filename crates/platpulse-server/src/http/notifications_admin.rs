@@ -2384,9 +2384,16 @@ mod tests {
                 .delivery_id
                 .clone()
         };
+        let stale_at = crate::auth::format_rfc3339(
+            now_utc()
+                - time::Duration::seconds(
+                    crate::notifications::IN_FLIGHT_LEASE.as_secs() as i64 + 1,
+                ),
+        );
         sqlx::query(
-            "UPDATE notification_deliveries SET state = 'in_flight' WHERE delivery_id = $1",
+            "UPDATE notification_deliveries SET state = 'in_flight', updated_at = $1 WHERE delivery_id = $2",
         )
+        .bind(&stale_at)
         .bind(&delivery_id)
         .execute(state.db().pool())
         .await
@@ -2960,5 +2967,156 @@ mod tests {
                 "round {round}: only winning retry may write audit"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn worker_does_not_hijack_active_test_delivery() {
+        struct SlowTestProvider {
+            started: std::sync::Arc<tokio::sync::Notify>,
+            release: std::sync::Arc<tokio::sync::Notify>,
+            calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        }
+
+        #[async_trait::async_trait]
+        impl crate::notifications::DeliveryProvider for SlowTestProvider {
+            async fn send(
+                &self,
+                _channel: &crate::config::TelegramChannel,
+                _text: &str,
+            ) -> Result<(), crate::notifications::SendError> {
+                let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if n == 0 {
+                    self.started.notify_one();
+                    self.release.notified().await;
+                }
+                Ok(())
+            }
+        }
+
+        let (_dir, state, _provider) = test_state().await;
+        let started = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let slow_provider = std::sync::Arc::new(SlowTestProvider {
+            started: std::sync::Arc::clone(&started),
+            release: std::sync::Arc::clone(&release),
+            calls: std::sync::Arc::clone(&calls),
+        });
+
+        let test_state = state.clone();
+        let test_provider = std::sync::Arc::clone(&slow_provider);
+        let test_handle = tokio::spawn(async move {
+            crate::notifications::send_test_delivery(
+                &test_state,
+                &*test_provider,
+                "info",
+                "active test",
+                "req-active-test",
+                "owner",
+            )
+            .await
+        });
+
+        started.notified().await;
+
+        let worker_processed =
+            crate::notifications::process_due_deliveries(&state, &*slow_provider)
+                .await
+                .unwrap();
+        assert_eq!(
+            worker_processed, 0,
+            "worker must not hijack an active in-flight test delivery"
+        );
+
+        release.notify_one();
+        let outcome = test_handle
+            .await
+            .unwrap()
+            .expect("test delivery must finish cleanly without duplicate-attempt 503");
+        assert_eq!(outcome.delivery.state, "succeeded");
+        assert_eq!(outcome.delivery.attempt_count, 1);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let mut conn = state.db().pool().acquire().await.unwrap();
+        let attempts =
+            crate::notifications::attempts_for_delivery(&mut conn, &outcome.delivery.delivery_id)
+                .await
+                .unwrap();
+        assert_eq!(attempts.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn worker_renews_heartbeat_during_delivery_batch() {
+        struct HeartbeatCheckingProvider {
+            state: AppState,
+            calls: std::sync::atomic::AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl crate::notifications::DeliveryProvider for HeartbeatCheckingProvider {
+            async fn send(
+                &self,
+                _channel: &crate::config::TelegramChannel,
+                _text: &str,
+            ) -> Result<(), crate::notifications::SendError> {
+                let idx = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if idx == 0 {
+                    // Simulate a slow send making the notification worker's
+                    // pre-pass heartbeat stale before the next item.
+                    self.state.set_critical_worker_heartbeat_for_test(
+                        crate::http::NOTIFICATION_WORKER_HEARTBEAT_INDEX,
+                        1,
+                    );
+                }
+                Ok(())
+            }
+        }
+
+        let (_dir, state, _provider) = test_state().await;
+        state.mark_critical_worker_heartbeat(crate::http::ALERT_WORKER_HEARTBEAT_INDEX);
+        state.mark_critical_worker_heartbeat(crate::http::NOTIFICATION_WORKER_HEARTBEAT_INDEX);
+        state.mark_critical_worker_heartbeat(crate::http::OPERATION_WORKER_HEARTBEAT_INDEX);
+
+        let _ev1 = seed_event(state.db().pool()).await;
+        let _ev2 = seed_event(state.db().pool()).await;
+
+        let provider = HeartbeatCheckingProvider {
+            state: state.clone(),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let processed = crate::notifications::process_due_deliveries(&state, &provider)
+            .await
+            .unwrap();
+        assert_eq!(processed, 2);
+        assert!(
+            state.critical_workers_healthy(),
+            "per-delivery heartbeat renewal must keep critical workers healthy across a batch"
+        );
+    }
+
+    #[tokio::test]
+    async fn worker_survives_overflowing_retry_after() {
+        let (_dir, state, provider) = test_state().await;
+        provider.results.lock().unwrap().clear();
+        provider
+            .results
+            .lock()
+            .unwrap()
+            .push(Err(crate::notifications::SendError::Api {
+                code: 429,
+                retry_after: Some(i64::MAX),
+            }));
+        let event_id = seed_event(state.db().pool()).await;
+        let delivery_id = only_delivery_id(&state, &event_id).await;
+
+        let processed = crate::notifications::process_due_deliveries(&state, &*provider)
+            .await
+            .unwrap();
+        assert_eq!(processed, 1);
+
+        let delivery = load_test_delivery(&state, &delivery_id).await;
+        assert_eq!(delivery.state, "retry_scheduled");
+        assert_eq!(delivery.retry_after_seconds, Some(86_400));
+        assert!(crate::auth::parse_rfc3339(delivery.next_attempt_at.as_deref().unwrap()).is_some());
     }
 }

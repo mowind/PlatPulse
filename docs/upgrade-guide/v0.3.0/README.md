@@ -44,6 +44,12 @@ v0.3.0 adds PostgreSQL as an opt-in Server Storage Backend ([ADR 0013](../../adr
 - **Who is affected:** API clients, scripts or dashboards that branch on the HTTP status or error code of an Admin mutation or diagnostics read.
 - **Action:** treat 503 `storage_conflict` and 503 `unavailable` as a server-side storage failure, not as a missing resource. A mutation answered 503 `unavailable` may already have committed when a post-commit read failed, so reload the resource before retrying.
 
+### Telegram `token_file` requires private ownership and permissions (#445)
+
+- **What changed:** `TelegramProvider` now opens `notifications.telegram.token_file` through `file_security::open_readonly`, rejecting symlinks, symlinked ancestor directories, files not owned by the `platpulse-server` service user, files with group/world permissions (`mode & 0o077 != 0`), and files larger than 4 KiB (`state = failed`, `last_error_kind = config`).
+- **Who is affected:** Servers with `[notifications.telegram]` enabled whose `token_file` is a symlink, lives under a symlinked directory, is owned by another user, or grants group/world read/write/execute permissions (for example `0640` or `0644`).
+- **Action:** ensure `token_file` is a real regular file on a non-symlinked path, `chown` it to the `platpulse-server` service user, and set `chmod 0600` before upgrading.
+
 ## Schema migrations
 
 | | v0.2.0 | v0.3.0 |

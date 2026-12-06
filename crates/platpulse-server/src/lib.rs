@@ -48,6 +48,7 @@ pub mod notifications;
 pub mod observation_time;
 pub mod openapi;
 pub mod operations;
+pub(crate) mod outbound_http;
 pub mod ownership;
 pub mod peer_history;
 pub(crate) mod public_projection;

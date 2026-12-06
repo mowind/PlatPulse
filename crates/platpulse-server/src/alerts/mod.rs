@@ -1155,7 +1155,7 @@ pub async fn extract_input(
             Ok(sync_lag_input(row, now, stale_after_secs))
         }
         (SubjectKind::Node, "node.network_identity_mismatch") => {
-            network_identity_input(executor, subject_key).await
+            network_identity_input(executor, subject_key, now, stale_after_secs).await
         }
         (SubjectKind::Node, "node.consensus_stalled") => {
             let row = sqlx::query_as::<_, ConsensusRow>(
@@ -1540,28 +1540,87 @@ fn consensus_input(
 
 /// Compare the node's observed Network Identity tuple against the
 /// registered Network (mirrors the Admin identity disposition; issue #45).
-/// Only a complete four-field observation can match or mismatch; partial
-/// observations stay `unknown`.
+/// Only a fresh, `ok` `network_identity` component observation with a complete
+/// four-field tuple can match or mismatch; missing, failed, starting,
+/// disabled, stale, or partial observations never fire.
 async fn network_identity_input(
     executor: &mut sqlx::AnyConnection,
-
     subject_key: &str,
+    now: OffsetDateTime,
+    stale_after_secs: i64,
 ) -> Result<EvalInput, sqlx::Error> {
-    let observed = sqlx::query_as::<_, (Option<String>, Option<i64>, Option<i64>, Option<String>)>(
-        "SELECT network_genesis_hash, network_chain_id, network_p2p_network_id, network_address_hrp FROM current_node_chain_observations WHERE node_id = $1",
+    let status_and_observed = sqlx::query_as::<
+        _,
+        (
+            Option<String>,
+            Option<i64>,
+            Option<String>,
+            Option<String>,
+            Option<i64>,
+            Option<i64>,
+            Option<String>,
+        ),
+    >(
+        "SELECT s.state, s.value_revision, s.observation_at, c.network_genesis_hash, c.network_chain_id, c.network_p2p_network_id, c.network_address_hrp \
+         FROM component_status s \
+         LEFT JOIN current_node_chain_observations c ON c.node_id = s.node_id \
+         WHERE s.node_id = $1 AND s.component_key = 'network_identity'",
     )
     .bind(subject_key)
     .fetch_optional(&mut *executor)
     .await?;
+    let Some((state, value_revision, observed_at, genesis, chain, p2p, hrp)) = status_and_observed
+    else {
+        return Ok(EvalInput::Unknown {
+            reason: "network identity never observed".to_owned(),
+        });
+    };
+    if let Some(age) = age_secs(observed_at.as_deref(), now) {
+        if age > stale_after_secs {
+            return Ok(EvalInput::Stale {
+                value: 0.0,
+                age_secs: age,
+                detail: format!("network identity observation is {age}s old"),
+            });
+        }
+    }
+    match state.as_deref() {
+        Some("ok") if value_revision.unwrap_or_default() > 0 => {}
+        Some("ok") => {
+            return Ok(EvalInput::Unknown {
+                reason: "network identity never observed".to_owned(),
+            });
+        }
+        Some("error") => {
+            return Ok(EvalInput::Unknown {
+                reason: "network identity probe failed".to_owned(),
+            });
+        }
+        Some("starting") => {
+            return Ok(EvalInput::Unknown {
+                reason: "network identity probe starting".to_owned(),
+            });
+        }
+        Some("disabled") | Some("unsupported") => {
+            return Ok(EvalInput::Unsupported {
+                reason: "network identity probe not supported".to_owned(),
+            });
+        }
+        _ => {
+            return Ok(EvalInput::Unknown {
+                reason: "network identity never observed".to_owned(),
+            });
+        }
+    }
     let expected = sqlx::query_as::<_, (Option<String>, Option<i64>, Option<i64>, Option<String>)>(
         "SELECT n.genesis_hash, n.chain_id, n.p2p_network_id, n.address_hrp FROM nodes x JOIN networks n ON n.network_key = x.network_key WHERE x.node_id = $1",
     )
     .bind(subject_key)
     .fetch_optional(&mut *executor)
     .await?;
-    match (observed, expected) {
+    match ((genesis, chain, p2p, hrp), expected) {
         (
-            Some((Some(genesis), Some(chain), Some(p2p), Some(hrp))),
+            (Some(genesis), Some(chain), Some(p2p), Some(hrp)),
             Some((Some(exp_genesis), Some(exp_chain), Some(exp_p2p), Some(exp_hrp))),
         ) => {
             let mut mismatches = Vec::new();
@@ -3586,6 +3645,11 @@ mod tests {
         let now_text = format_rfc3339(now);
 
         // Partial observation stays unknown.
+        sqlx::query("INSERT INTO component_status (agent_id, scope, scope_key, node_id, component_key, state, attempted_at, observed_at, received_at, observation_at, state_revision, value_revision) VALUES ('agent-a', 'node', 'node-a', 'node-a', 'network_identity', 'ok', $1, $1, $1, $1, 1, 1)")
+            .bind(&now_text)
+            .execute(&pool)
+            .await
+            .unwrap();
         sqlx::query("INSERT INTO current_node_chain_observations (node_id, network_genesis_hash, updated_at) VALUES ('node-a', '0xgenesis', $1)")
             .bind(&now_text)
             .execute(&pool)
@@ -3842,5 +3906,107 @@ mod tests {
             state_rows, 0,
             "purged Node must not have alert_rule_state recreated by sweep"
         );
+    }
+
+    #[tokio::test]
+    async fn identity_mismatch_honors_component_status_and_freshness() {
+        let (_dir, pool) = test_pool().await;
+        seed_subject(&pool, "agent-a", "node-a").await;
+        let now = base_time();
+        let now_text = format_rfc3339(now);
+
+        // Complete mismatch in current_node_chain_observations without a
+        // network_identity component_status row must stay unknown.
+        sqlx::query(
+            "INSERT INTO current_node_chain_observations (node_id, network_genesis_hash, network_chain_id, network_p2p_network_id, network_address_hrp, updated_at) VALUES ('node-a', '0xgenesis', 999, 2, 'lat', $1)",
+        )
+        .bind(&now_text)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let input = extract(
+            &pool,
+            "node.network_identity_mismatch",
+            SubjectKind::Node,
+            "node-a",
+            now,
+        )
+        .await;
+        assert_eq!(input.kind_str(), "unknown");
+        assert!(!input.fires(0.5));
+
+        // Seed component_status row and check non-ok states do not fire on retained tuple.
+        for (state, value_rev, expected_kind) in [
+            ("error", 1_i64, "unknown"),
+            ("starting", 1_i64, "unknown"),
+            ("disabled", 1_i64, "unsupported"),
+            ("unsupported", 1_i64, "unsupported"),
+            ("ok", 0_i64, "unknown"),
+        ] {
+            sqlx::query(
+                "INSERT INTO component_status (agent_id, scope, scope_key, node_id, component_key, state, attempted_at, observed_at, received_at, observation_at, state_revision, value_revision) VALUES ('agent-a', 'node', 'node-a', 'node-a', 'network_identity', $1, $2, $2, $2, $2, 1, $3) ON CONFLICT(agent_id, scope, scope_key, component_key) DO UPDATE SET state = excluded.state, observation_at = excluded.observation_at, value_revision = excluded.value_revision",
+            )
+            .bind(state)
+            .bind(&now_text)
+            .bind(value_rev)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+            let input = extract(
+                &pool,
+                "node.network_identity_mismatch",
+                SubjectKind::Node,
+                "node-a",
+                now,
+            )
+            .await;
+            assert_eq!(
+                input.kind_str(),
+                expected_kind,
+                "state={state} value_rev={value_rev}"
+            );
+            assert!(!input.fires(0.5));
+        }
+
+        // Freshness boundary: at 120s (freshness bound) it fires; at 121s it is stale.
+        let at_bound = format_rfc3339(now - time::Duration::seconds(120));
+        sqlx::query(
+            "UPDATE component_status SET state = 'ok', value_revision = 1, observation_at = $1 WHERE node_id = 'node-a' AND component_key = 'network_identity'",
+        )
+        .bind(&at_bound)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let input = extract(
+            &pool,
+            "node.network_identity_mismatch",
+            SubjectKind::Node,
+            "node-a",
+            now,
+        )
+        .await;
+        assert_eq!(input.kind_str(), "known");
+        assert!(input.fires(0.5));
+
+        let past_bound = format_rfc3339(now - time::Duration::seconds(121));
+        sqlx::query(
+            "UPDATE component_status SET observation_at = $1 WHERE node_id = 'node-a' AND component_key = 'network_identity'",
+        )
+        .bind(&past_bound)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let input = extract(
+            &pool,
+            "node.network_identity_mismatch",
+            SubjectKind::Node,
+            "node-a",
+            now,
+        )
+        .await;
+        assert_eq!(input.kind_str(), "stale");
+        assert!(!input.fires(0.5));
     }
 }
