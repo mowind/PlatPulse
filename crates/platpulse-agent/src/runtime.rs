@@ -1037,14 +1037,7 @@ async fn persist_abandoned_block_worker_gaps(
                 recorded_at,
                 "block worker shutdown deadline exhausted before head resolution",
             );
-            sqlx::query("INSERT OR IGNORE INTO history_gaps (node_id, from_height, to_height, kind, reason, created_at) VALUES (?, ?, ?, ?, ?, ?)")
-                .bind(gap.node_id.to_string())
-                .bind(gap.from_height as i64)
-                .bind(gap.to_height as i64)
-                .bind("unrecoverable_backfill")
-                .bind(&gap.reason)
-                .bind(gap.recorded_at.to_string())
-                .execute(&mut *tx)
+            crate::block::insert_history_gap(&mut tx, &gap)
                 .await
                 .map_err(|error| AgentCliError::Collection(error.to_string()))?;
             sqlx::query(
@@ -1585,5 +1578,59 @@ mod tests {
             message.observe("declined", start + Duration::from_secs(62)),
             Some("declined".to_owned())
         );
+    }
+
+    #[tokio::test]
+    async fn persist_abandoned_block_worker_gaps_splits_oversized_pending_ranges() {
+        use crate::database::{AgentDatabaseConfig, AgentStore};
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = test_config(dir.path());
+        let mut store = AgentStore::open(AgentDatabaseConfig::new(&config.state_db))
+            .await
+            .unwrap();
+        let span = platpulse_core::protocol::MAX_HISTORY_GAP_HEIGHT_SPAN;
+        let from_height = 10_i64;
+        let to_height = (10 + 2 * span) as i64;
+        sqlx::query(
+            "INSERT INTO node_recovery_state (node_id, boot_id, last_head, pending_from, pending_to, pending_trigger, pending_reason, updated_at) VALUES (?, ?, 1, ?, ?, 'live_head', 'pending', ?)",
+        )
+        .bind(test_node().to_string())
+        .bind("0195f2a1-0012-4012-8012-000000000012")
+        .bind(from_height)
+        .bind(to_height)
+        .bind("2026-08-12T09:00:00Z")
+        .execute(store.connection())
+        .await
+        .unwrap();
+        store.close().await.unwrap();
+
+        persist_abandoned_block_worker_gaps(
+            &config,
+            &[test_node()],
+            crate::database::AgentStoreWritePermit::new(),
+        )
+        .await
+        .unwrap();
+
+        let mut reopened = AgentStore::open(AgentDatabaseConfig::new(&config.state_db))
+            .await
+            .unwrap();
+        let rows: Vec<(i64, i64)> = sqlx::query_as(
+            "SELECT from_height, to_height FROM history_gaps WHERE node_id = ? ORDER BY from_height",
+        )
+        .bind(test_node().to_string())
+        .fetch_all(reopened.connection())
+        .await
+        .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                (10, (9 + span) as i64),
+                ((10 + span) as i64, (9 + 2 * span) as i64),
+                ((10 + 2 * span) as i64, to_height),
+            ]
+        );
+        reopened.close().await.unwrap();
     }
 }

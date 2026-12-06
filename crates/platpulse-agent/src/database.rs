@@ -32,7 +32,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 pub static AGENT_MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 
 /// The latest migration version compiled into the Agent binary.
-pub const AGENT_SCHEMA_VERSION: i64 = 21;
+pub const AGENT_SCHEMA_VERSION: i64 = 22;
 
 /// Applied Receipt Records are retained for a recent duplicate/conflict window.
 pub(crate) const APPLIED_RECEIPT_RETENTION: time::Duration = time::Duration::hours(24);
@@ -1494,5 +1494,49 @@ mod tests {
             Err(error) => error,
         };
         assert!(matches!(error, AgentDatabaseError::IntegrityFailed(_)));
+    }
+
+    #[tokio::test]
+    async fn delivery_order_migration_upgrades_schema_21_to_22_and_preserves_reports() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("agent.db");
+        let mut connection = connection_at_schema(&path, 21).await;
+        sqlx::query(
+            "INSERT INTO reports (report_id, agent_epoch, boot_id, report_sequence, generated_at, body, body_sha256, body_bytes, in_flight, created_at) VALUES (?, 1, ?, 1, ?, ?, ?, 2, 0, ?)",
+        )
+        .bind("0195f2a1-0052-4052-8052-000000000052")
+        .bind("0195f2a1-0053-4053-8053-000000000053")
+        .bind("2026-08-12T09:30:00Z")
+        .bind(b"{}".to_vec())
+        .bind("0x0000000000000000000000000000000000000000000000000000000000000000")
+        .bind("2026-08-12T09:30:00Z")
+        .execute(&mut connection)
+        .await
+        .unwrap();
+        connection.close().await.unwrap();
+
+        let mut store = AgentStore::open(config(&path)).await.unwrap();
+        assert_eq!(store.schema_version().await.unwrap(), AGENT_SCHEMA_VERSION);
+        let indexes: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='reports' AND name IN ('reports_delivery_idx', 'reports_boot_delivery_idx') ORDER BY name",
+        )
+        .fetch_all(store.connection())
+        .await
+        .unwrap();
+        assert_eq!(
+            indexes,
+            vec![
+                "reports_boot_delivery_idx".to_owned(),
+                "reports_delivery_idx".to_owned(),
+            ]
+        );
+        let preserved: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM reports WHERE report_id = '0195f2a1-0052-4052-8052-000000000052'",
+        )
+        .fetch_one(store.connection())
+        .await
+        .unwrap();
+        assert_eq!(preserved, 1);
+        store.close().await.unwrap();
     }
 }

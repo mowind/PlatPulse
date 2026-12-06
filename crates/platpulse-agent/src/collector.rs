@@ -577,15 +577,124 @@ fn dedup_mounts(
         .collect()
 }
 
-pub(crate) fn add_sample_capabilities(report: &mut AgentReport) {
-    if !report.block_summaries.is_empty()
-        && !report
-            .agent_capabilities
-            .contains(&AgentCapability::BlockSummary)
-    {
+fn sync_sample_capabilities(report: &mut AgentReport) {
+    let has_blocks = !report.block_summaries.is_empty();
+    let has_capability = report
+        .agent_capabilities
+        .contains(&AgentCapability::BlockSummary);
+    if has_blocks && !has_capability {
         report
             .agent_capabilities
             .push(AgentCapability::BlockSummary);
+    } else if !has_blocks && has_capability {
+        report
+            .agent_capabilities
+            .retain(|cap| *cap != AgentCapability::BlockSummary);
+    }
+}
+
+fn encode_validated_report(
+    report: &mut AgentReport,
+    server_managed_inventory: bool,
+) -> Result<Vec<u8>, CollectionError> {
+    sync_sample_capabilities(report);
+    report.validate().map_err(report_validation_error)?;
+    report_body_bytes(report, server_managed_inventory)
+}
+
+fn fit_prefix_within_limit<T: Clone>(
+    items: Vec<T>,
+    set_items: impl Fn(&mut AgentReport, Vec<T>),
+    report: &mut AgentReport,
+    server_managed_inventory: bool,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, CollectionError> {
+    if items.is_empty() {
+        return Ok(None);
+    }
+    set_items(report, Vec::new());
+    let mut best_body = encode_validated_report(report, server_managed_inventory)?;
+    if best_body.len() > max_bytes {
+        return Ok(None);
+    }
+    let mut best_len = 0usize;
+    let mut low = 1usize;
+    let mut high = items.len() - 1;
+    while low <= high {
+        let mid = low + (high - low) / 2;
+        set_items(report, items[..mid].to_vec());
+        let candidate = encode_validated_report(report, server_managed_inventory)?;
+        if candidate.len() <= max_bytes {
+            best_len = mid;
+            best_body = candidate;
+            low = mid + 1;
+        } else {
+            high = mid - 1;
+        }
+    }
+    set_items(report, items[..best_len].to_vec());
+    sync_sample_capabilities(report);
+    Ok(Some(best_body))
+}
+
+fn fit_report_body_within_limit(
+    report: &mut AgentReport,
+    server_managed_inventory: bool,
+    max_bytes: usize,
+) -> Result<Vec<u8>, CollectionError> {
+    let initial = encode_validated_report(report, server_managed_inventory)?;
+    if initial.len() <= max_bytes {
+        return Ok(initial);
+    }
+    let all_blocks = std::mem::take(&mut report.block_summaries);
+    if let Some(body) = fit_prefix_within_limit(
+        all_blocks,
+        |target, prefix| target.block_summaries = prefix,
+        report,
+        server_managed_inventory,
+        max_bytes,
+    )? {
+        return Ok(body);
+    }
+    let all_gaps = std::mem::take(&mut report.history_gaps);
+    if let Some(body) = fit_prefix_within_limit(
+        all_gaps,
+        |target, prefix| target.history_gaps = prefix,
+        report,
+        server_managed_inventory,
+        max_bytes,
+    )? {
+        return Ok(body);
+    }
+    Err(CollectionError::Report(
+        crate::reporting::ReportStoreError::ReportTooLarge,
+    ))
+}
+
+/// Validate and serialize a report within the protocol body-size limit,
+/// shedding excess block summaries and then history gaps oldest-first when
+/// needed. Reports whose sample-free body still exceeds the limit latch
+/// `spool_state.report_too_large` and fail closed.
+pub(crate) async fn serialize_bounded_report(
+    store: &mut AgentStore,
+    report: &mut AgentReport,
+    server_managed_inventory: bool,
+) -> Result<Vec<u8>, CollectionError> {
+    match fit_report_body_within_limit(
+        report,
+        server_managed_inventory,
+        platpulse_core::protocol::MAX_REPORT_BODY_BYTES,
+    ) {
+        Ok(body) => Ok(body),
+        Err(CollectionError::Report(crate::reporting::ReportStoreError::ReportTooLarge)) => {
+            let _ =
+                crate::reporting::mark_report_too_large(store, &report.generated_at.to_string())
+                    .await;
+            Err(CollectionError::Report(
+                crate::reporting::ReportStoreError::ReportTooLarge,
+            ))
+        }
+        Err(error) => Err(error),
     }
 }
 
@@ -1284,15 +1393,14 @@ async fn collect_and_persist_in_store_with_data_directories<A: RpcAdapter>(
     }
     report.boot_transition = next.boot_transition;
     report.previous_boot_id = next.previous_boot_id;
-    report.block_summaries = load_block_summaries(store).await?;
     let monitored_nodes = report
         .inventory
         .nodes
         .iter()
         .map(|node| node.node_id)
         .collect::<Vec<_>>();
+    report.block_summaries = load_block_summaries(store, &monitored_nodes).await?;
     report.history_gaps = crate::block::load_history_gaps(store, &monitored_nodes).await?;
-    add_sample_capabilities(&mut report);
     report.host.spool = ok(
         spool_diagnostics_for_transition(
             current_spool_diagnostics(store).await?,
@@ -1300,8 +1408,8 @@ async fn collect_and_persist_in_store_with_data_directories<A: RpcAdapter>(
         ),
         report.generated_at,
     );
-    report.validate().map_err(report_validation_error)?;
-    let body = report_body_bytes(&report, validated.server_managed_inventory)?;
+    let body =
+        serialize_bounded_report(store, &mut report, validated.server_managed_inventory).await?;
     let queued = crate::spool::NewReport::from_body(body).map_err(CollectionError::Report)?;
     let now = report.generated_at.to_string();
     let mut tx = store.write().await?;
@@ -1501,7 +1609,8 @@ async fn recover_node_blocks(
         let pending = outcome
             .gaps
             .first()
-            .map(|gap| (gap.from_height, gap.to_height));
+            .zip(outcome.gaps.last())
+            .map(|(first, last)| (first.from_height, last.to_height));
         persist_recovery_state(
             store,
             node.node_id,
@@ -1992,15 +2101,14 @@ pub(crate) async fn collect_and_persist_with_blocks_with_permit<A: RpcAdapter>(
     }
     report.boot_transition = next.boot_transition;
     report.previous_boot_id = next.previous_boot_id;
-    report.block_summaries = load_block_summaries(&mut store).await?;
     let monitored_nodes = report
         .inventory
         .nodes
         .iter()
         .map(|node| node.node_id)
         .collect::<Vec<_>>();
+    report.block_summaries = load_block_summaries(&mut store, &monitored_nodes).await?;
     report.history_gaps = crate::block::load_history_gaps(&mut store, &monitored_nodes).await?;
-    add_sample_capabilities(&mut report);
     report.host.spool = ok(
         spool_diagnostics_for_transition(
             current_spool_diagnostics(&mut store).await?,
@@ -2008,8 +2116,9 @@ pub(crate) async fn collect_and_persist_with_blocks_with_permit<A: RpcAdapter>(
         ),
         report.generated_at,
     );
-    report.validate().map_err(report_validation_error)?;
-    let body = report_body_bytes(&report, validated.server_managed_inventory)?;
+    let body =
+        serialize_bounded_report(&mut store, &mut report, validated.server_managed_inventory)
+            .await?;
     let queued = crate::spool::NewReport::from_body(body).map_err(CollectionError::Report)?;
     let now = report.generated_at.to_string();
     let mut tx = store.write().await?;
@@ -5132,5 +5241,318 @@ mod tests {
         assert_eq!(mounts[0].mount_path, "/mnt/0");
         assert_eq!(mounts[0].used_bytes, 0);
         assert_eq!(mounts[1].mount_path, "/mnt/2");
+    }
+
+    #[tokio::test]
+    async fn collect_and_persist_succeeds_when_a_removed_node_has_pending_block_summaries() {
+        let dir = tempdir().unwrap();
+        let config_path = dir.path().join("agent.toml");
+        let db_path = dir.path().join("agent.db");
+        std::fs::write(
+            &config_path,
+            format!(
+                "server_url=\"https://example.com\"\ncredential_file=\"{}/credential\"\nstate_db=\"{}\"\ninventory_revision=1\nnodes=[{{node_id=\"0195f2a1-0014-4014-8014-000000000014\",network_key=\"platon-mainnet\",rpc_endpoint=\"ws://127.0.0.1:6790\"}}]\n",
+                dir.path().display(),
+                db_path.display()
+            ),
+        )
+        .unwrap();
+        let config = AgentConfig::resolve(&config_path).unwrap();
+        let mut store = AgentStore::open(AgentDatabaseConfig::new(&db_path))
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO agent_state (singleton, agent_id, agent_epoch, report_sequence, inventory_revision, updated_at) VALUES (1, ?, 3, 4, 1, ?)")
+            .bind("0195f2a1-0011-4011-8011-000000000011")
+            .bind("2026-08-12T08:00:00Z")
+            .execute(store.connection())
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO block_summaries (node_id, block_number, block_hash, parent_hash, network_genesis_hash, network_chain_id, network_p2p_network_id, network_address_hrp, block_timestamp_ms, observed_at, transaction_count, block_interval_ms, source, coinbase, seal_signer_match, protocol_proposer_kind, attribution_reason, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+            .bind("0195f2a1-0099-4099-8099-000000000099")
+            .bind(9_i64)
+            .bind(format!("0x{}", "00".repeat(32)))
+            .bind(format!("0x{}", "11".repeat(32)))
+            .bind(format!("0x{}", "22".repeat(32)))
+            .bind(1_i64)
+            .bind(1_i64)
+            .bind("lat")
+            .bind(0_i64)
+            .bind("2026-08-12T08:00:00Z")
+            .bind(0_i64)
+            .bind(None::<i64>)
+            .bind("subscription")
+            .bind(format!("0x{}", "00".repeat(20)))
+            .bind("unknown")
+            .bind("unknown")
+            .bind("orphan sample")
+            .bind("2026-08-12T08:00:00Z")
+            .execute(store.connection())
+            .await
+            .unwrap();
+        store.close().await.unwrap();
+
+        collect_and_persist(&config, &ScriptedRpcAdapter::new(snapshot()))
+            .await
+            .unwrap();
+
+        let mut reopened = AgentStore::open(AgentDatabaseConfig::new(&db_path))
+            .await
+            .unwrap();
+        let body: Vec<u8> =
+            sqlx::query_scalar("SELECT body FROM reports ORDER BY report_sequence DESC LIMIT 1")
+                .fetch_one(reopened.connection())
+                .await
+                .unwrap();
+        let report: AgentReport = serde_json::from_slice(&body).unwrap();
+        assert!(report.block_summaries.is_empty());
+        assert_eq!(report.validate(), Ok(()));
+        reopened.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn collect_and_persist_sheds_excess_samples_to_fit_8mib_and_rejects_oversized_base_report()
+     {
+        use platpulse_core::observation::{PeerCurrent, PeerDirection};
+
+        let dir = tempdir().unwrap();
+        let config_path = dir.path().join("agent.toml");
+        let db_path = dir.path().join("agent.db");
+        std::fs::write(
+            &config_path,
+            format!(
+                "server_url=\"https://example.com\"\ncredential_file=\"{}/credential\"\nstate_db=\"{}\"\ninventory_revision=1\nnodes=[{{node_id=\"0195f2a1-0014-4014-8014-000000000014\",network_key=\"platon-mainnet\",rpc_endpoint=\"ws://127.0.0.1:6790\"}}]\n",
+                dir.path().display(),
+                db_path.display()
+            ),
+        )
+        .unwrap();
+        let config = AgentConfig::resolve(&config_path).unwrap();
+        let mut store = AgentStore::open(AgentDatabaseConfig::new(&db_path))
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO agent_state (singleton, agent_id, agent_epoch, report_sequence, inventory_revision, updated_at) VALUES (1, ?, 3, 4, 1, ?)")
+            .bind("0195f2a1-0011-4011-8011-000000000011")
+            .bind("2026-08-12T08:00:00Z")
+            .execute(store.connection())
+            .await
+            .unwrap();
+
+        for block_number in 1..=60_i64 {
+            sqlx::query("INSERT INTO block_summaries (node_id, block_number, block_hash, parent_hash, network_genesis_hash, network_chain_id, network_p2p_network_id, network_address_hrp, block_timestamp_ms, observed_at, transaction_count, block_interval_ms, source, coinbase, seal_signer_match, protocol_proposer_kind, attribution_reason, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+                .bind("0195f2a1-0014-4014-8014-000000000014")
+                .bind(block_number)
+                .bind(format!("0x{block_number:064x}"))
+                .bind(format!("0x{:064x}", block_number - 1))
+                .bind(format!("0x{}", "22".repeat(32)))
+                .bind(1_i64)
+                .bind(1_i64)
+                .bind("lat")
+                .bind(0_i64)
+                .bind("2026-08-12T08:00:00Z")
+                .bind(0_i64)
+                .bind(None::<i64>)
+                .bind("subscription")
+                .bind(format!("0x{}", "00".repeat(20)))
+                .bind("unknown")
+                .bind("unknown")
+                .bind("heavy sample")
+                .bind("2026-08-12T08:00:00Z")
+                .execute(store.connection())
+                .await
+                .unwrap();
+        }
+        store.close().await.unwrap();
+
+        let caps: Vec<String> = (0..64)
+            .map(|cap| format!("cap-{cap:02}-{}", "x".repeat(121)))
+            .collect();
+        let heavy_peer = |idx: usize| PeerCurrent {
+            peer_id: format!("peer-{idx:04}"),
+            remote_ip: Some("192.0.2.1".to_owned()),
+            direction: PeerDirection::Outbound,
+            trusted: false,
+            static_peer: false,
+            consensus_peer: false,
+            client_name: Some("platon/1.0".to_owned()),
+            caps: caps.clone(),
+            cbft_protocol_version: Some(1),
+            cbft_highest_qc_block: Some(100),
+            cbft_locked_block: Some(99),
+            cbft_commit_block: Some(98),
+        };
+        let one_peer_len = serde_json::to_vec(&heavy_peer(0)).unwrap().len() + 1;
+        let peer_count = (platpulse_core::protocol::MAX_REPORT_BODY_BYTES - 15_000) / one_peer_len;
+        assert!(peer_count <= platpulse_core::protocol::MAX_PEERS);
+
+        let mut near_limit_snapshot = snapshot();
+        near_limit_snapshot.peers = ProbeValue::Supported(PeerSnapshot {
+            peers: (0..peer_count).map(heavy_peer).collect(),
+        });
+
+        collect_and_persist(&config, &ScriptedRpcAdapter::new(near_limit_snapshot))
+            .await
+            .unwrap();
+
+        let mut reopened = AgentStore::open(AgentDatabaseConfig::new(&db_path))
+            .await
+            .unwrap();
+        let (body_bytes, body): (i64, Vec<u8>) = sqlx::query_as(
+            "SELECT body_bytes, body FROM reports ORDER BY report_sequence DESC LIMIT 1",
+        )
+        .fetch_one(reopened.connection())
+        .await
+        .unwrap();
+        assert!(
+            body_bytes as usize <= platpulse_core::protocol::MAX_REPORT_BODY_BYTES,
+            "stored report body_bytes={body_bytes} must not exceed MAX_REPORT_BODY_BYTES"
+        );
+        let stored_report: AgentReport = serde_json::from_slice(&body).unwrap();
+        assert!(
+            !stored_report.block_summaries.is_empty() && stored_report.block_summaries.len() < 60,
+            "expected oldest prefix of block_summaries to be kept, got {}",
+            stored_report.block_summaries.len()
+        );
+        assert_eq!(stored_report.block_summaries[0].block_number, 1);
+
+        let unassigned_remaining = load_block_summaries(
+            &mut reopened,
+            &["0195f2a1-0014-4014-8014-000000000014".parse().unwrap()],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            unassigned_remaining.len(),
+            60 - stored_report.block_summaries.len(),
+            "shed block summaries must remain unassigned for the next report"
+        );
+        reopened.close().await.unwrap();
+
+        // When even the sample-free base report exceeds MAX_REPORT_BODY_BYTES,
+        // collection fails closed with ReportTooLarge and marks spool_state.
+        let mut oversized_snapshot = snapshot();
+        oversized_snapshot.peers = ProbeValue::Supported(PeerSnapshot {
+            peers: (0..platpulse_core::protocol::MAX_PEERS)
+                .map(heavy_peer)
+                .collect(),
+        });
+        let error = collect_and_persist(&config, &ScriptedRpcAdapter::new(oversized_snapshot))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                CollectionError::Report(crate::reporting::ReportStoreError::ReportTooLarge)
+            ),
+            "expected ReportTooLarge, got {error:?}"
+        );
+
+        let mut reopened = AgentStore::open(AgentDatabaseConfig::new(&db_path))
+            .await
+            .unwrap();
+        let (report_too_large, queued_reports): (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT report_too_large FROM spool_state WHERE singleton = 1), (SELECT COUNT(*) FROM reports)",
+        )
+        .fetch_one(reopened.connection())
+        .await
+        .unwrap();
+        assert_eq!(report_too_large, 1);
+        assert_eq!(queued_reports, 1);
+        reopened.close().await.unwrap();
+    }
+
+    #[test]
+    fn fit_report_sheds_block_summaries_then_history_gaps_oldest_first_to_stay_within_limit() {
+        let canonical: AgentReport = serde_json::from_slice(include_bytes!(
+            "../../platpulse-core/tests/fixtures/report_v1_canonical.json"
+        ))
+        .unwrap();
+        let template_block = canonical.block_summaries[0].clone();
+        let node_id = canonical.inventory.nodes[0].node_id;
+
+        let mut base = canonical.clone();
+        base.block_summaries.clear();
+        base.history_gaps.clear();
+        base.agent_capabilities.clear();
+        let base_len = encode_validated_report(&mut base, false).unwrap().len();
+
+        let make_block = |height: u64| {
+            let mut b = template_block.clone();
+            b.block_number = height;
+            b.block_hash = format!("0x{height:064x}").parse().unwrap();
+            b.parent_hash = format!("0x{:064x}", height - 1).parse().unwrap();
+            b
+        };
+        let generated_at = base.generated_at;
+        let make_gap = |from: u64| platpulse_core::gap::HistoryGap {
+            node_id,
+            kind: platpulse_core::gap::GapKind::UnrecoverableBackfill,
+            from_height: from,
+            to_height: from + 1,
+            reason: "backfill exceeded bounds".to_owned(),
+            recorded_at: generated_at,
+        };
+
+        // Case 1: sheds tail block_summaries while keeping oldest prefix and BlockSummary cap.
+        let mut with_blocks = base.clone();
+        with_blocks.block_summaries = (10..=15).map(make_block).collect();
+        with_blocks.history_gaps = vec![make_gap(100), make_gap(200)];
+        let two_blocks_len = {
+            let mut probe = base.clone();
+            probe.block_summaries = (10..=11).map(make_block).collect();
+            probe.history_gaps = vec![make_gap(100), make_gap(200)];
+            encode_validated_report(&mut probe, false).unwrap().len()
+        };
+        let body = fit_report_body_within_limit(&mut with_blocks, false, two_blocks_len).unwrap();
+        assert!(body.len() <= two_blocks_len);
+        assert_eq!(
+            with_blocks
+                .block_summaries
+                .iter()
+                .map(|b| b.block_number)
+                .collect::<Vec<_>>(),
+            vec![10, 11]
+        );
+        assert_eq!(with_blocks.history_gaps.len(), 2);
+        assert!(
+            with_blocks
+                .agent_capabilities
+                .contains(&AgentCapability::BlockSummary)
+        );
+
+        // Case 2: drops all block_summaries (and BlockSummary cap), then sheds tail history_gaps.
+        let one_gap_len = {
+            let mut probe = base.clone();
+            probe.history_gaps = vec![make_gap(100)];
+            encode_validated_report(&mut probe, false).unwrap().len()
+        };
+        let mut shed_to_gaps = base.clone();
+        shed_to_gaps.block_summaries = (10..=13).map(make_block).collect();
+        shed_to_gaps.history_gaps = vec![make_gap(100), make_gap(200), make_gap(300)];
+        let body = fit_report_body_within_limit(&mut shed_to_gaps, false, one_gap_len).unwrap();
+        assert!(body.len() <= one_gap_len);
+        assert!(shed_to_gaps.block_summaries.is_empty());
+        assert!(
+            !shed_to_gaps
+                .agent_capabilities
+                .contains(&AgentCapability::BlockSummary)
+        );
+        assert_eq!(
+            shed_to_gaps
+                .history_gaps
+                .iter()
+                .map(|g| g.from_height)
+                .collect::<Vec<_>>(),
+            vec![100]
+        );
+
+        // Case 3: sample-free report exceeds limit -> ReportTooLarge.
+        let mut too_big = base;
+        too_big.block_summaries = vec![make_block(10)];
+        too_big.history_gaps = vec![make_gap(100)];
+        let err = fit_report_body_within_limit(&mut too_big, false, base_len - 1).unwrap_err();
+        assert!(matches!(
+            err,
+            CollectionError::Report(crate::reporting::ReportStoreError::ReportTooLarge)
+        ));
     }
 }

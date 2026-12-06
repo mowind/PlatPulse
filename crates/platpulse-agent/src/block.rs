@@ -381,13 +381,13 @@ impl WebSocketBlockTransport {
                 Err(error) => {
                     return BackfillOutcome {
                         summaries,
-                        gaps: vec![make_gap(
+                        gaps: make_gaps(
                             node_id,
                             height,
                             to_height,
                             observed_at,
                             format!("{} point query failed: {error}", trigger.label()),
-                        )],
+                        ),
                         remainder: Some((height, to_height)),
                     };
                 }
@@ -395,13 +395,13 @@ impl WebSocketBlockTransport {
             if block.block_number != height || block.network_identity != identity {
                 return BackfillOutcome {
                     summaries,
-                    gaps: vec![make_gap(
+                    gaps: make_gaps(
                         node_id,
                         height,
                         to_height,
                         observed_at,
                         format!("{} point query identity mismatch", trigger.label()),
-                    )],
+                    ),
                     remainder: None,
                 };
             }
@@ -410,13 +410,13 @@ impl WebSocketBlockTransport {
         }
         let (gaps, remainder) = if height <= to_height {
             (
-                vec![make_gap(
+                make_gaps(
                     node_id,
                     height,
                     to_height,
                     observed_at,
                     format!("{} exceeded configured backfill bounds", trigger.label()),
-                )],
+                ),
                 Some((height, to_height)),
             )
         } else {
@@ -966,7 +966,7 @@ pub fn backfill_missing<T: BlockTransport>(
         let block = match transport.get_block_by_number(endpoint, height) {
             Ok(block) => block,
             Err(error) => {
-                outcome.gaps.push(make_gap(
+                outcome.gaps.extend(make_gaps(
                     node_id,
                     height,
                     to_height,
@@ -978,7 +978,7 @@ pub fn backfill_missing<T: BlockTransport>(
             }
         };
         if block.block_number != height || block.network_identity != identity {
-            outcome.gaps.push(make_gap(
+            outcome.gaps.extend(make_gaps(
                 node_id,
                 height,
                 to_height,
@@ -991,7 +991,7 @@ pub fn backfill_missing<T: BlockTransport>(
         height = height.saturating_add(1);
     }
     if height <= to_height {
-        outcome.gaps.push(make_gap(
+        outcome.gaps.extend(make_gaps(
             node_id,
             height,
             to_height,
@@ -1003,21 +1003,49 @@ pub fn backfill_missing<T: BlockTransport>(
     outcome
 }
 
-fn make_gap(
+fn make_gaps(
     node_id: NodeId,
     from_height: u64,
     to_height: u64,
     recorded_at: Rfc3339,
     reason: String,
-) -> platpulse_core::gap::HistoryGap {
-    platpulse_core::gap::HistoryGap {
+) -> Vec<platpulse_core::gap::HistoryGap> {
+    split_history_gap(&platpulse_core::gap::HistoryGap {
         node_id,
         kind: platpulse_core::gap::GapKind::UnrecoverableBackfill,
         from_height,
         to_height,
         reason,
         recorded_at,
+    })
+}
+
+pub(crate) fn split_history_gap(
+    gap: &platpulse_core::gap::HistoryGap,
+) -> Vec<platpulse_core::gap::HistoryGap> {
+    if gap.from_height > gap.to_height {
+        return Vec::new();
     }
+    let max_offset = platpulse_core::protocol::MAX_HISTORY_GAP_HEIGHT_SPAN.saturating_sub(1);
+    let reason = crate::spool::truncate_utf8_bytes(&gap.reason, 512).to_owned();
+    let mut chunks = Vec::new();
+    let mut start = gap.from_height;
+    loop {
+        let end = start.saturating_add(max_offset).min(gap.to_height);
+        chunks.push(platpulse_core::gap::HistoryGap {
+            node_id: gap.node_id,
+            kind: gap.kind,
+            from_height: start,
+            to_height: end,
+            reason: reason.clone(),
+            recorded_at: gap.recorded_at,
+        });
+        if end == gap.to_height {
+            break;
+        }
+        start = end.saturating_add(1);
+    }
+    chunks
 }
 
 pub(crate) fn gap_kind_name(kind: platpulse_core::gap::GapKind) -> &'static str {
@@ -1032,15 +1060,17 @@ pub(crate) async fn insert_history_gap(
     connection: &mut SqliteConnection,
     gap: &platpulse_core::gap::HistoryGap,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("INSERT OR IGNORE INTO history_gaps (node_id, from_height, to_height, kind, reason, created_at) VALUES (?, ?, ?, ?, ?, ?)")
-        .bind(gap.node_id.to_string())
-        .bind(gap.from_height as i64)
-        .bind(gap.to_height as i64)
-        .bind(gap_kind_name(gap.kind))
-        .bind(&gap.reason)
-        .bind(gap.recorded_at.to_string())
-        .execute(&mut *connection)
-        .await?;
+    for chunk in split_history_gap(gap) {
+        sqlx::query("INSERT OR IGNORE INTO history_gaps (node_id, from_height, to_height, kind, reason, created_at) VALUES (?, ?, ?, ?, ?, ?)")
+            .bind(chunk.node_id.to_string())
+            .bind(chunk.from_height as i64)
+            .bind(chunk.to_height as i64)
+            .bind(gap_kind_name(chunk.kind))
+            .bind(&chunk.reason)
+            .bind(chunk.recorded_at.to_string())
+            .execute(&mut *connection)
+            .await?;
+    }
     Ok(())
 }
 
@@ -1367,13 +1397,16 @@ pub async fn load_history_gaps(
         .collect::<Vec<_>>();
     let in_scope = vec!["?"; monitored.len()].join(", ");
     let query = format!(
-        "SELECT g.node_id, g.from_height, g.to_height, g.kind, g.created_at, g.reason FROM history_gaps g WHERE g.node_id IN ({in_scope}) AND NOT EXISTS (SELECT 1 FROM report_sample_assignments a WHERE a.node_id=g.node_id AND a.sample_kind='gap' AND a.from_height=g.from_height AND a.to_height=g.to_height) AND g.gap_id = (SELECT MIN(candidate.gap_id) FROM history_gaps candidate WHERE candidate.node_id=g.node_id AND candidate.from_height=g.from_height AND candidate.to_height=g.to_height AND NOT EXISTS (SELECT 1 FROM report_sample_assignments a WHERE a.node_id=candidate.node_id AND a.sample_kind='gap' AND a.from_height=candidate.from_height AND a.to_height=candidate.to_height)) ORDER BY g.created_at, g.gap_id LIMIT ?"
+        "SELECT g.node_id, g.from_height, g.to_height, g.kind, g.created_at, g.reason FROM history_gaps g WHERE g.node_id IN ({in_scope}) AND (g.to_height - g.from_height) < ? AND NOT EXISTS (SELECT 1 FROM report_sample_assignments a WHERE a.node_id=g.node_id AND a.sample_kind='gap' AND a.from_height=g.from_height AND a.to_height=g.to_height) AND g.gap_id = (SELECT MIN(candidate.gap_id) FROM history_gaps candidate WHERE candidate.node_id=g.node_id AND candidate.from_height=g.from_height AND candidate.to_height=g.to_height AND (candidate.to_height - candidate.from_height) < ? AND NOT EXISTS (SELECT 1 FROM report_sample_assignments a WHERE a.node_id=candidate.node_id AND a.sample_kind='gap' AND a.from_height=candidate.from_height AND a.to_height=candidate.to_height)) ORDER BY g.created_at, g.gap_id LIMIT ?"
     );
     let mut select = sqlx::query_as::<_, (String, i64, i64, String, String, String)>(&query);
     for node_id in &monitored {
         select = select.bind(node_id);
     }
+    let max_span = platpulse_core::protocol::MAX_HISTORY_GAP_HEIGHT_SPAN as i64;
     let rows = select
+        .bind(max_span)
+        .bind(max_span)
         .bind(MAX_HISTORY_GAPS as i64)
         .fetch_all(store.connection())
         .await?;
@@ -1391,13 +1424,13 @@ pub async fn load_history_gaps(
                 kind,
                 from_height: from as u64,
                 to_height: to as u64,
-                // The reason recorded with the gap travels with it (issue
-                // #281), bounded to the contract limit; an empty one falls
-                // back to a neutral description.
+                // The reason recorded with the gap travels with it, bounded
+                // to the contract limit; an empty one falls back to a neutral
+                // description.
                 reason: if reason.trim().is_empty() {
                     "locally retained history gap".to_owned()
                 } else {
-                    reason.chars().take(512).collect()
+                    crate::spool::truncate_utf8_bytes(&reason, 512).to_owned()
                 },
                 recorded_at: at
                     .parse()
@@ -1407,17 +1440,39 @@ pub async fn load_history_gaps(
         .collect()
 }
 
-/// Load all pending block summaries in deterministic oldest-first order.
+/// Load all pending block summaries for the Nodes `monitored_nodes` names in
+/// deterministic oldest-first order.
 ///
-/// Samples whose chain timestamp is outside the AgentReport v1 contract are
-/// never handed to report assembly (issue #243): a single stored
-/// out-of-contract row would otherwise refuse every report forever. The bound
-/// applies to the dedup subquery too, so a good sample at the same height is
-/// still selected instead of being starved by a poisoned one.
+/// The report only carries the Nodes its Inventory declares, so a summary that
+/// outlives its Node's declaration is filtered here: declaring it would be
+/// refused as a block sample for an unknown Node, which is a failure the Agent
+/// cannot repair by itself.
+///
+/// Samples whose chain timestamp is outside the AgentReport contract are
+/// never handed to report assembly: a single stored out-of-contract row would
+/// otherwise refuse every report forever. The bound applies to the dedup
+/// subquery too, so a good sample at the same height is still selected instead
+/// of being starved by a poisoned one.
 pub async fn load_block_summaries(
     store: &mut AgentStore,
+    monitored_nodes: &[NodeId],
 ) -> Result<Vec<BlockSummary>, sqlx::Error> {
-    let rows = sqlx::query_as::<_, BlockRow>("SELECT b.node_id, b.block_number, b.block_hash, b.parent_hash, b.network_genesis_hash, b.network_chain_id, b.network_p2p_network_id, b.network_address_hrp, b.block_timestamp_ms, b.observed_at, b.transaction_count, b.block_interval_ms, b.source, b.coinbase, b.seal_signer_key_fingerprint, b.seal_signer_match, b.protocol_proposer_kind, b.protocol_proposer_identity, b.attribution_reason FROM block_summaries b WHERE b.block_timestamp_ms BETWEEN 0 AND ? AND NOT EXISTS (SELECT 1 FROM report_sample_assignments a WHERE a.node_id=b.node_id AND a.sample_kind='block' AND a.from_height=b.block_number AND a.to_height=b.block_number) AND b.sample_id = (SELECT MIN(candidate.sample_id) FROM block_summaries candidate WHERE candidate.node_id=b.node_id AND candidate.block_number=b.block_number AND candidate.block_timestamp_ms BETWEEN 0 AND ? AND NOT EXISTS (SELECT 1 FROM report_sample_assignments a WHERE a.node_id=candidate.node_id AND a.sample_kind='block' AND a.from_height=candidate.block_number AND a.to_height=candidate.block_number)) ORDER BY b.created_at, b.sample_id LIMIT ?")
+    if monitored_nodes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let monitored = monitored_nodes
+        .iter()
+        .map(|node_id| node_id.to_string())
+        .collect::<Vec<_>>();
+    let in_scope = vec!["?"; monitored.len()].join(", ");
+    let query = format!(
+        "SELECT b.node_id, b.block_number, b.block_hash, b.parent_hash, b.network_genesis_hash, b.network_chain_id, b.network_p2p_network_id, b.network_address_hrp, b.block_timestamp_ms, b.observed_at, b.transaction_count, b.block_interval_ms, b.source, b.coinbase, b.seal_signer_key_fingerprint, b.seal_signer_match, b.protocol_proposer_kind, b.protocol_proposer_identity, b.attribution_reason FROM block_summaries b WHERE b.node_id IN ({in_scope}) AND b.block_timestamp_ms BETWEEN 0 AND ? AND NOT EXISTS (SELECT 1 FROM report_sample_assignments a WHERE a.node_id=b.node_id AND a.sample_kind='block' AND a.from_height=b.block_number AND a.to_height=b.block_number) AND b.sample_id = (SELECT MIN(candidate.sample_id) FROM block_summaries candidate WHERE candidate.node_id=b.node_id AND candidate.block_number=b.block_number AND candidate.block_timestamp_ms BETWEEN 0 AND ? AND NOT EXISTS (SELECT 1 FROM report_sample_assignments a WHERE a.node_id=candidate.node_id AND a.sample_kind='block' AND a.from_height=candidate.block_number AND a.to_height=candidate.block_number)) ORDER BY b.created_at, b.sample_id LIMIT ?"
+    );
+    let mut select = sqlx::query_as::<_, BlockRow>(&query);
+    for node_id in &monitored {
+        select = select.bind(node_id);
+    }
+    let rows = select
         .bind(MAX_BLOCK_TIMESTAMP_MS as i64)
         .bind(MAX_BLOCK_TIMESTAMP_MS as i64)
         .bind(MAX_BLOCK_SUMMARIES as i64)
@@ -1589,16 +1644,14 @@ impl HeadSubscription {
 
     pub(crate) fn mark_loss(&mut self) {
         if self.loss_from.is_none() {
-            self.loss_from = Some(
-                self.queue
-                    .back()
-                    .map(|header| header.block_number.saturating_add(1))
-                    .or_else(|| {
-                        self.last_resolved_height
-                            .map(|height| height.saturating_add(1))
-                    })
-                    .unwrap_or(0),
-            );
+            self.loss_from = self
+                .queue
+                .back()
+                .map(|header| header.block_number.saturating_add(1))
+                .or_else(|| {
+                    self.last_resolved_height
+                        .map(|height| height.saturating_add(1))
+                });
         }
     }
 
@@ -1931,7 +1984,9 @@ mod tests {
             .await
             .unwrap();
 
-        let loaded = load_block_summaries(&mut store).await.unwrap();
+        let loaded = load_block_summaries(&mut store, &[summary.node_id])
+            .await
+            .unwrap();
         assert_eq!(loaded, vec![summary]);
     }
 
@@ -1969,7 +2024,9 @@ mod tests {
                 .unwrap();
         }
 
-        let loaded = load_block_summaries(&mut store).await.unwrap();
+        let loaded = load_block_summaries(&mut store, &[template.node_id])
+            .await
+            .unwrap();
         assert_eq!(loaded.len(), MAX_BLOCK_SUMMARIES);
         assert_eq!(
             sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM block_summaries")
@@ -2010,7 +2067,9 @@ mod tests {
         persist_block_summary(&mut store, &first, &observed_at.to_string())
             .await
             .unwrap();
-        let loaded_blocks = load_block_summaries(&mut store).await.unwrap();
+        let loaded_blocks = load_block_summaries(&mut store, &[first.node_id])
+            .await
+            .unwrap();
         assert_eq!(loaded_blocks.len(), 1);
         assert_eq!(loaded_blocks[0].block_hash, hash('c'));
 
@@ -2083,7 +2142,9 @@ mod tests {
         persist_block_summary(&mut store, &sample, &observed_at.to_string())
             .await
             .unwrap();
-        let loaded = load_block_summaries(&mut store).await.unwrap();
+        let loaded = load_block_summaries(&mut store, &[sample.node_id])
+            .await
+            .unwrap();
         assert_eq!(loaded, vec![sample]);
 
         let mut report: platpulse_core::AgentReport = serde_json::from_slice(include_bytes!(
@@ -2238,7 +2299,12 @@ mod tests {
                 .unwrap(),
             0
         );
-        assert!(load_block_summaries(&mut store).await.unwrap().is_empty());
+        assert!(
+            load_block_summaries(&mut store, &[test_node_id()])
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     /// A Store poisoned before the guard existed must not stall the Agent
@@ -2258,7 +2324,12 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(load_block_summaries(&mut store).await.unwrap(), vec![good]);
+        assert_eq!(
+            load_block_summaries(&mut store, &[good.node_id])
+                .await
+                .unwrap(),
+            vec![good]
+        );
         assert_eq!(
             sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM block_summaries")
                 .fetch_one(store.connection())
@@ -2296,7 +2367,12 @@ mod tests {
         assert_eq!(purge.purged, 1);
         assert_eq!(purge.purged_by_node, vec![(poisoned.node_id, 1)]);
         assert_eq!(purge.declared_gaps, 1);
-        assert_eq!(load_block_summaries(&mut store).await.unwrap(), vec![good]);
+        assert_eq!(
+            load_block_summaries(&mut store, &[good.node_id])
+                .await
+                .unwrap(),
+            vec![good]
+        );
 
         let gaps = load_history_gaps(&mut store, &[poisoned.node_id])
             .await
@@ -2440,6 +2516,40 @@ mod tests {
         assert_eq!(both.len(), 2);
     }
 
+    #[tokio::test]
+    async fn block_summaries_of_nodes_outside_the_inventory_are_never_loaded() {
+        let observed_at: Rfc3339 = "2026-10-15T03:24:42Z".parse().unwrap();
+        let dir = tempdir().unwrap();
+        let mut store = AgentStore::open(AgentDatabaseConfig::new(dir.path().join("agent.db")))
+            .await
+            .unwrap();
+        let active = summary(20, 'c', 1_000, observed_at);
+        let mut retired = summary(21, 'd', 2_000, observed_at);
+        retired.node_id = retired_node_id();
+        persist_block_summary(&mut store, &active, &observed_at.to_string())
+            .await
+            .unwrap();
+        persist_block_summary(&mut store, &retired, &observed_at.to_string())
+            .await
+            .unwrap();
+
+        assert!(
+            load_block_summaries(&mut store, &[])
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let loaded = load_block_summaries(&mut store, &[test_node_id()])
+            .await
+            .unwrap();
+        assert_eq!(loaded, vec![active]);
+
+        let both = load_block_summaries(&mut store, &[test_node_id(), retired_node_id()])
+            .await
+            .unwrap();
+        assert_eq!(both.len(), 2);
+    }
+
     /// The sweep must not invent a gap the contract refuses (issue #243): a run
     /// of poisoned heights longer than the wire span limit is split, and the
     /// ranges it declares still validate as one report.
@@ -2544,7 +2654,9 @@ mod tests {
         // Fix (b): the row written behind the guard is skipped on every reload,
         // so the tick validates instead of failing the way the issue reports.
         for tick in 0..3 {
-            report.block_summaries = load_block_summaries(&mut store).await.unwrap();
+            report.block_summaries = load_block_summaries(&mut store, &[poisoned_node_id])
+                .await
+                .unwrap();
             assert!(report.block_summaries.is_empty(), "tick {tick}");
             assert_eq!(report.validate(), Ok(()), "tick {tick}");
         }
@@ -2604,7 +2716,9 @@ mod tests {
             (161_253_346, 161_253_346)
         );
 
-        report.block_summaries = load_block_summaries(&mut store).await.unwrap();
+        report.block_summaries = load_block_summaries(&mut store, &[poisoned_node_id])
+            .await
+            .unwrap();
         assert_eq!(report.validate(), Ok(()));
     }
 
@@ -2621,7 +2735,9 @@ mod tests {
         ))
         .unwrap();
 
-        report.block_summaries = load_block_summaries(&mut store).await.unwrap();
+        report.block_summaries = load_block_summaries(&mut store, &[poisoned.node_id])
+            .await
+            .unwrap();
         assert!(report.block_summaries.is_empty());
         assert_eq!(report.validate(), Ok(()));
 
@@ -3025,5 +3141,127 @@ mod tests {
         );
         assert_eq!(failure, Err(ResolveError::Rpc));
         assert_eq!(queues.get_mut(&node_a).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn mark_loss_without_known_baseline_never_invents_height_zero() {
+        let node: NodeId = "0195f2a1-0014-4014-8014-000000000014".parse().unwrap();
+        let mut sub = HeadSubscription::new(node, 4);
+        sub.mark_loss();
+        let mut next = header();
+        next.block_number = 50_000_000;
+        sub.push(next).unwrap();
+        assert!(sub.pop_front().is_some());
+        assert_eq!(
+            sub.drain_unresolved_range(),
+            None,
+            "mark_loss without a known baseline must not invent a gap starting at height 0"
+        );
+    }
+
+    #[tokio::test]
+    async fn oversized_history_gaps_are_split_to_wire_span_limit_on_backfill_and_persist() {
+        let observed_at: Rfc3339 = "2026-10-15T03:24:42Z".parse().unwrap();
+        let span = platpulse_core::protocol::MAX_HISTORY_GAP_HEIGHT_SPAN;
+        let outcome = backfill_missing(
+            &MissingBackfillTransport,
+            &"ws://127.0.0.1:6790".parse().unwrap(),
+            test_node_id(),
+            identity(),
+            observed_at,
+            10,
+            10 + 2 * span,
+            BackfillBounds {
+                max_height_span: 100,
+                max_block_count: 100,
+                max_time: Duration::from_secs(1),
+            },
+            BackfillTrigger::Reconnect,
+        );
+        assert_eq!(outcome.remainder, Some((10, 10 + 2 * span)));
+        assert_eq!(outcome.gaps.len(), 3);
+        assert_eq!(
+            outcome
+                .gaps
+                .iter()
+                .map(|g| (g.from_height, g.to_height))
+                .collect::<Vec<_>>(),
+            vec![
+                (10, 9 + span),
+                (10 + span, 9 + 2 * span),
+                (10 + 2 * span, 10 + 2 * span),
+            ]
+        );
+
+        let dir = tempdir().unwrap();
+        let mut store = AgentStore::open(AgentDatabaseConfig::new(dir.path().join("agent.db")))
+            .await
+            .unwrap();
+        let oversized = gap(test_node_id(), 10, 10 + 2 * span, observed_at);
+        persist_history_gap(&mut store, &oversized).await.unwrap();
+
+        let loaded = load_history_gaps(&mut store, &[test_node_id()])
+            .await
+            .unwrap();
+        assert_eq!(loaded.len(), 3);
+        assert_eq!(
+            loaded
+                .iter()
+                .map(|g| (g.from_height, g.to_height))
+                .collect::<Vec<_>>(),
+            vec![
+                (10, 9 + span),
+                (10 + span, 9 + 2 * span),
+                (10 + 2 * span, 10 + 2 * span),
+            ]
+        );
+        let mut report: platpulse_core::AgentReport = serde_json::from_slice(include_bytes!(
+            "../../platpulse-core/tests/fixtures/report_v1_minimal.json"
+        ))
+        .unwrap();
+        report.history_gaps = loaded;
+        assert_eq!(report.validate(), Ok(()));
+
+        // A pre-existing oversized row in SQLite must be skipped by load_history_gaps
+        // so it cannot permanently block report validation.
+        sqlx::query(
+            "INSERT INTO history_gaps (node_id, from_height, to_height, kind, reason, created_at) VALUES (?, ?, ?, 'unrecoverable_backfill', 'legacy oversized', ?)",
+        )
+        .bind(test_node_id().to_string())
+        .bind(0_i64)
+        .bind((span + 50) as i64)
+        .bind(observed_at.to_string())
+        .execute(store.connection())
+        .await
+        .unwrap();
+
+        let loaded_after_legacy = load_history_gaps(&mut store, &[test_node_id()])
+            .await
+            .unwrap();
+        assert_eq!(loaded_after_legacy.len(), 3);
+    }
+
+    struct MissingBackfillTransport;
+    impl BlockTransport for MissingBackfillTransport {
+        fn subscribe_heads(
+            &self,
+            _endpoint: &RpcEndpoint,
+        ) -> Result<Vec<HeadHeader>, TransportError> {
+            Err(TransportError::Failed("down".to_owned()))
+        }
+        fn get_block_by_hash(
+            &self,
+            _endpoint: &RpcEndpoint,
+            _hash: &Hash32,
+        ) -> Result<ResolvedBlock, TransportError> {
+            Err(TransportError::Failed("down".to_owned()))
+        }
+        fn get_block_by_number(
+            &self,
+            _endpoint: &RpcEndpoint,
+            _height: u64,
+        ) -> Result<ResolvedBlock, TransportError> {
+            Err(TransportError::Failed("down".to_owned()))
+        }
     }
 }
