@@ -93,12 +93,14 @@ max_attempts = 5
 retry_base_seconds = 60
 ```
 
-The token file must be a regular file readable by the `platpulse-server` service
-user (mode `0600` is recommended when its owner/group is that service account).
-The provider reads and trims it for each send, so controlled token rotation takes
-effect without a restart. For a queued Delivery, an unreadable or empty token file
-or a disabled/missing channel produces `state = failed` with
-`last_error_kind = config`, without calling Telegram or consuming an attempt; a
+The token file must be a private regular file owned by the `platpulse-server`
+service user with no group or world access (mode `0600`) and no symlinked path
+or ancestor directories. The provider validates and reads it through a
+no-follow file descriptor and trims it for each send, so controlled token
+rotation takes effect without a restart. For a queued Delivery, an unreadable,
+unsafe, oversized, or empty token file or a disabled/missing channel produces
+`state = failed` with `last_error_kind = config`, without calling Telegram or
+consuming an attempt; a
 new Owner test-send action rejects a disabled channel before creating its Event or
 Delivery. Provider/API transport failures retry with bounded exponential backoff;
 exhaustion becomes `dead_letter`. An Owner can manually retry a `failed`,

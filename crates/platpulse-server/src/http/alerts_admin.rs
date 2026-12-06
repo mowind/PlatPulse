@@ -39,7 +39,7 @@ fn rule_key_exists(rule_key: &str) -> bool {
     catalog_rule(rule_key).is_some()
 }
 
-fn validate_time_window(starts_at: &str, ends_at: &str) -> Result<(), String> {
+fn validate_time_window(starts_at: &str, ends_at: &str) -> Result<(String, String), String> {
     let start = parse_rfc3339(starts_at).ok_or("`startsAt` must be an RFC 3339 UTC timestamp")?;
     let end = parse_rfc3339(ends_at).ok_or("`endsAt` must be an RFC 3339 UTC timestamp")?;
     if end <= start {
@@ -48,7 +48,12 @@ fn validate_time_window(starts_at: &str, ends_at: &str) -> Result<(), String> {
     if (end - start).whole_seconds() > MAX_WINDOW_SECS {
         return Err("the window may not exceed 366 days".to_owned());
     }
-    Ok(())
+    let start = start.replace_nanosecond(0).expect("0 ns is valid");
+    let end = end.replace_nanosecond(0).expect("0 ns is valid");
+    if end <= start {
+        return Err("`endsAt` must be after `startsAt`".to_owned());
+    }
+    Ok((format_rfc3339(start), format_rfc3339(end)))
 }
 
 fn validate_reason(reason: &str) -> Result<(), String> {
@@ -1302,8 +1307,19 @@ pub(crate) async fn preview_alert_rule(
             .into_iter()
             .map(|subject| (SubjectKind::Node, subject))
             .collect(),
-            _ => Vec::new(),
+            SubjectKind::Validator => sqlx::query_scalar::<_, String>(
+                "SELECT validator_id FROM validators ORDER BY validator_id",
+            )
+            .fetch_all(&mut *tx)
+            .await?
+            .into_iter()
+            .map(|subject| (SubjectKind::Validator, subject))
+            .collect(),
+            SubjectKind::Network | SubjectKind::Server => Vec::new(),
         };
+        // The preview uses the same Server-owned freshness bound as
+        // live evaluation so projections match reality.
+        let stale_after_secs = crate::alerts::freshness_bound(&mut tx).await?;
         let mut previews = Vec::new();
         for (subject_kind, subject_key) in subjects {
             let mut effective = crate::alerts::EffectiveRule {
@@ -1355,9 +1371,6 @@ pub(crate) async fn preview_alert_rule(
                     );
                 }
             }
-            // The preview uses the same Server-owned freshness bound as
-            // live evaluation so projections match reality.
-            let stale_after_secs = crate::alerts::freshness_bound(&mut tx).await?;
             let input =
                 crate::alerts::extract_input(&mut tx, &rule_key, subject_kind, &subject_key, now, stale_after_secs)
                     .await?;
@@ -2624,17 +2637,20 @@ pub(crate) async fn create_silence(
         )
             .into_response();
     }
-    if let Err(message) = validate_time_window(&body.starts_at, &body.ends_at) {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(crate::http::ApiErrorBody::with_message(
-                "alert_validation",
-                message,
-                &request_id.0,
-            )),
-        )
-            .into_response();
-    }
+    let (starts_at, ends_at) = match validate_time_window(&body.starts_at, &body.ends_at) {
+        Ok(window) => window,
+        Err(message) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(crate::http::ApiErrorBody::with_message(
+                    "alert_validation",
+                    message,
+                    &request_id.0,
+                )),
+            )
+                .into_response();
+        }
+    };
     let target_exists: Result<Option<i64>, sqlx::Error> = match body.matcher_kind.as_str() {
         "node" => {
             sqlx::query_scalar::<_, i64>("SELECT 1 FROM nodes WHERE node_id = $1")
@@ -2681,8 +2697,8 @@ pub(crate) async fn create_silence(
     .bind(&body.matcher_kind)
     .bind(&body.matcher_value)
     .bind(&body.reason)
-    .bind(&body.starts_at)
-    .bind(&body.ends_at)
+    .bind(&starts_at)
+    .bind(&ends_at)
     .bind(&principal.0.user_id)
     .bind(&now_text)
     .execute(&mut *tx)
@@ -2693,8 +2709,8 @@ pub(crate) async fn create_silence(
         "matcher_kind": body.matcher_kind,
         "matcher_value": body.matcher_value,
         "reason": body.reason,
-        "starts_at": body.starts_at,
-        "ends_at": body.ends_at,
+        "starts_at": starts_at,
+        "ends_at": ends_at,
     });
     let audit_event_id = match crate::auth::insert_audit_event(
         &mut *tx,
@@ -2720,8 +2736,8 @@ pub(crate) async fn create_silence(
         body.matcher_kind,
         body.matcher_value,
         body.reason,
-        body.starts_at,
-        body.ends_at,
+        starts_at,
+        ends_at,
         principal.0.user_id.clone(),
         now_text,
         None,
@@ -3106,17 +3122,20 @@ pub(crate) async fn create_maintenance_window(
         )
             .into_response();
     }
-    if let Err(message) = validate_time_window(&body.starts_at, &body.ends_at) {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(crate::http::ApiErrorBody::with_message(
-                "alert_validation",
-                message,
-                &request_id.0,
-            )),
-        )
-            .into_response();
-    }
+    let (starts_at, ends_at) = match validate_time_window(&body.starts_at, &body.ends_at) {
+        Ok(window) => window,
+        Err(message) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(crate::http::ApiErrorBody::with_message(
+                    "alert_validation",
+                    message,
+                    &request_id.0,
+                )),
+            )
+                .into_response();
+        }
+    };
     let target_exists: Result<Option<i64>, sqlx::Error> = match body.scope_kind.as_str() {
         "node" => {
             sqlx::query_scalar::<_, i64>("SELECT 1 FROM nodes WHERE node_id = $1")
@@ -3166,8 +3185,8 @@ pub(crate) async fn create_maintenance_window(
     .bind(&body.scope_value)
     .bind(&expected_json)
     .bind(&body.reason)
-    .bind(&body.starts_at)
-    .bind(&body.ends_at)
+    .bind(&starts_at)
+    .bind(&ends_at)
     .bind(&principal.0.user_id)
     .bind(&now_text)
     .execute(&mut *tx)
@@ -3185,8 +3204,8 @@ pub(crate) async fn create_maintenance_window(
             "scope_value": body.scope_value,
             "expected_rule_keys": body.expected_rule_keys,
             "reason": body.reason,
-            "starts_at": body.starts_at,
-            "ends_at": body.ends_at,
+            "starts_at": starts_at,
+            "ends_at": ends_at,
         })),
     )
     .await
@@ -3206,8 +3225,8 @@ pub(crate) async fn create_maintenance_window(
         scope_value: body.scope_value,
         expected_rule_keys: body.expected_rule_keys,
         reason: body.reason,
-        starts_at: body.starts_at,
-        ends_at: body.ends_at,
+        starts_at,
+        ends_at,
         created_by: principal.0.user_id,
         created_at: now_text,
         cancelled_at: None,
@@ -5721,5 +5740,120 @@ mod tests {
                 "round {round}: maintenance_cancelled audited once"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn silence_and_maintenance_normalize_non_utc_timestamps_for_sql_matching() {
+        let (_dir, state) = test_state().await;
+
+        let silence_resp = create_silence(
+            State(state.clone()),
+            mutation_headers("csrf"),
+            Extension(session()),
+            Extension(request_id()),
+            axum::body::Bytes::from_static(
+                br#"{"matcherKind":"node","matcherValue":"node-a","reason":"tz test","startsAt":"2026-03-01T07:00:00+08:00","endsAt":"2026-03-01T09:00:00.500+08:00"}"#,
+            ),
+        )
+        .await;
+        assert_eq!(silence_resp.status(), StatusCode::OK);
+        let silence_json = body_json(silence_resp).await;
+        assert_eq!(silence_json["silence"]["startsAt"], "2026-02-28T23:00:00Z");
+        assert_eq!(silence_json["silence"]["endsAt"], "2026-03-01T01:00:00Z");
+
+        let maint_resp = create_maintenance_window(
+            State(state.clone()),
+            mutation_headers("csrf"),
+            Extension(session()),
+            Extension(request_id()),
+            axum::body::Bytes::from_static(
+                br#"{"scopeKind":"node","scopeValue":"node-a","expectedRuleKeys":["node.rpc_unreachable"],"reason":"tz maint","startsAt":"2026-03-01T07:00:00+08:00","endsAt":"2026-03-01T09:00:00.500+08:00"}"#,
+            ),
+        )
+        .await;
+        assert_eq!(maint_resp.status(), StatusCode::OK);
+        let maint_json = body_json(maint_resp).await;
+        assert_eq!(maint_json["window"]["startsAt"], "2026-02-28T23:00:00Z");
+        assert_eq!(maint_json["window"]["endsAt"], "2026-03-01T01:00:00Z");
+
+        // At 2026-03-01T00:00:00Z, both 23:00Z..01:00Z windows must match in SQL.
+        let mut conn = state.db().pool().acquire().await.unwrap();
+        let matches = crate::alerts::suppressions_for_subject(
+            &mut conn,
+            "node.rpc_unreachable",
+            SubjectKind::Node,
+            "node-a",
+            datetime!(2026-03-01 00:00:00 UTC),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            matches.len(),
+            2,
+            "normalized UTC timestamps must match both silence and maintenance in SQL: {matches:?}"
+        );
+
+        // A sub-second window that collapses to zero seconds after truncation is rejected.
+        let sub_second = create_silence(
+            State(state),
+            mutation_headers("csrf"),
+            Extension(session()),
+            Extension(request_id()),
+            axum::body::Bytes::from_static(
+                br#"{"matcherKind":"node","matcherValue":"node-a","reason":"subsecond","startsAt":"2026-03-01T00:00:00.100Z","endsAt":"2026-03-01T00:00:00.900Z"}"#,
+            ),
+        )
+        .await;
+        assert_eq!(sub_second.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn preview_alert_rule_evaluates_validator_rules() {
+        let (_dir, state) = test_state().await;
+        let now_text = format_rfc3339(now_utc());
+        sqlx::query(
+            "INSERT INTO validators (validator_id, network_key, validator_node_id, display_name, created_at, updated_at) VALUES ('val-1', 'mainnet', '0xval-1', NULL, $1, $1)",
+        )
+        .bind(&now_text)
+        .execute(state.db().pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO current_validator_insights (validator_id, source, outcome, activity, last_attempt_received_at, last_good_received_at, counter_state, change_state, candidate_observations, updated_at) VALUES ('val-1', 'platscan', 'success', 'active', $1, $1, 'counter_reset', 'ranking_changed', 1, $1)",
+        )
+        .bind(&now_text)
+        .execute(state.db().pool())
+        .await
+        .unwrap();
+
+        for rule_key in ["validator.ranking_changed", "validator.counter_reset"] {
+            let response = preview_alert_rule(
+                State(state.clone()),
+                Path(rule_key.to_owned()),
+                mutation_headers("csrf"),
+                Extension(session()),
+                Extension(request_id()),
+                axum::body::Bytes::from_static(br#"{}"#),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let value = body_json(response).await;
+            let subjects = value["subjects"].as_array().unwrap();
+            assert_eq!(subjects.len(), 1, "rule {rule_key} must preview validator");
+            assert_eq!(subjects[0]["subjectKind"], "validator");
+            assert_eq!(subjects[0]["subjectKey"], "val-1");
+            assert_eq!(subjects[0]["input"]["kind"], "known");
+            assert_eq!(subjects[0]["wouldFire"], true);
+        }
+
+        let states: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM alert_rule_state")
+            .fetch_one(state.db().pool())
+            .await
+            .unwrap();
+        let incidents: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM alert_incidents")
+            .fetch_one(state.db().pool())
+            .await
+            .unwrap();
+        assert_eq!((states, incidents), (0, 0));
     }
 }

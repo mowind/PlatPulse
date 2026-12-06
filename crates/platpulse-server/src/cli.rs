@@ -1371,7 +1371,8 @@ pub async fn run_serve(config: &ServerConfig) -> Result<(), Box<dyn std::error::
                     if sweep_state.is_shutting_down() {
                         break;
                     }
-                    sweep_state.mark_critical_worker_heartbeat(0);
+                    sweep_state
+                        .mark_critical_worker_heartbeat(crate::http::ALERT_WORKER_HEARTBEAT_INDEX);
                     match crate::alerts::sweep(&sweep_state).await {
                         Ok(changes) if changes > 0 => {
                             sweep_state
@@ -1407,7 +1408,9 @@ pub async fn run_serve(config: &ServerConfig) -> Result<(), Box<dyn std::error::
                     if worker_state.is_shutting_down() {
                         break;
                     }
-                    worker_state.mark_critical_worker_heartbeat(1);
+                    worker_state.mark_critical_worker_heartbeat(
+                        crate::http::NOTIFICATION_WORKER_HEARTBEAT_INDEX,
+                    );
                     match crate::notifications::process_due_deliveries(
                         &worker_state,
                         &*worker_state.delivery_provider(),
@@ -1442,7 +1445,9 @@ pub async fn run_serve(config: &ServerConfig) -> Result<(), Box<dyn std::error::
                     if worker_state.is_shutting_down() {
                         break;
                     }
-                    worker_state.mark_critical_worker_heartbeat(2);
+                    worker_state.mark_critical_worker_heartbeat(
+                        crate::http::OPERATION_WORKER_HEARTBEAT_INDEX,
+                    );
                     match crate::operations::process_operations(&worker_state).await {
                         Ok(_) => {}
                         Err(error) => {

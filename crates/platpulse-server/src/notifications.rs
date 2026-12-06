@@ -33,6 +33,20 @@ pub const DELIVERY_INTERVAL: Duration = Duration::from_secs(5);
 /// Upper bound for one exponential backoff step.
 const MAX_BACKOFF_SECS: i64 = 3600;
 
+/// Upper bound for provider `Retry-After` delays (24 hours) so extreme
+/// values cannot overflow timestamp arithmetic or wedge retries.
+const MAX_RETRY_AFTER_SECS: i64 = 86_400;
+
+/// Lease duration for an `in_flight` Delivery before background crash recovery
+/// may re-queue it. Must remain well above the outbound provider timeout so
+/// active sends are never hijacked.
+pub const IN_FLIGHT_LEASE: Duration = Duration::from_secs(60);
+
+const TELEGRAM_API_BASE_URL: &str = "https://api.telegram.org";
+const TELEGRAM_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_TELEGRAM_RESPONSE_BYTES: usize = 64 * 1024;
+const MAX_TOKEN_FILE_BYTES: u64 = 4096;
+
 /// Per-pass batch bound so one pass never monopolizes the single
 /// SQLite connection.
 const BATCH_LIMIT: i64 = 20;
@@ -173,6 +187,32 @@ pub trait DeliveryProvider: Send + Sync {
     async fn send(&self, channel: &TelegramChannel, text: &str) -> Result<(), SendError>;
 }
 
+fn clamp_retry_after(secs: i64) -> Option<i64> {
+    (secs > 0).then(|| secs.min(MAX_RETRY_AFTER_SECS))
+}
+
+fn compute_retry_schedule(
+    now: OffsetDateTime,
+    backoff_base: i64,
+    attempt_number: i64,
+    retry_after: Option<i64>,
+) -> (OffsetDateTime, Option<i64>) {
+    let shift = attempt_number.saturating_sub(1).clamp(0, 62) as u32;
+    let backoff = backoff_base
+        .max(1)
+        .saturating_mul(1i64 << shift)
+        .min(MAX_BACKOFF_SECS);
+    let bounded_retry_after = retry_after.and_then(clamp_retry_after);
+    let wait = bounded_retry_after
+        .map(|secs| secs.max(backoff))
+        .unwrap_or(backoff)
+        .clamp(1, MAX_RETRY_AFTER_SECS);
+    let next = now
+        .checked_add(time::Duration::seconds(wait))
+        .unwrap_or(now);
+    (next, bounded_retry_after)
+}
+
 /// Parse a Telegram Bot API response into the fixed provider vocabulary.
 /// Telegram reports failures as `{ok:false, error_code, description}` —
 /// normally on a non-2xx HTTP status but occasionally on 200 — and the
@@ -180,10 +220,7 @@ pub trait DeliveryProvider: Send + Sync {
 /// the explicit Retry-After survive; descriptions are never stored or
 /// logged.
 fn parse_telegram_response(status: u16, body: &serde_json::Value) -> Result<(), SendError> {
-    let ok = body
-        .get("ok")
-        .and_then(|value| value.as_bool())
-        .unwrap_or(true);
+    let ok = body.get("ok").and_then(|value| value.as_bool()) == Some(true);
     let code = body
         .get("error_code")
         .and_then(|value| value.as_i64())
@@ -192,11 +229,40 @@ fn parse_telegram_response(status: u16, body: &serde_json::Value) -> Result<(), 
         .get("parameters")
         .and_then(|parameters| parameters.get("retry_after"))
         .and_then(|value| value.as_i64())
-        .or_else(|| body.get("retry_after").and_then(|value| value.as_i64()));
+        .or_else(|| body.get("retry_after").and_then(|value| value.as_i64()))
+        .and_then(clamp_retry_after);
     if ok && (200..300).contains(&status) {
         return Ok(());
     }
     Err(SendError::Api { code, retry_after })
+}
+
+fn read_token_file(path: &Path) -> Result<String, SendError> {
+    use std::io::Read;
+    let file = crate::file_security::open_readonly(path).map_err(|_| SendError::Config {
+        reason: "token file unreadable".to_owned(),
+    })?;
+    let mut bytes = Vec::new();
+    file.take(MAX_TOKEN_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| SendError::Config {
+            reason: "token file unreadable".to_owned(),
+        })?;
+    if bytes.len() as u64 > MAX_TOKEN_FILE_BYTES {
+        return Err(SendError::Config {
+            reason: "token file exceeds size limit".to_owned(),
+        });
+    }
+    let text = std::str::from_utf8(&bytes).map_err(|_| SendError::Config {
+        reason: "token file is not valid UTF-8".to_owned(),
+    })?;
+    let token = text.trim().to_owned();
+    if token.is_empty() {
+        return Err(SendError::Config {
+            reason: "token file empty".to_owned(),
+        });
+    }
+    Ok(token)
 }
 
 /// Telegram Bot API sender (the approved Phase 2 delivery path). The bot
@@ -205,6 +271,7 @@ fn parse_telegram_response(status: u16, body: &serde_json::Value) -> Result<(), 
 /// the process beyond one send.
 pub struct TelegramProvider {
     http: reqwest::Client,
+    api_base_url: String,
 }
 
 impl Default for TelegramProvider {
@@ -215,15 +282,26 @@ impl Default for TelegramProvider {
 
 impl TelegramProvider {
     pub fn new() -> Self {
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(10))
+        Self::with_base_url(TELEGRAM_API_BASE_URL, TELEGRAM_REQUEST_TIMEOUT)
+    }
+
+    fn with_base_url(base_url: &str, timeout: Duration) -> Self {
+        let http = crate::outbound_http::client_builder(timeout)
             .build()
             .expect("reqwest client builds");
-        Self { http }
+        Self {
+            http,
+            api_base_url: base_url.trim_end_matches('/').to_owned(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_tests(base_url: &str, timeout: Duration) -> Self {
+        Self::with_base_url(base_url, timeout)
     }
 
     async fn send_inner(&self, token: &str, chat_id: &str, text: &str) -> Result<(), SendError> {
-        let url = format!("https://api.telegram.org/bot{token}/sendMessage");
+        let url = format!("{}/bot{token}/sendMessage", self.api_base_url);
         // The URL embeds the token; it is never logged. Errors below are
         // mapped onto the fixed vocabulary, never the raw body.
         let response = self
@@ -244,10 +322,29 @@ impl TelegramProvider {
                 }
             })?;
         let status = response.status();
-        let body: serde_json::Value = response
-            .json()
-            .await
-            .unwrap_or_else(|_| serde_json::json!({}));
+        if status.is_redirection() {
+            return Err(SendError::Api {
+                code: i64::from(status.as_u16()),
+                retry_after: None,
+            });
+        }
+        let body_bytes =
+            crate::outbound_http::read_bounded_body(response, MAX_TELEGRAM_RESPONSE_BYTES)
+                .await
+                .map_err(|error| match error {
+                    crate::outbound_http::BoundedBodyError::Timeout => SendError::Timeout,
+                    crate::outbound_http::BoundedBodyError::TooLarge
+                    | crate::outbound_http::BoundedBodyError::Read(_) => SendError::Network,
+                })?;
+        let body: serde_json::Value = match serde_json::from_slice(&body_bytes) {
+            Ok(body) => body,
+            Err(_) => {
+                return Err(SendError::Api {
+                    code: i64::from(status.as_u16()),
+                    retry_after: None,
+                });
+            }
+        };
         parse_telegram_response(status.as_u16(), &body)
     }
 }
@@ -255,17 +352,12 @@ impl TelegramProvider {
 #[async_trait]
 impl DeliveryProvider for TelegramProvider {
     async fn send(&self, channel: &TelegramChannel, text: &str) -> Result<(), SendError> {
-        let token = std::fs::read_to_string(&channel.token_file)
+        let token_path = channel.token_file.clone();
+        let token = tokio::task::spawn_blocking(move || read_token_file(&token_path))
+            .await
             .map_err(|_| SendError::Config {
                 reason: "token file unreadable".to_owned(),
-            })?
-            .trim()
-            .to_owned();
-        if token.is_empty() {
-            return Err(SendError::Config {
-                reason: "token file empty".to_owned(),
-            });
-        }
+            })??;
         self.send_inner(&token, &channel.chat_id, text).await
     }
 }
@@ -274,10 +366,12 @@ impl DeliveryProvider for TelegramProvider {
 /// characters survive (`****1234`); shorter values are fully masked. The
 /// full destination never enters DTOs, Audit bodies, or logs.
 pub fn redact_destination(chat_id: &str) -> String {
-    if chat_id.len() <= 4 {
+    let char_count = chat_id.chars().count();
+    if char_count <= 4 {
         "****".to_owned()
     } else {
-        format!("****{}", &chat_id[chat_id.len() - 4..])
+        let suffix: String = chat_id.chars().skip(char_count - 4).collect();
+        format!("****{suffix}")
     }
 }
 
@@ -702,8 +796,26 @@ pub async fn cancel_unsent_for_subject(
 // Worker
 // ---------------------------------------------------------------------------
 
+async fn recover_stale_in_flight(
+    executor: &mut AnyConnection,
+    now: OffsetDateTime,
+) -> Result<u64, sqlx::Error> {
+    let now_text = format_rfc3339(now);
+    let lease_cutoff =
+        format_rfc3339(now - time::Duration::seconds(IN_FLIGHT_LEASE.as_secs() as i64));
+    let result = sqlx::query(
+        "UPDATE notification_deliveries SET state = 'pending', next_attempt_at = NULL, updated_at = $1 WHERE state = 'in_flight' AND updated_at <= $2",
+    )
+    .bind(&now_text)
+    .bind(&lease_cutoff)
+    .execute(&mut *executor)
+    .await?;
+    Ok(result.rows_affected())
+}
+
 /// One pass of the delivery worker:
-/// 1. repair stale `in_flight` rows (crash recovery, at-least-once);
+/// 1. repair expired `in_flight` rows whose lease has elapsed (crash recovery,
+///    at-least-once);
 /// 2. claim due Deliveries, re-check Silence/Maintenance suppression and
 ///    subject deletion, then send the survivors through the provider;
 /// 3. record one attempt row and the resulting state per Delivery;
@@ -720,7 +832,7 @@ pub async fn process_due_deliveries(
     // ingestion guard makes graceful shutdown drain the current pass
     // (including an in-flight provider send) before the WAL checkpoint and
     // database close (sends complete or return to
-    // RetryScheduled; a Delivery left in_flight is repaired on next boot).
+    // RetryScheduled; a Delivery left in_flight past its lease is repaired).
     // Take the crash-recovery transaction and the due read before the
     // ingestion guard. On the SQLite Backend the single pool connection can
     // be busy behind a retention sweep; holding the guard across that wait
@@ -731,15 +843,10 @@ pub async fn process_due_deliveries(
     let now = now_utc();
     let mut recovery = crate::database::begin(state.db().pool()).await?;
 
-    // Crash recovery: a Delivery left in_flight by a dead process was
-    // claimed but never recorded; re-queue it (at-least-once allows the
-    // duplicate the provider may have already seen).
-    sqlx::query(
-        "UPDATE notification_deliveries SET state = 'pending', next_attempt_at = NULL, updated_at = $1 WHERE state = 'in_flight'",
-    )
-    .bind(format_rfc3339(now))
-    .execute(&mut *recovery)
-    .await?;
+    // Crash recovery: only an `in_flight` Delivery whose lease has expired was
+    // abandoned by a dead process; active sends inside their lease (such as a
+    // concurrent manual test send) must never be hijacked.
+    recover_stale_in_flight(&mut recovery, now).await?;
     recovery.commit().await?;
 
     let now_text = format_rfc3339(now);
@@ -760,14 +867,19 @@ pub async fn process_due_deliveries(
     let mut processed = 0usize;
 
     for delivery in due {
-        // Claim atomically: a parallel retry/test path or a previous pass
-        // may already hold this row.
+        if state.is_shutting_down() {
+            break;
+        }
+        state.mark_critical_worker_heartbeat(crate::http::NOTIFICATION_WORKER_HEARTBEAT_INDEX);
+        // Claim atomically with a fresh per-row lease timestamp so later items
+        // in a batch do not inherit an aged pass-start timestamp.
+        let claimed_at = format_rfc3339(now_utc());
         let claimed = {
             let mut tx = crate::database::begin(state.db().pool()).await?;
             let result = sqlx::query(
                 "UPDATE notification_deliveries SET state = 'in_flight', updated_at = $1 WHERE delivery_id = $2 AND state IN ('pending', 'retry_scheduled')",
             )
-            .bind(&now_text)
+            .bind(&claimed_at)
             .bind(&delivery.delivery_id)
             .execute(&mut *tx)
             .await?;
@@ -806,16 +918,21 @@ pub async fn process_due_deliveries(
                 };
                 if deleted {
                     let mut tx = crate::database::begin(state.db().pool()).await?;
-                    sqlx::query(
-                        "UPDATE notification_deliveries SET state = 'cancelled', next_attempt_at = NULL, last_result = $1, last_error_kind = NULL, updated_at = $2 WHERE delivery_id = $3 AND state = 'in_flight'",
+                    let cancelled = sqlx::query(
+                        "UPDATE notification_deliveries SET state = 'cancelled', next_attempt_at = NULL, last_result = $1, last_error_kind = NULL, updated_at = $2 WHERE delivery_id = $3 AND state = 'in_flight' AND updated_at = $4",
                     )
                     .bind(CANCELLED_SUBJECT_DELETED)
                     .bind(format_rfc3339(now_utc()))
                     .bind(&delivery.delivery_id)
+                    .bind(&claimed_at)
                     .execute(&mut *tx)
                     .await?;
-                    tx.commit().await?;
-                    processed += 1;
+                    if cancelled.rows_affected() > 0 {
+                        tx.commit().await?;
+                        processed += 1;
+                    } else {
+                        let _ = tx.rollback().await;
+                    }
                     continue;
                 }
             }
@@ -851,16 +968,21 @@ pub async fn process_due_deliveries(
             };
             if let Some(matched) = matched {
                 let mut tx = crate::database::begin(state.db().pool()).await?;
-                sqlx::query(
-                    "UPDATE notification_deliveries SET state = 'suppressed', next_attempt_at = NULL, last_result = $1, last_error_kind = NULL, updated_at = $2 WHERE delivery_id = $3 AND state = 'in_flight'",
+                let suppressed = sqlx::query(
+                    "UPDATE notification_deliveries SET state = 'suppressed', next_attempt_at = NULL, last_result = $1, last_error_kind = NULL, updated_at = $2 WHERE delivery_id = $3 AND state = 'in_flight' AND updated_at = $4",
                 )
                 .bind(format!("suppressed_by_{}:{}", matched.kind, matched.id))
                 .bind(format_rfc3339(now_utc()))
                 .bind(&delivery.delivery_id)
+                .bind(&claimed_at)
                 .execute(&mut *tx)
                 .await?;
-                tx.commit().await?;
-                processed += 1;
+                if suppressed.rows_affected() > 0 {
+                    tx.commit().await?;
+                    processed += 1;
+                } else {
+                    let _ = tx.rollback().await;
+                }
                 continue;
             }
         }
@@ -879,8 +1001,12 @@ pub async fn process_due_deliveries(
                 reason: "channel not configured".to_owned(),
             }),
         };
+        if !state.is_shutting_down() {
+            state.mark_critical_worker_heartbeat(crate::http::NOTIFICATION_WORKER_HEARTBEAT_INDEX);
+        }
 
-        let attempted_at = format_rfc3339(now_utc());
+        let attempt_time = now_utc();
+        let attempted_at = format_rfc3339(attempt_time);
         let attempt_number = delivery.attempt_count + 1;
         let max_attempts = channel
             .map(|channel| channel.max_attempts as i64)
@@ -899,7 +1025,7 @@ pub async fn process_due_deliveries(
                 "failed",
                 error.provider_result(),
                 Some(error.error_kind().to_owned()),
-                error.retry_after_seconds(),
+                error.retry_after_seconds().and_then(clamp_retry_after),
             ),
         };
         let (next_state, next_attempt_at, last_result, last_error_kind, retry_after) =
@@ -926,20 +1052,42 @@ pub async fn process_due_deliveries(
                     retry_after,
                 )
             } else {
-                let backoff =
-                    (backoff_base * 2i64.pow((attempt_number - 1) as u32)).min(MAX_BACKOFF_SECS);
-                let wait = retry_after.map(|secs| secs.max(backoff)).unwrap_or(backoff);
-                let next = now_utc() + time::Duration::seconds(wait);
+                let (next, bounded_retry_after) =
+                    compute_retry_schedule(attempt_time, backoff_base, attempt_number, retry_after);
                 (
                     Some("retry_scheduled"),
                     Some(format_rfc3339(next)),
                     Some(provider_result),
                     error_kind,
-                    retry_after,
+                    bounded_retry_after,
                 )
             };
 
         let mut tx = crate::database::begin(state.db().pool()).await?;
+        let updated_attempt_count = if is_config_error {
+            delivery.attempt_count
+        } else {
+            attempt_number
+        };
+        let updated = sqlx::query(
+            "UPDATE notification_deliveries SET state = $1, attempt_count = $2, next_attempt_at = $3, last_attempt_at = $4, last_result = $5, last_error_kind = $6, retry_after_seconds = $7, updated_at = $8 WHERE delivery_id = $9 AND state = 'in_flight' AND updated_at = $10",
+        )
+        .bind(next_state)
+        .bind(updated_attempt_count)
+        .bind(next_attempt_at)
+        .bind(&attempted_at)
+        .bind(last_result)
+        .bind(last_error_kind)
+        .bind(retry_after)
+        .bind(&attempted_at)
+        .bind(&delivery.delivery_id)
+        .bind(&claimed_at)
+        .execute(&mut *tx)
+        .await?;
+        if updated.rows_affected() == 0 {
+            let _ = tx.rollback().await;
+            continue;
+        }
         if !is_config_error {
             if let Err(error) = &send_result {
                 sqlx::query(
@@ -951,7 +1099,7 @@ pub async fn process_due_deliveries(
                 .bind(&attempted_at)
                 .bind(error.provider_result())
                 .bind(error.error_kind())
-                .bind(error.retry_after_seconds())
+                .bind(retry_after)
                 .execute(&mut *tx)
                 .await?;
             } else {
@@ -966,25 +1114,6 @@ pub async fn process_due_deliveries(
                 .await?;
             }
         }
-        let updated_attempt_count = if is_config_error {
-            delivery.attempt_count
-        } else {
-            attempt_number
-        };
-        sqlx::query(
-            "UPDATE notification_deliveries SET state = $1, attempt_count = $2, next_attempt_at = $3, last_attempt_at = $4, last_result = $5, last_error_kind = $6, retry_after_seconds = $7, updated_at = $8 WHERE delivery_id = $9",
-        )
-        .bind(next_state)
-        .bind(updated_attempt_count)
-        .bind(next_attempt_at)
-        .bind(&attempted_at)
-        .bind(last_result)
-        .bind(last_error_kind)
-        .bind(retry_after)
-        .bind(&attempted_at)
-        .bind(&delivery.delivery_id)
-        .execute(&mut *tx)
-        .await?;
         tx.commit().await?;
         processed += 1;
     }
@@ -1169,6 +1298,7 @@ pub async fn send_test_delivery(
 
     // Claim and send synchronously. If the worker already claimed the
     // Delivery, return it as-is (the worker finishes it; no double send).
+    let claimed_at = format_rfc3339(now_utc());
     let claimed = {
         let mut conn = state
             .db()
@@ -1179,7 +1309,7 @@ pub async fn send_test_delivery(
         let result = sqlx::query(
             "UPDATE notification_deliveries SET state = 'in_flight', updated_at = $1 WHERE delivery_id = $2 AND state = 'pending'",
         )
-        .bind(format_rfc3339(now_utc()))
+        .bind(&claimed_at)
         .bind(&delivery_id)
         .execute(&mut *conn)
         .await
@@ -1204,58 +1334,74 @@ pub async fn send_test_delivery(
         let mut tx = crate::database::begin(state.db().pool())
             .await
             .map_err(TestSendError::Database)?;
-        match &send_result {
-            Ok(()) => {
-                sqlx::query(
-                    "INSERT INTO delivery_attempts (attempt_id, delivery_id, attempt_number, attempted_at, outcome, provider_result, error_kind, duration_ms, retry_after_seconds) VALUES ($1, $2, 1, $3, 'succeeded', 'ok', NULL, NULL, NULL)",
-                )
-                .bind(uuid::Uuid::new_v4().to_string())
-                .bind(&delivery_id)
-                .bind(&attempted_at)
-                .execute(&mut *tx)
-                .await
-                .map_err(TestSendError::Database)?;
-                sqlx::query(
-                    "UPDATE notification_deliveries SET state = 'succeeded', attempt_count = 1, next_attempt_at = NULL, last_attempt_at = $1, last_result = 'ok', last_error_kind = NULL, retry_after_seconds = NULL, updated_at = $2 WHERE delivery_id = $3",
-                )
-                .bind(&attempted_at)
-                .bind(&attempted_at)
-                .bind(&delivery_id)
-                .execute(&mut *tx)
-                .await
-                .map_err(TestSendError::Database)?;
-            }
+        // Claim ownership first via state + claimed_at lease match so a
+        // lease-expired takeover by the worker cannot collide on
+        // UNIQUE(delivery_id, attempt_number).
+        let updated = match &send_result {
+            Ok(()) => sqlx::query(
+                "UPDATE notification_deliveries SET state = 'succeeded', attempt_count = 1, next_attempt_at = NULL, last_attempt_at = $1, last_result = 'ok', last_error_kind = NULL, retry_after_seconds = NULL, updated_at = $2 WHERE delivery_id = $3 AND state = 'in_flight' AND updated_at = $4",
+            )
+            .bind(&attempted_at)
+            .bind(&attempted_at)
+            .bind(&delivery_id)
+            .bind(&claimed_at)
+            .execute(&mut *tx)
+            .await
+            .map_err(TestSendError::Database)?,
             Err(error) => {
+                let bounded_retry_after = error.retry_after_seconds().and_then(clamp_retry_after);
                 sqlx::query(
-                    "INSERT INTO delivery_attempts (attempt_id, delivery_id, attempt_number, attempted_at, outcome, provider_result, error_kind, duration_ms, retry_after_seconds) VALUES ($1, $2, 1, $3, 'failed', $4, $5, NULL, $6)",
-                )
-                .bind(uuid::Uuid::new_v4().to_string())
-                .bind(&delivery_id)
-                .bind(&attempted_at)
-                .bind(error.provider_result())
-                .bind(error.error_kind())
-                .bind(error.retry_after_seconds())
-                .execute(&mut *tx)
-                .await
-                .map_err(TestSendError::Database)?;
-                sqlx::query(
-                    "UPDATE notification_deliveries SET state = 'failed', attempt_count = 1, next_attempt_at = NULL, last_attempt_at = $1, last_result = $2, last_error_kind = $3, retry_after_seconds = $4, updated_at = $5 WHERE delivery_id = $6",
+                    "UPDATE notification_deliveries SET state = 'failed', attempt_count = 1, next_attempt_at = NULL, last_attempt_at = $1, last_result = $2, last_error_kind = $3, retry_after_seconds = $4, updated_at = $5 WHERE delivery_id = $6 AND state = 'in_flight' AND updated_at = $7",
                 )
                 .bind(&attempted_at)
                 .bind(error.provider_result())
                 .bind(error.error_kind())
-                .bind(error.retry_after_seconds())
+                .bind(bounded_retry_after)
                 .bind(&attempted_at)
                 .bind(&delivery_id)
+                .bind(&claimed_at)
                 .execute(&mut *tx)
                 .await
-                .map_err(TestSendError::Database)?;
+                .map_err(TestSendError::Database)?
             }
+        };
+        if updated.rows_affected() > 0 {
+            match &send_result {
+                Ok(()) => {
+                    sqlx::query(
+                        "INSERT INTO delivery_attempts (attempt_id, delivery_id, attempt_number, attempted_at, outcome, provider_result, error_kind, duration_ms, retry_after_seconds) VALUES ($1, $2, 1, $3, 'succeeded', 'ok', NULL, NULL, NULL)",
+                    )
+                    .bind(uuid::Uuid::new_v4().to_string())
+                    .bind(&delivery_id)
+                    .bind(&attempted_at)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(TestSendError::Database)?;
+                }
+                Err(error) => {
+                    let bounded_retry_after =
+                        error.retry_after_seconds().and_then(clamp_retry_after);
+                    sqlx::query(
+                        "INSERT INTO delivery_attempts (attempt_id, delivery_id, attempt_number, attempted_at, outcome, provider_result, error_kind, duration_ms, retry_after_seconds) VALUES ($1, $2, 1, $3, 'failed', $4, $5, NULL, $6)",
+                    )
+                    .bind(uuid::Uuid::new_v4().to_string())
+                    .bind(&delivery_id)
+                    .bind(&attempted_at)
+                    .bind(error.provider_result())
+                    .bind(error.error_kind())
+                    .bind(bounded_retry_after)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(TestSendError::Database)?;
+                }
+            }
+            tx.commit().await.map_err(TestSendError::Database)?;
+            state
+                .admin_realtime()
+                .publish(AdminResource::Notifications, None::<String>);
+        } else {
+            let _ = tx.rollback().await;
         }
-        tx.commit().await.map_err(TestSendError::Database)?;
-        state
-            .admin_realtime()
-            .publish(AdminResource::Notifications, None::<String>);
     }
     let mut conn = state
         .db()
@@ -1660,5 +1806,292 @@ mod tests {
             ..event
         };
         assert!(message_text(&test).contains("TEST"));
+    }
+
+    #[test]
+    fn parse_telegram_response_rejects_missing_or_non_bool_ok_and_clamps_retry_after() {
+        assert!(matches!(
+            parse_telegram_response(200, &serde_json::json!({})),
+            Err(SendError::Api {
+                code: 200,
+                retry_after: None
+            })
+        ));
+        assert!(matches!(
+            parse_telegram_response(200, &serde_json::json!({"ok": "true"})),
+            Err(SendError::Api {
+                code: 200,
+                retry_after: None
+            })
+        ));
+        assert!(matches!(
+            parse_telegram_response(
+                429,
+                &serde_json::json!({"ok": false, "error_code": 429, "parameters": {"retry_after": i64::MAX}})
+            ),
+            Err(SendError::Api {
+                code: 429,
+                retry_after: Some(86_400)
+            })
+        ));
+        assert!(matches!(
+            parse_telegram_response(
+                429,
+                &serde_json::json!({"ok": false, "error_code": 429, "parameters": {"retry_after": -5}})
+            ),
+            Err(SendError::Api {
+                code: 429,
+                retry_after: None
+            })
+        ));
+    }
+
+    #[test]
+    fn redaction_handles_multibyte_utf8_chat_ids_without_panicking() {
+        assert_eq!(redact_destination("频道"), "****");
+        assert_eq!(redact_destination("频道测试"), "****");
+        assert_eq!(redact_destination("我的测试频道名称"), "****频道名称");
+        assert_eq!(redact_destination("abc🔥🎉"), "****bc🔥🎉");
+    }
+
+    #[test]
+    fn compute_retry_schedule_clamps_extreme_values_without_panic() {
+        let now = base_time();
+        let (next, retry_after) = compute_retry_schedule(now, 60, 1, Some(i64::MAX));
+        assert_eq!(retry_after, Some(MAX_RETRY_AFTER_SECS));
+        assert_eq!(next, now + time::Duration::seconds(MAX_RETRY_AFTER_SECS));
+
+        let (next_neg, retry_after_neg) = compute_retry_schedule(now, 60, 100, Some(-10));
+        assert_eq!(retry_after_neg, None);
+        assert_eq!(next_neg, now + time::Duration::seconds(MAX_BACKOFF_SECS));
+
+        let (next_zero, retry_after_zero) = compute_retry_schedule(now, 60, 1, Some(0));
+        assert_eq!(retry_after_zero, None);
+        assert_eq!(next_zero, now + time::Duration::seconds(60));
+    }
+
+    #[tokio::test]
+    async fn recover_stale_in_flight_respects_lease_boundary() {
+        let (_dir, pool) = test_pool().await;
+        seed_incident(&pool).await;
+        let now = base_time();
+        let mut conn = pool.acquire().await.unwrap();
+        let event_id = record_notification_event(
+            &mut conn,
+            NotificationEventInput {
+                kind: "incident",
+                incident_id: Some("inc-1"),
+                rule_key: Some("node.rpc_unreachable"),
+                subject: Some((SubjectKind::Node, "node-a")),
+                severity: "critical",
+                summary: "lease boundary",
+            },
+            &channels(Some(telegram_channel(true))),
+            now,
+        )
+        .await
+        .unwrap();
+        let delivery_id = deliveries_for_event(&mut conn, &event_id).await.unwrap()[0]
+            .delivery_id
+            .clone();
+
+        // Active inside the lease (1 second shy of expiry): must remain in_flight.
+        let still_active =
+            format_rfc3339(now - time::Duration::seconds(IN_FLIGHT_LEASE.as_secs() as i64 - 1));
+        sqlx::query(
+            "UPDATE notification_deliveries SET state = 'in_flight', updated_at = $1 WHERE delivery_id = $2",
+        )
+        .bind(&still_active)
+        .bind(&delivery_id)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+        assert_eq!(recover_stale_in_flight(&mut conn, now).await.unwrap(), 0);
+        assert_eq!(
+            load_delivery(&mut conn, &delivery_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            "in_flight"
+        );
+
+        // At the exact lease cutoff: must be recovered to pending.
+        let expired =
+            format_rfc3339(now - time::Duration::seconds(IN_FLIGHT_LEASE.as_secs() as i64));
+        sqlx::query("UPDATE notification_deliveries SET updated_at = $1 WHERE delivery_id = $2")
+            .bind(&expired)
+            .bind(&delivery_id)
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        assert_eq!(recover_stale_in_flight(&mut conn, now).await.unwrap(), 1);
+        assert_eq!(
+            load_delivery(&mut conn, &delivery_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            "pending"
+        );
+    }
+
+    #[tokio::test]
+    async fn telegram_provider_enforces_json_ok_no_redirects_bounded_body_and_token_security() {
+        use std::convert::Infallible;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempdir().unwrap();
+        let token_path = dir.path().join("telegram-token");
+        std::fs::write(&token_path, "secret-bot-token\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        let leak_hits = Arc::new(AtomicUsize::new(0));
+        let hits = Arc::clone(&leak_hits);
+        let mode = Arc::new(std::sync::Mutex::new("html_200"));
+        let current_mode = Arc::clone(&mode);
+
+        let app = axum::Router::new()
+            .route(
+                "/botsecret-bot-token/sendMessage",
+                axum::routing::post(move || {
+                    let mode = Arc::clone(&current_mode);
+                    async move {
+                        let choice = *mode.lock().unwrap();
+                        match choice {
+                            "html_200" => axum::response::Response::builder()
+                                .status(200)
+                                .header(axum::http::header::CONTENT_TYPE, "text/html")
+                                .body(axum::body::Body::from("<html>502 Bad Gateway</html>"))
+                                .unwrap(),
+                            "empty_json_200" => axum::response::Response::builder()
+                                .status(200)
+                                .header(axum::http::header::CONTENT_TYPE, "application/json")
+                                .body(axum::body::Body::from("{}"))
+                                .unwrap(),
+                            "ok_json_200" => axum::response::Response::builder()
+                                .status(200)
+                                .header(axum::http::header::CONTENT_TYPE, "application/json")
+                                .body(axum::body::Body::from(r#"{"ok":true}"#))
+                                .unwrap(),
+                            "redirect_302" => axum::response::Response::builder()
+                                .status(302)
+                                .header(axum::http::header::LOCATION, "/leak")
+                                .body(axum::body::Body::empty())
+                                .unwrap(),
+                            "oversized_stream" => {
+                                let (tx, rx) =
+                                    tokio::sync::mpsc::channel::<Result<Vec<u8>, Infallible>>(4);
+                                tokio::spawn(async move {
+                                    for _ in 0..20 {
+                                        if tx.send(Ok(vec![b'a'; 8 * 1024])).await.is_err() {
+                                            return;
+                                        }
+                                    }
+                                    std::future::pending::<()>().await;
+                                    drop(tx);
+                                });
+                                axum::response::Response::builder()
+                                    .status(200)
+                                    .body(axum::body::Body::from_stream(
+                                        tokio_stream::wrappers::ReceiverStream::new(rx),
+                                    ))
+                                    .unwrap()
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/leak",
+                axum::routing::any(move || {
+                    let hits = Arc::clone(&hits);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        "leaked"
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let provider =
+            TelegramProvider::for_tests(&format!("http://{addr}"), Duration::from_secs(5));
+        let channel = TelegramChannel {
+            enabled: true,
+            token_file: token_path.clone(),
+            chat_id: "123456789".to_owned(),
+            max_attempts: 3,
+            retry_base_seconds: 60,
+        };
+
+        assert!(matches!(
+            provider.send(&channel, "hello").await,
+            Err(SendError::Api {
+                code: 200,
+                retry_after: None
+            })
+        ));
+
+        *mode.lock().unwrap() = "empty_json_200";
+        assert!(matches!(
+            provider.send(&channel, "hello").await,
+            Err(SendError::Api {
+                code: 200,
+                retry_after: None
+            })
+        ));
+
+        *mode.lock().unwrap() = "redirect_302";
+        assert!(matches!(
+            provider.send(&channel, "hello").await,
+            Err(SendError::Api {
+                code: 302,
+                retry_after: None
+            })
+        ));
+        assert_eq!(leak_hits.load(Ordering::SeqCst), 0);
+
+        *mode.lock().unwrap() = "oversized_stream";
+        assert!(matches!(
+            provider.send(&channel, "hello").await,
+            Err(SendError::Network)
+        ));
+
+        *mode.lock().unwrap() = "ok_json_200";
+        provider.send(&channel, "hello").await.unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let link_path = dir.path().join("token-link");
+            std::os::unix::fs::symlink(&token_path, &link_path).unwrap();
+            let symlink_channel = TelegramChannel {
+                token_file: link_path,
+                ..channel.clone()
+            };
+            assert!(matches!(
+                provider.send(&symlink_channel, "hello").await,
+                Err(SendError::Config { .. })
+            ));
+
+            std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o640)).unwrap();
+            assert!(matches!(
+                provider.send(&channel, "hello").await,
+                Err(SendError::Config { .. })
+            ));
+        }
+
+        handle.abort();
     }
 }

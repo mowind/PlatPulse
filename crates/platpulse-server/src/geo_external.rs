@@ -105,11 +105,9 @@ impl ExternalProfile {
     fn http(&self) -> reqwest::Client {
         self.http
             .get_or_init(|| {
-                reqwest::Client::builder()
-                    .timeout(self.request_timeout)
+                crate::outbound_http::client_builder(self.request_timeout)
                     // A redirect could move the request to a destination this
                     // Server never approved, so none is followed.
-                    .redirect(reqwest::redirect::Policy::none())
                     .user_agent(concat!("PlatPulse/", env!("CARGO_PKG_VERSION")))
                     .build()
                     .expect("the external Geo HTTP client builds")
@@ -189,9 +187,7 @@ impl ExternalGeoClient {
         timeout: Duration,
     ) -> Self {
         Self {
-            http: reqwest::Client::builder()
-                .timeout(timeout)
-                .redirect(reqwest::redirect::Policy::none())
+            http: crate::outbound_http::client_builder(timeout)
                 .build()
                 .expect("the external Geo test client builds"),
             base_url: base_url.trim_end_matches('/').to_owned(),
@@ -273,11 +269,13 @@ impl ExternalGeoClient {
         if !response.status().is_success() {
             return GeoLookup::Unavailable;
         }
-        let body = match response.bytes().await {
-            Ok(body) if body.len() <= self.profile.max_body_bytes => body,
-            Ok(_) => return GeoLookup::Unavailable,
-            Err(_) => return GeoLookup::Unavailable,
-        };
+        let body =
+            match crate::outbound_http::read_bounded_body(response, self.profile.max_body_bytes)
+                .await
+            {
+                Ok(body) => body,
+                Err(_) => return GeoLookup::Unavailable,
+            };
         // The document must be a JSON object. A successful response that is
         // not (an HTML error page, a bare array) is malformed and must never
         // become an authoritative "no country".
@@ -839,5 +837,48 @@ mod tests {
             }
             assert_eq!(stub.request_count(), 0);
         }
+    }
+
+    #[tokio::test]
+    async fn request_aborts_streaming_chunked_oversized_response_early() {
+        use std::convert::Infallible;
+        let profile = PROFILES[0];
+        let max_bytes = profile.max_body_bytes;
+        let app = axum::Router::new().fallback(axum::routing::get(move || async move {
+            let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, Infallible>>(4);
+            tokio::spawn(async move {
+                let chunk_size = 4096;
+                let count = (max_bytes / chunk_size) + 2;
+                for _ in 0..count {
+                    if tx.send(Ok(vec![b'x'; chunk_size])).await.is_err() {
+                        return;
+                    }
+                }
+                std::future::pending::<()>().await;
+                drop(tx);
+            });
+            axum::response::Response::builder()
+                .status(200)
+                .body(axum::body::Body::from_stream(
+                    tokio_stream::wrappers::ReceiverStream::new(rx),
+                ))
+                .unwrap()
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = ExternalGeoClient::for_tests(
+            profile,
+            &format!("http://{addr}"),
+            Duration::from_secs(5),
+        );
+        let outcome = tokio::time::timeout(Duration::from_secs(2), client.resolve(ip(), NOW))
+            .await
+            .expect("oversized geo stream must abort early");
+        assert_eq!(outcome, GeoLookup::Unavailable);
+        handle.abort();
     }
 }
