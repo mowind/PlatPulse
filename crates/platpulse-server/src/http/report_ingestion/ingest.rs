@@ -598,7 +598,9 @@ async fn ingest_report<I: ReportInventory>(
     }
     let clock_skew_ms = parsed.host.clock_skew.latest;
     let clock_status = match clock_skew_ms {
-        Some(value) if value.abs() > crate::http::agent::CLOCK_UNRELIABLE_THRESHOLD_MS => {
+        Some(value)
+            if value.unsigned_abs() > crate::http::agent::CLOCK_UNRELIABLE_THRESHOLD_MS as u64 =>
+        {
             "clock_unreliable"
         }
         Some(_) => "known",
@@ -2329,5 +2331,110 @@ mod tests {
         assert_eq!(response.status(), StatusCode::CONFLICT);
         let body = body_json(response).await;
         assert_eq!(body["error"]["code"], "report_not_replayable");
+    }
+
+    #[tokio::test]
+    async fn clock_skew_i64_min_is_classified_unreliable_without_overflow() {
+        let (_dir, state, agent_id) = state_with_agent().await;
+        let mut raw: serde_json::Value = serde_json::from_slice(include_bytes!(
+            "../../../../platpulse-core/tests/fixtures/report_v1_minimal.json"
+        ))
+        .unwrap();
+        restamp_fixture(&mut raw, crate::auth::now_utc());
+        raw["host"]["clock_skew"]["latest"] = serde_json::json!(i64::MIN);
+
+        let receipt = submit(&state, &agent_id, serde_json::to_vec(&raw).unwrap()).await;
+        assert_eq!(
+            receipt.disposition,
+            platpulse_core::ReceiptDisposition::Accepted
+        );
+        let status: (i64, String) =
+            sqlx::query_as("SELECT clock_skew_ms, clock_status FROM agents WHERE agent_id=$1")
+                .bind(&agent_id)
+                .fetch_one(state.db().pool())
+                .await
+                .unwrap();
+        assert_eq!(status, (i64::MIN, "clock_unreliable".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn invalid_boundary_fields_return_bad_request_instead_of_503() {
+        let (_dir, state, agent_id) = state_with_agent().await;
+        let mut base: serde_json::Value = serde_json::from_slice(include_bytes!(
+            "../../../../platpulse-core/tests/fixtures/report_v1_minimal.json"
+        ))
+        .unwrap();
+        restamp_fixture(&mut base, crate::auth::now_utc());
+
+        // Invalid shutdown_state
+        let mut bad_shutdown = base.clone();
+        bad_shutdown["host"]["spool"]["latest"]["shutdown_state"] =
+            serde_json::json!("not_a_state");
+        assert_eq!(
+            submit_status(
+                &state,
+                &agent_id,
+                serde_json::to_vec(&bad_shutdown).unwrap()
+            )
+            .await,
+            StatusCode::BAD_REQUEST
+        );
+
+        // Duplicate mount_path
+        let mut dup_mount = base.clone();
+        let mount = serde_json::json!({
+            "mount_path": "/",
+            "total_bytes": 100,
+            "used_bytes": 10
+        });
+        dup_mount["host"]["disk"]["latest"]["mounts"] = serde_json::json!([mount.clone(), mount]);
+        assert_eq!(
+            submit_status(&state, &agent_id, serde_json::to_vec(&dup_mount).unwrap()).await,
+            StatusCode::BAD_REQUEST
+        );
+
+        // Duplicate rpc.namespaces and rpc.methods
+        let mut dup_ns = base.clone();
+        let ns = dup_ns["nodes"][0]["chain"]["rpc"]["latest"]["namespaces"][0].clone();
+        dup_ns["nodes"][0]["chain"]["rpc"]["latest"]["namespaces"]
+            .as_array_mut()
+            .unwrap()
+            .push(ns);
+        assert_eq!(
+            submit_status(&state, &agent_id, serde_json::to_vec(&dup_ns).unwrap()).await,
+            StatusCode::BAD_REQUEST
+        );
+
+        let mut dup_method = base.clone();
+        let method = dup_method["nodes"][0]["chain"]["rpc"]["latest"]["methods"][0].clone();
+        dup_method["nodes"][0]["chain"]["rpc"]["latest"]["methods"]
+            .as_array_mut()
+            .unwrap()
+            .push(method);
+        assert_eq!(
+            submit_status(&state, &agent_id, serde_json::to_vec(&dup_method).unwrap()).await,
+            StatusCode::BAD_REQUEST
+        );
+
+        // Extreme component timestamp (9999-12-31T23:59:59Z)
+        let mut extreme_ts = base.clone();
+        extreme_ts["host"]["cpu_percent"]["attempted_at"] =
+            serde_json::json!("9999-12-31T23:59:59Z");
+        assert_eq!(
+            submit_status(&state, &agent_id, serde_json::to_vec(&extreme_ts).unwrap()).await,
+            StatusCode::BAD_REQUEST
+        );
+
+        // block_number == i64::MAX in canonical fixture
+        let mut max_block: serde_json::Value = serde_json::from_slice(include_bytes!(
+            "../../../../platpulse-core/tests/fixtures/report_v1_canonical.json"
+        ))
+        .unwrap();
+        restamp_fixture(&mut max_block, crate::auth::now_utc());
+        max_block["block_summaries"][0]["block_number"] = serde_json::json!(i64::MAX);
+        assert_eq!(
+            submit_status(&state, &agent_id, serde_json::to_vec(&max_block).unwrap()).await,
+            StatusCode::BAD_REQUEST
+        );
     }
 }

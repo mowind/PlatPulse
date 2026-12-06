@@ -518,20 +518,27 @@ pub fn collect_host(
         ),
         disk: ok(
             DiskCurrent {
-                mounts: disks
-                    .list()
-                    .iter()
-                    .take(128)
-                    .map(|disk| {
-                        let total = disk.total_space();
-                        let available = disk.available_space();
-                        platpulse_core::MountUsage {
-                            mount_path: disk.mount_point().to_string_lossy().into_owned(),
-                            total_bytes: total,
-                            used_bytes: total.saturating_sub(available),
-                        }
-                    })
-                    .collect(),
+                mounts: {
+                    let mut seen_mounts = std::collections::HashSet::new();
+                    disks
+                        .list()
+                        .iter()
+                        .filter_map(|disk| {
+                            let mount_path = disk.mount_point().to_string_lossy().into_owned();
+                            if !seen_mounts.insert(mount_path.clone()) {
+                                return None;
+                            }
+                            let total = disk.total_space();
+                            let available = disk.available_space();
+                            Some(platpulse_core::MountUsage {
+                                mount_path,
+                                total_bytes: total,
+                                used_bytes: total.saturating_sub(available),
+                            })
+                        })
+                        .take(128)
+                        .collect()
+                },
             },
             at,
         ),

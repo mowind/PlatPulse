@@ -64,18 +64,43 @@ fn sensitive_json_key(key: &str) -> bool {
     )
 }
 
+const REDACTED_PEER_PREFIX: &str = "[REDACTED_PEER_";
+
+/// Truncate `input` to at most `max_bytes` bytes without splitting a UTF-8
+/// code point.
+pub fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> &str {
+    if input.len() <= max_bytes {
+        return input;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    &input[..end]
+}
+
+/// Redact sensitive material and clamp the result to `max_bytes` on a UTF-8
+/// character boundary so redaction expansion never overflows bounded columns.
+pub fn redact_sensitive_bounded(input: &str, max_bytes: usize) -> String {
+    let mut redacted = redact_sensitive(input);
+    let len = truncate_utf8_bytes(&redacted, max_bytes).len();
+    redacted.truncate(len);
+    redacted
+}
+
 /// Redact a Peer identity without collapsing distinct untrusted identities.
 ///
 /// Plain Peer IDs remain readable for diagnostics; identities that contain
-/// sensitive material receive a deterministic, non-reversible fingerprint so
-/// current-state primary keys and presence comparisons cannot collide.
+/// sensitive material or share the redacted prefix receive a deterministic,
+/// non-reversible fingerprint so current-state primary keys and presence
+/// comparisons cannot collide.
 pub fn redact_peer_identity(input: &str) -> String {
     let redacted = redact_sensitive(input);
-    if redacted == input {
+    if redacted == input && !input.starts_with(REDACTED_PEER_PREFIX) {
         return input.to_owned();
     }
     let digest = format!("{:x}", Sha256::digest(input.as_bytes()));
-    format!("[REDACTED_PEER_{}]", &digest[..16])
+    format!("{REDACTED_PEER_PREFIX}{}]", &digest[..32])
 }
 
 pub fn redact_sensitive(input: &str) -> String {
@@ -371,7 +396,33 @@ fn redact_key_value(input: &str, key: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{redact_json_value, redact_peer_identity, redact_sensitive};
+    use super::{
+        redact_json_value, redact_peer_identity, redact_sensitive, redact_sensitive_bounded,
+        truncate_utf8_bytes,
+    };
+
+    #[test]
+    fn truncate_utf8_bytes_respects_code_point_boundaries() {
+        let text = "a界b"; // 1 + 3 + 1 = 5 bytes
+        assert_eq!(truncate_utf8_bytes(text, 0), "");
+        assert_eq!(truncate_utf8_bytes(text, 1), "a");
+        assert_eq!(truncate_utf8_bytes(text, 2), "a");
+        assert_eq!(truncate_utf8_bytes(text, 3), "a");
+        assert_eq!(truncate_utf8_bytes(text, 4), "a界");
+        assert_eq!(truncate_utf8_bytes(text, 10), "a界b");
+    }
+
+    #[test]
+    fn redact_sensitive_bounded_clamps_redaction_expansion() {
+        let mut input = "节点".to_owned();
+        while input.len() + 6 <= 128 {
+            input.push_str("1.1.1.1 ");
+        }
+        let bounded = redact_sensitive_bounded(&input, 128);
+        assert!(bounded.len() <= 128);
+        assert!(bounded.contains("[REDACTED_IP]"));
+        assert!(!bounded.contains("1.1.1.1"));
+    }
 
     #[test]
     fn redacts_peer_identities_without_collisions() {
@@ -381,6 +432,11 @@ mod tests {
         assert!(!first.contains("8.8.8.8"));
         assert!(!second.contains("1.1.1.1"));
         assert_eq!(redact_peer_identity("peer-a"), "peer-a");
+
+        // A peer literally claiming the redacted token of another peer must
+        // stay distinct from that redacted peer.
+        let spoofed = redact_peer_identity(&first);
+        assert_ne!(first, spoofed);
     }
     #[test]
     fn redacts_report_credentials_tokens_cookies_csrf_and_rpc_secrets() {

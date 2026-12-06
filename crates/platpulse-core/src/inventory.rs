@@ -82,6 +82,11 @@ impl ReportInventory for NodeInventory {
         if self.revision == 0 {
             return Err(WireError::InventoryRevisionZero);
         }
+        if self.revision > i64::MAX as u64 {
+            return Err(WireError::ValueOutOfRange {
+                field: "inventory.revision",
+            });
+        }
         Ok(())
     }
 

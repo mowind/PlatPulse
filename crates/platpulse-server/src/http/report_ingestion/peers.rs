@@ -29,7 +29,7 @@ pub(super) async fn save_peer_presence(
     // the Report has already read it once for its diff write (issue #271), so
     // the boundary is derived from that read instead of a second query.
     let previous_peer_ids = &stored.peers;
-    let open_peer_ids: HashSet<String> = sqlx::query_scalar(
+    let mut open_peer_ids: HashSet<String> = sqlx::query_scalar(
         "SELECT peer_id FROM peer_presence_intervals WHERE node_id=$1 AND closed_at IS NULL",
     )
     .bind(node_id)
@@ -67,10 +67,12 @@ pub(super) async fn save_peer_presence(
             PeerDirection::Inbound => "inbound",
             PeerDirection::Outbound => "outbound",
         };
-        let safe_client_name = peer
-            .client_name
-            .as_deref()
-            .map(crate::redaction::redact_sensitive);
+        let safe_client_name = peer.client_name.as_deref().map(|name| {
+            crate::redaction::redact_sensitive_bounded(
+                name,
+                platpulse_core::protocol::MAX_PEER_CLIENT_NAME_BYTES,
+            )
+        });
         sqlx::query("INSERT INTO peer_presence_intervals (node_id, peer_id, direction, trusted, static_peer, consensus_peer, client_name, opened_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)")
             .bind(node_id)
             .bind(&safe_peer_id)
@@ -82,6 +84,7 @@ pub(super) async fn save_peer_presence(
             .bind(observed_at)
             .execute(&mut **tx)
             .await?;
+        open_peer_ids.insert(safe_peer_id);
     }
 
     for peer_id in open_peer_ids {
@@ -203,7 +206,12 @@ pub(super) async fn save_current_peers(
         let capabilities = peer
             .caps
             .iter()
-            .map(|capability| crate::redaction::redact_sensitive(capability))
+            .map(|capability| {
+                crate::redaction::redact_sensitive_bounded(
+                    capability,
+                    platpulse_core::protocol::MAX_PEER_CAPABILITY_BYTES,
+                )
+            })
             .collect();
         reported.insert(
             safe_peer_id.clone(),
@@ -221,10 +229,12 @@ pub(super) async fn save_current_peers(
                     trusted: peer.trusted as i64,
                     static_peer: peer.static_peer as i64,
                     consensus_peer: peer.consensus_peer as i64,
-                    client_name: peer
-                        .client_name
-                        .as_deref()
-                        .map(crate::redaction::redact_sensitive),
+                    client_name: peer.client_name.as_deref().map(|name| {
+                        crate::redaction::redact_sensitive_bounded(
+                            name,
+                            platpulse_core::protocol::MAX_PEER_CLIENT_NAME_BYTES,
+                        )
+                    }),
                     cbft_protocol_version: peer.cbft_protocol_version.map(|value| value as i64),
                     cbft_highest_qc_block: peer.cbft_highest_qc_block.map(|value| value as i64),
                     cbft_locked_block: peer.cbft_locked_block.map(|value| value as i64),
@@ -1616,5 +1626,172 @@ mod tests {
             .unwrap(),
             1
         );
+    }
+
+    #[tokio::test]
+    pub(super) async fn redaction_expansion_in_peer_fields_is_bounded_and_accepted() {
+        let (_dir, state, agent_id) = state_with_agent().await;
+        let node_id = "0195f2a1-0014-4014-8014-000000000014";
+        let mut value: serde_json::Value = serde_json::from_slice(include_bytes!(
+            "../../../../platpulse-core/tests/fixtures/report_v1_minimal.json"
+        ))
+        .unwrap();
+
+        // Both strings are within the wire contract limits (256B and 128B),
+        // contain multi-byte UTF-8, and expand past those SQL CHECK limits
+        // when IP/credential literals are replaced with [REDACTED_IP]/[REDACTED].
+        let mut client_name = "节点".to_owned();
+        while client_name.len() + 8 <= platpulse_core::protocol::MAX_PEER_CLIENT_NAME_BYTES {
+            client_name.push_str("1.1.1.1/");
+        }
+        assert!(client_name.len() <= platpulse_core::protocol::MAX_PEER_CLIENT_NAME_BYTES);
+
+        let mut capability = "节点".to_owned();
+        while capability.len() + 6 <= platpulse_core::protocol::MAX_PEER_CAPABILITY_BYTES {
+            capability.push_str("key=a ");
+        }
+        assert!(capability.len() <= platpulse_core::protocol::MAX_PEER_CAPABILITY_BYTES);
+
+        let peer = serde_json::json!({
+            "peer_id": "peer-expand",
+            "direction": "inbound",
+            "trusted": false,
+            "static_peer": false,
+            "consensus_peer": false,
+            "client_name": client_name,
+            "caps": [capability],
+        });
+
+        value["report_id"] = serde_json::json!("0195f2a1-0211-4211-8211-000000000211");
+        value["report_sequence"] = serde_json::json!(1);
+        value["nodes"][0]["chain"]["peers"] = serde_json::json!({
+            "status": "ok",
+            "attempted_at": "2026-08-12T10:00:00Z",
+            "latest_observed_at": "2026-08-12T10:00:00Z",
+            "state_revision": 1,
+            "value_revision": 1,
+            "latest": {"peers": [peer.clone()]}
+        });
+        let first = submit(&state, &agent_id, serde_json::to_vec(&value).unwrap()).await;
+        assert_eq!(first.disposition, ReceiptDisposition::Accepted);
+
+        // Second report triggers peer_presence_intervals insertion as well.
+        let mut peer_two = peer;
+        peer_two["peer_id"] = serde_json::json!("peer-expand-2");
+        value["report_id"] = serde_json::json!("0195f2a1-0212-4212-8212-000000000212");
+        value["report_sequence"] = serde_json::json!(2);
+        value["nodes"][0]["chain"]["peers"]["state_revision"] = serde_json::json!(2);
+        value["nodes"][0]["chain"]["peers"]["value_revision"] = serde_json::json!(2);
+        value["nodes"][0]["chain"]["peers"]["latest"]["peers"] = serde_json::json!([peer_two]);
+        let second = submit(&state, &agent_id, serde_json::to_vec(&value).unwrap()).await;
+        assert_eq!(second.disposition, ReceiptDisposition::Accepted);
+
+        let stored_client: String = sqlx::query_scalar(
+            "SELECT client_name FROM current_node_peers WHERE node_id=$1 AND peer_id='peer-expand-2'",
+        )
+        .bind(node_id)
+        .fetch_one(state.db().pool())
+        .await
+        .unwrap();
+        assert!(
+            stored_client.len() <= platpulse_core::protocol::MAX_PEER_CLIENT_NAME_BYTES,
+            "stored client_name exceeded bound: {}",
+            stored_client.len()
+        );
+        let stored_cap: String = sqlx::query_scalar(
+            "SELECT capability FROM current_node_peer_capabilities WHERE node_id=$1 AND peer_id='peer-expand-2'",
+        )
+        .bind(node_id)
+        .fetch_one(state.db().pool())
+        .await
+        .unwrap();
+        assert!(
+            stored_cap.len() <= platpulse_core::protocol::MAX_PEER_CAPABILITY_BYTES,
+            "stored capability exceeded bound: {}",
+            stored_cap.len()
+        );
+        let interval_client: String = sqlx::query_scalar(
+            "SELECT client_name FROM peer_presence_intervals WHERE node_id=$1 AND peer_id='peer-expand-2'",
+        )
+        .bind(node_id)
+        .fetch_one(state.db().pool())
+        .await
+        .unwrap();
+        assert!(
+            interval_client.len() <= platpulse_core::protocol::MAX_PEER_CLIENT_NAME_BYTES,
+            "interval client_name exceeded bound: {}",
+            interval_client.len()
+        );
+    }
+
+    #[tokio::test]
+    pub(super) async fn redacted_peer_identity_cannot_collide_with_spoofed_literal_token() {
+        let (_dir, state, agent_id) = state_with_agent().await;
+        let node_id = "0195f2a1-0014-4014-8014-000000000014";
+        let spoofed_literal = crate::redaction::redact_peer_identity("8.8.8.8");
+        let mut value: serde_json::Value = serde_json::from_slice(include_bytes!(
+            "../../../../platpulse-core/tests/fixtures/report_v1_minimal.json"
+        ))
+        .unwrap();
+        value["report_id"] = serde_json::json!("0195f2a1-0213-4213-8213-000000000213");
+        value["report_sequence"] = serde_json::json!(1);
+        value["nodes"][0]["chain"]["peers"] = serde_json::json!({
+            "status": "ok",
+            "attempted_at": "2026-08-12T10:00:00Z",
+            "latest_observed_at": "2026-08-12T10:00:00Z",
+            "state_revision": 1,
+            "value_revision": 1,
+            "latest": {"peers": []}
+        });
+        assert_eq!(
+            submit(&state, &agent_id, serde_json::to_vec(&value).unwrap())
+                .await
+                .disposition,
+            ReceiptDisposition::Accepted
+        );
+
+        value["report_id"] = serde_json::json!("0195f2a1-0214-4214-8214-000000000214");
+        value["report_sequence"] = serde_json::json!(2);
+        value["nodes"][0]["chain"]["peers"]["state_revision"] = serde_json::json!(2);
+        value["nodes"][0]["chain"]["peers"]["value_revision"] = serde_json::json!(2);
+        value["nodes"][0]["chain"]["peers"]["latest"]["peers"] = serde_json::json!([
+            {
+                "peer_id": "8.8.8.8",
+                "direction": "inbound",
+                "trusted": false,
+                "static_peer": false,
+                "consensus_peer": false,
+                "caps": []
+            },
+            {
+                "peer_id": spoofed_literal,
+                "direction": "outbound",
+                "trusted": false,
+                "static_peer": false,
+                "consensus_peer": false,
+                "caps": []
+            }
+        ]);
+        assert_eq!(
+            submit(&state, &agent_id, serde_json::to_vec(&value).unwrap())
+                .await
+                .disposition,
+            ReceiptDisposition::Accepted
+        );
+        let current_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM current_node_peers WHERE node_id=$1")
+                .bind(node_id)
+                .fetch_one(state.db().pool())
+                .await
+                .unwrap();
+        assert_eq!(current_count, 2);
+        let interval_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM peer_presence_intervals WHERE node_id=$1 AND closed_at IS NULL",
+        )
+        .bind(node_id)
+        .fetch_one(state.db().pool())
+        .await
+        .unwrap();
+        assert_eq!(interval_count, 2);
     }
 }

@@ -19,7 +19,7 @@ const CONFIRM_STALE_OPEN_GAPS_SQL: &str = "UPDATE block_coverage_intervals SET s
 
 /// Pairs of same-status intervals of one Node where the second starts right
 /// after the first ends.
-const ADJACENT_COVERAGE_PAIRS_SQL: &str = "SELECT a.coverage_id, b.coverage_id FROM block_coverage_intervals a JOIN block_coverage_intervals b ON b.node_id = a.node_id AND b.status = a.status AND b.first_height = a.last_height + 1 ORDER BY a.coverage_id LIMIT $1";
+const ADJACENT_COVERAGE_PAIRS_SQL: &str = "SELECT a.coverage_id, b.coverage_id FROM block_coverage_intervals a JOIN block_coverage_intervals b ON b.node_id = a.node_id AND b.status = a.status AND a.last_height < 9223372036854775807 AND b.first_height = CASE WHEN a.last_height < 9223372036854775807 THEN a.last_height + 1 END ORDER BY a.coverage_id LIMIT $1";
 
 /// Resolve the Agent's own copies of Server refusals once they are older than
 /// the raw Block History window. The Agent records a `server_rejected` gap for
@@ -143,7 +143,7 @@ async fn merge_adjacent_intervals(
     };
     if lower_interval.node_id != upper_interval.node_id
         || lower_interval.status != upper_interval.status
-        || lower_interval.last_height + 1 != upper_interval.first_height
+        || lower_interval.last_height.checked_add(1) != Some(upper_interval.first_height)
     {
         tx.rollback().await?;
         return Ok(0);

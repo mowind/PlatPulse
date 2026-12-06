@@ -36,6 +36,20 @@ impl Rfc3339 {
     }
 }
 
+/// Validates that a wire timestamp sits within the protocol contract range.
+pub(crate) fn check_timestamp(
+    field: &'static str,
+    value: Rfc3339,
+) -> Result<(), crate::error::WireError> {
+    let seconds = value.as_datetime().unix_timestamp();
+    if !(crate::protocol::MIN_TIMESTAMP_UNIX_SECONDS..=crate::protocol::MAX_TIMESTAMP_UNIX_SECONDS)
+        .contains(&seconds)
+    {
+        return Err(crate::error::WireError::ValueOutOfRange { field });
+    }
+    Ok(())
+}
+
 impl fmt::Display for Rfc3339 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.0

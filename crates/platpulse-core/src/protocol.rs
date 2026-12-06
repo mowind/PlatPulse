@@ -39,6 +39,19 @@ pub const MAX_HISTORY_GAPS: usize = 256;
 pub const MAX_HISTORY_GAP_HEIGHT_SPAN: u64 = 1_000_000;
 /// Maximum capabilities advertised by one Agent.
 pub const MAX_AGENT_CAPABILITIES: usize = 32;
+/// Maximum inclusive block height stored as a signed 64-bit integer where
+/// callers also compute `height + 1` (for example coverage interval bounds).
+pub const MAX_BLOCK_HEIGHT: u64 = (i64::MAX - 1) as u64;
+/// Allowed values of `SpoolDiagnostics::shutdown_state`.
+pub const VALID_SHUTDOWN_STATES: &[&str] = &[
+    "unknown",
+    "running",
+    "stopping",
+    "draining",
+    "final_stored",
+    "send_failed",
+    "forced_kill_recovery",
+];
 /// Earliest and latest representable protocol wall-clock years.
 pub const MIN_TIMESTAMP_UNIX_SECONDS: i64 = 0;
 pub const MAX_TIMESTAMP_UNIX_SECONDS: i64 = 4_102_444_800; // 2100-01-01T00:00:00Z

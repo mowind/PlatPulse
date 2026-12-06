@@ -17,7 +17,7 @@ use crate::gap::HistoryGap;
 use crate::identity::{AgentId, BootId, NodeId, ReportId};
 use crate::inventory::{NodeInventory, ReportInventory};
 use crate::observation::{HostObservation, NodeChainObservation, NodeObservation, PeerSnapshot};
-use crate::time::Rfc3339;
+use crate::time::{Rfc3339, check_timestamp};
 
 /// Envelope field name of the Block Summary chain timestamp; the single
 /// source of truth for both the wire error and every persistence guard that
@@ -172,6 +172,8 @@ impl<I: ReportInventory> AgentReport<I> {
         if self.report_sequence == 0 {
             return Err(WireError::ReportSequenceZero);
         }
+        check_i64_range("agent_epoch", self.agent_epoch)?;
+        check_i64_range("report_sequence", self.report_sequence)?;
         match self.boot_transition {
             BootTransition::DrainedPrevious | BootTransition::RecoveredAfterStale => {
                 if self.previous_boot_id.is_none() {
@@ -338,6 +340,10 @@ impl<I: ReportInventory> AgentReport<I> {
                 }
             }
             if let Some(process) = &obs.process.latest {
+                check_timestamp("process.started_at", process.started_at)?;
+                check_i64_range("process.pid", process.pid)?;
+                check_i64_range("process.memory_bytes", process.memory_bytes)?;
+                check_i64_range("process.uptime_ms", process.uptime_ms)?;
                 if !process.cpu_percent.is_finite() || process.cpu_percent < 0.0 {
                     return Err(WireError::ValueNotFinite {
                         field: "process.cpu_percent",
@@ -349,21 +355,47 @@ impl<I: ReportInventory> AgentReport<I> {
                 validate_peer_snapshot(obs.node_id, peers)?;
             }
             if let Some(sync) = &obs.chain.sync.latest {
+                check_block_height("sync.current_block", sync.current_block)?;
+                check_block_height("sync.highest_block", sync.highest_block)?;
+                check_i64_range("sync.pulled_states", sync.pulled_states)?;
+                check_i64_range("sync.known_states", sync.known_states)?;
                 if sync.current_block > sync.highest_block {
                     return Err(WireError::ValueOutOfRange {
                         field: "sync.current_block",
                     });
                 }
             }
+            if let Some(consensus) = &obs.chain.consensus.latest {
+                check_i64_range("consensus.epoch", consensus.epoch)?;
+                check_i64_range("consensus.view_number", consensus.view_number)?;
+                check_block_height("consensus.highest_qc_block", consensus.highest_qc_block)?;
+                check_block_height("consensus.highest_lock_block", consensus.highest_lock_block)?;
+                check_block_height(
+                    "consensus.highest_commit_block",
+                    consensus.highest_commit_block,
+                )?;
+            }
             if let Some(rpc) = &obs.chain.rpc.latest {
                 check_len("rpc.client_version", &rpc.client_version, 256)?;
                 check_entries("rpc.namespaces", rpc.namespaces.len(), 64)?;
+                let mut seen_namespaces = HashSet::with_capacity(rpc.namespaces.len());
                 for namespace in &rpc.namespaces {
                     check_len("rpc.namespaces[]", namespace, 64)?;
+                    if !seen_namespaces.insert(namespace.as_str()) {
+                        return Err(WireError::ValueOutOfRange {
+                            field: "rpc.namespaces",
+                        });
+                    }
                 }
                 check_entries("rpc.methods", rpc.methods.len(), 512)?;
+                let mut seen_methods = HashSet::with_capacity(rpc.methods.len());
                 for method in &rpc.methods {
                     check_len("rpc.methods[]", method, 128)?;
+                    if !seen_methods.insert(method.as_str()) {
+                        return Err(WireError::ValueOutOfRange {
+                            field: "rpc.methods",
+                        });
+                    }
                 }
             }
             if let Some(metadata) = &obs.chain.static_metadata.latest {
@@ -372,6 +404,8 @@ impl<I: ReportInventory> AgentReport<I> {
                 }
             }
             if let Some(identity) = &obs.chain.network_identity.latest {
+                check_i64_range("network_identity.chain_id", identity.chain_id)?;
+                check_i64_range("network_identity.p2p_network_id", identity.p2p_network_id)?;
                 if let Some(hrp) = &identity.address_hrp {
                     check_len("network_identity.address_hrp", hrp, 16)?;
                 }
@@ -400,11 +434,15 @@ impl<I: ReportInventory> AgentReport<I> {
                     node_id: block.node_id,
                 });
             }
-            if block.block_number > i64::MAX as u64 {
-                return Err(WireError::ValueOutOfRange {
-                    field: "block.block_number",
-                });
-            }
+            check_block_height("block.block_number", block.block_number)?;
+            check_i64_range(
+                "block.network_identity.chain_id",
+                block.network_identity.chain_id,
+            )?;
+            check_i64_range(
+                "block.network_identity.p2p_network_id",
+                block.network_identity.p2p_network_id,
+            )?;
             if block.transaction_count > i64::MAX as u64 {
                 return Err(WireError::ValueOutOfRange {
                     field: "block.transaction_count",
@@ -420,6 +458,14 @@ impl<I: ReportInventory> AgentReport<I> {
             }
             check_timestamp("block.observed_at", block.observed_at)?;
             check_block_chain_time_ms(block.block_timestamp_ms)?;
+            if let Some(key) = &block.attribution.node_key {
+                if let Some(valid_from) = key.valid_from {
+                    check_timestamp("block.attribution.node_key.valid_from", valid_from)?;
+                }
+                if let Some(valid_until) = key.valid_until {
+                    check_timestamp("block.attribution.node_key.valid_until", valid_until)?;
+                }
+            }
             if let Some(hrp) = &block.network_identity.address_hrp {
                 check_len("block.network_identity.address_hrp", hrp, 16)?;
             }
@@ -469,11 +515,8 @@ impl<I: ReportInventory> AgentReport<I> {
                     to_height: gap.to_height,
                 });
             }
-            if gap.from_height > i64::MAX as u64 || gap.to_height > i64::MAX as u64 {
-                return Err(WireError::ValueOutOfRange {
-                    field: "history_gap.height",
-                });
-            }
+            check_block_height("history_gap.height", gap.from_height)?;
+            check_block_height("history_gap.height", gap.to_height)?;
             if gap
                 .to_height
                 .saturating_sub(gap.from_height)
@@ -484,6 +527,7 @@ impl<I: ReportInventory> AgentReport<I> {
                     field: "history_gap.height_span",
                 });
             }
+            check_timestamp("history_gap.recorded_at", gap.recorded_at)?;
             check_len("history_gap.reason", &gap.reason, 512)?;
         }
         Ok(())
@@ -521,19 +565,113 @@ fn validate_host_components(host: &HostObservation) -> Result<(), WireError> {
         }
     }
     if let Some(memory) = &host.memory.latest {
+        check_i64_range("host.memory.total_bytes", memory.total_bytes)?;
+        check_i64_range("host.memory.used_bytes", memory.used_bytes)?;
         if memory.used_bytes > memory.total_bytes {
             return Err(WireError::UsedExceedsTotal {
                 field: "host.memory.used_bytes",
             });
         }
     }
+    if let Some(network) = &host.network_throughput.latest {
+        check_i64_range(
+            "host.network_throughput.rx_bytes_per_sec",
+            network.rx_bytes_per_sec,
+        )?;
+        check_i64_range(
+            "host.network_throughput.tx_bytes_per_sec",
+            network.tx_bytes_per_sec,
+        )?;
+    }
     if let Some(disk) = &host.disk.latest {
         check_entries("disk.mounts", disk.mounts.len(), 128)?;
+        let mut seen_mounts = HashSet::with_capacity(disk.mounts.len());
         for mount in &disk.mounts {
             check_len("disk.mounts[].mount_path", &mount.mount_path, 4096)?;
+            if !seen_mounts.insert(mount.mount_path.as_str()) {
+                return Err(WireError::ValueOutOfRange {
+                    field: "disk.mounts[].mount_path",
+                });
+            }
+            check_i64_range("disk.mounts[].total_bytes", mount.total_bytes)?;
+            check_i64_range("disk.mounts[].used_bytes", mount.used_bytes)?;
             if mount.used_bytes > mount.total_bytes {
                 return Err(WireError::UsedExceedsTotal {
                     field: "disk.mounts[].used_bytes",
+                });
+            }
+        }
+    }
+    if let Some(spool) = &host.spool.latest {
+        check_i64_range("host.spool.queued_bytes", spool.queued_bytes)?;
+        check_i64_range("host.spool.queued_reports", spool.queued_reports)?;
+        check_i64_range(
+            "host.spool.oldest_queued_age_ms",
+            spool.oldest_queued_age_ms,
+        )?;
+        check_i64_range("host.spool.dropped_reports", spool.dropped_reports)?;
+        check_i64_range("host.spool.dropped_samples", spool.dropped_samples)?;
+        if let Some(capacity_bytes) = spool.capacity_bytes {
+            check_i64_range("host.spool.capacity_bytes", capacity_bytes)?;
+        }
+        if let Some(max_age_seconds) = spool.max_age_seconds {
+            check_i64_range("host.spool.max_age_seconds", max_age_seconds)?;
+        }
+        if let Some(pending) = spool.pending_history_gaps {
+            check_i64_range("host.spool.pending_history_gaps", pending)?;
+        }
+        if let Some(at) = spool.last_delivery_at {
+            check_timestamp("host.spool.last_delivery_at", at)?;
+        }
+        if let Some((from, to)) = spool.dropped_sequence_range {
+            check_i64_range("host.spool.dropped_sequence_range", from)?;
+            check_i64_range("host.spool.dropped_sequence_range", to)?;
+            if from > to {
+                return Err(WireError::ValueOutOfRange {
+                    field: "host.spool.dropped_sequence_range",
+                });
+            }
+        }
+        if let Some((from, to)) = spool.dropped_time_range {
+            check_timestamp("host.spool.dropped_time_range", from)?;
+            check_timestamp("host.spool.dropped_time_range", to)?;
+            if from > to {
+                return Err(WireError::ValueOutOfRange {
+                    field: "host.spool.dropped_time_range",
+                });
+            }
+        }
+        if let Some((from, to)) = spool.dropped_height_range {
+            check_block_height("host.spool.dropped_height_range", from)?;
+            check_block_height("host.spool.dropped_height_range", to)?;
+            if from > to {
+                return Err(WireError::ValueOutOfRange {
+                    field: "host.spool.dropped_height_range",
+                });
+            }
+        }
+        if let Some(state) = &spool.shutdown_state {
+            if !crate::protocol::VALID_SHUTDOWN_STATES.contains(&state.as_str()) {
+                return Err(WireError::ValueOutOfRange {
+                    field: "host.spool.shutdown_state",
+                });
+            }
+        }
+        if let Some(at) = spool.shutdown_started_at {
+            check_timestamp("host.spool.shutdown_started_at", at)?;
+        }
+        if let Some(at) = spool.shutdown_deadline_at {
+            check_timestamp("host.spool.shutdown_deadline_at", at)?;
+        }
+        if let Some(at) = spool.shutdown_finished_at {
+            check_timestamp("host.spool.shutdown_finished_at", at)?;
+        }
+        if let Some((from, to)) = spool.shutdown_unresolved_range {
+            check_i64_range("host.spool.shutdown_unresolved_range", from)?;
+            check_i64_range("host.spool.shutdown_unresolved_range", to)?;
+            if from > to {
+                return Err(WireError::ValueOutOfRange {
+                    field: "host.spool.shutdown_unresolved_range",
                 });
             }
         }
@@ -653,11 +791,15 @@ fn validate_peer_snapshot(
     Ok(())
 }
 
-fn check_timestamp(field: &'static str, value: Rfc3339) -> Result<(), WireError> {
-    let seconds = value.as_datetime().unix_timestamp();
-    if !(crate::protocol::MIN_TIMESTAMP_UNIX_SECONDS..=crate::protocol::MAX_TIMESTAMP_UNIX_SECONDS)
-        .contains(&seconds)
-    {
+fn check_i64_range(field: &'static str, value: u64) -> Result<(), WireError> {
+    if value > i64::MAX as u64 {
+        return Err(WireError::ValueOutOfRange { field });
+    }
+    Ok(())
+}
+
+fn check_block_height(field: &'static str, value: u64) -> Result<(), WireError> {
+    if value > crate::protocol::MAX_BLOCK_HEIGHT {
         return Err(WireError::ValueOutOfRange { field });
     }
     Ok(())
@@ -1115,5 +1257,230 @@ mod tests {
             "\"recovered_after_stale\""
         );
         assert!(serde_json::from_str::<BootTransition>("\"jumping\"").is_err());
+    }
+
+    #[test]
+    fn block_and_gap_heights_reject_i64_max() {
+        let mut block_report: AgentReport = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/report_v1_canonical.json"
+        )))
+        .unwrap();
+        block_report.block_summaries[0].block_number = i64::MAX as u64;
+        assert_eq!(
+            block_report.validate(),
+            Err(WireError::ValueOutOfRange {
+                field: "block.block_number"
+            })
+        );
+
+        let mut gap_report = minimal_report();
+        gap_report.history_gaps.push(crate::gap::HistoryGap {
+            node_id: gap_report.inventory.nodes[0].node_id,
+            kind: crate::gap::GapKind::UnrecoverableBackfill,
+            from_height: (i64::MAX - 1) as u64,
+            to_height: i64::MAX as u64,
+            reason: "edge".into(),
+            recorded_at: gap_report.generated_at,
+        });
+        assert_eq!(
+            gap_report.validate(),
+            Err(WireError::ValueOutOfRange {
+                field: "history_gap.height"
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_shutdown_state_and_duplicate_mounts_namespaces_methods() {
+        let mut report = minimal_report();
+        report.host.spool.latest = Some(crate::observation::SpoolDiagnostics {
+            queued_bytes: 0,
+            queued_reports: 0,
+            oldest_queued_age_ms: 0,
+            dropped_reports: 0,
+            dropped_samples: 0,
+            in_flight: None,
+            last_delivery_error: None,
+            last_delivery_at: None,
+            capacity_bytes: None,
+            max_age_seconds: None,
+            dropped_sequence_range: None,
+            dropped_time_range: None,
+            dropped_height_range: None,
+            pending_history_gaps: None,
+            report_too_large: None,
+            store_fatal: None,
+            store_error: None,
+            shutdown_state: Some("bogus_state".into()),
+            shutdown_started_at: None,
+            shutdown_deadline_at: None,
+            shutdown_finished_at: None,
+            shutdown_unresolved_range: None,
+            shutdown_last_error: None,
+            shutdown_forced: None,
+            shutdown_report_id: None,
+        });
+        assert_eq!(
+            report.validate(),
+            Err(WireError::ValueOutOfRange {
+                field: "host.spool.shutdown_state"
+            })
+        );
+
+        let mut report = minimal_report();
+        let mount = crate::observation::MountUsage {
+            mount_path: "/".into(),
+            total_bytes: 100,
+            used_bytes: 10,
+        };
+        report.host.disk.latest.as_mut().unwrap().mounts = vec![mount.clone(), mount];
+        assert_eq!(
+            report.validate(),
+            Err(WireError::ValueOutOfRange {
+                field: "disk.mounts[].mount_path"
+            })
+        );
+
+        let mut report = minimal_report();
+        let ns = report.nodes[0]
+            .chain
+            .rpc
+            .latest
+            .as_ref()
+            .unwrap()
+            .namespaces[0]
+            .clone();
+        report.nodes[0]
+            .chain
+            .rpc
+            .latest
+            .as_mut()
+            .unwrap()
+            .namespaces
+            .push(ns);
+        assert_eq!(
+            report.validate(),
+            Err(WireError::ValueOutOfRange {
+                field: "rpc.namespaces"
+            })
+        );
+
+        let mut report = minimal_report();
+        let method = report.nodes[0].chain.rpc.latest.as_ref().unwrap().methods[0].clone();
+        report.nodes[0]
+            .chain
+            .rpc
+            .latest
+            .as_mut()
+            .unwrap()
+            .methods
+            .push(method);
+        assert_eq!(
+            report.validate(),
+            Err(WireError::ValueOutOfRange {
+                field: "rpc.methods"
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_u64_above_i64_max_and_out_of_contract_component_timestamps() {
+        let over_i64 = i64::MAX as u64 + 1;
+
+        let mut report = minimal_report();
+        report.agent_epoch = over_i64;
+        assert_eq!(
+            report.validate(),
+            Err(WireError::ValueOutOfRange {
+                field: "agent_epoch"
+            })
+        );
+
+        let mut report = minimal_report();
+        report.report_sequence = over_i64;
+        assert_eq!(
+            report.validate(),
+            Err(WireError::ValueOutOfRange {
+                field: "report_sequence"
+            })
+        );
+
+        let mut report = minimal_report();
+        report.inventory.revision = over_i64;
+        assert_eq!(
+            report.validate(),
+            Err(WireError::ValueOutOfRange {
+                field: "inventory.revision"
+            })
+        );
+
+        let mut report = minimal_report();
+        report.host.cpu_percent.state_revision = over_i64;
+        assert_eq!(
+            report.validate(),
+            Err(WireError::ValueOutOfRange {
+                field: "component.state_revision"
+            })
+        );
+
+        let mut report = minimal_report();
+        report.host.memory.latest.as_mut().unwrap().total_bytes = over_i64;
+        assert_eq!(
+            report.validate(),
+            Err(WireError::ValueOutOfRange {
+                field: "host.memory.total_bytes"
+            })
+        );
+
+        let mut report = minimal_report();
+        report.nodes[0]
+            .chain
+            .sync
+            .latest
+            .as_mut()
+            .unwrap()
+            .highest_block = i64::MAX as u64;
+        assert_eq!(
+            report.validate(),
+            Err(WireError::ValueOutOfRange {
+                field: "sync.highest_block"
+            })
+        );
+
+        let mut report = minimal_report();
+        let extreme: Rfc3339 = "9999-12-31T23:59:59Z".parse().unwrap();
+        report.host.cpu_percent.attempted_at = Some(extreme);
+        assert_eq!(
+            report.validate(),
+            Err(WireError::ValueOutOfRange {
+                field: "component.attempted_at"
+            })
+        );
+
+        let mut report = minimal_report();
+        report.host.cpu_percent.latest_observed_at = Some(extreme);
+        assert_eq!(
+            report.validate(),
+            Err(WireError::ValueOutOfRange {
+                field: "component.latest_observed_at"
+            })
+        );
+
+        let mut report = minimal_report();
+        report.history_gaps.push(crate::gap::HistoryGap {
+            node_id: report.inventory.nodes[0].node_id,
+            kind: crate::gap::GapKind::SpoolOverflow,
+            from_height: 1,
+            to_height: 2,
+            reason: "out of range stamp".into(),
+            recorded_at: extreme,
+        });
+        assert_eq!(
+            report.validate(),
+            Err(WireError::ValueOutOfRange {
+                field: "history_gap.recorded_at"
+            })
+        );
     }
 }

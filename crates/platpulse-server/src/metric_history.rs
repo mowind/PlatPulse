@@ -984,7 +984,9 @@ fn windows_abut(left: &JudgedPoint<'_>, right: &JudgedPoint<'_>) -> bool {
         return true;
     };
     match (parse_rfc3339(start), parse_rfc3339(next)) {
-        (Some(start), Some(next)) => next == start + time::Duration::seconds(left.window_seconds),
+        (Some(start), Some(next)) => {
+            start.checked_add(time::Duration::seconds(left.window_seconds)) == Some(next)
+        }
         _ => true,
     }
 }
@@ -1754,7 +1756,9 @@ async fn store_sample(
 /// is what says "the evidence for this instant is no longer held" (issue #213).
 pub fn counted_evidence_floor(observed_at: &str) -> Option<String> {
     let parsed = parse_rfc3339(observed_at)?;
-    Some(format_rfc3339(parsed + time::Duration::seconds(1)))
+    Some(format_rfc3339(
+        parsed.checked_add(time::Duration::seconds(1))?,
+    ))
 }
 
 /// Move one series' evidence floor forward, never back.
@@ -1964,7 +1968,10 @@ async fn recompute_aggregates(
         let Some(start) = parse_rfc3339(&bucket_start) else {
             continue;
         };
-        let bucket_end = format_rfc3339(start + time::Duration::seconds(grain_seconds));
+        let Some(end) = start.checked_add(time::Duration::seconds(grain_seconds)) else {
+            continue;
+        };
+        let bucket_end = format_rfc3339(end);
         let stored = scope
             .bind_series(sqlx::query_as::<_, (i64,)>(&state_sql))
             .bind(grain_seconds)
@@ -5849,5 +5856,58 @@ mod tests {
             !plan.contains("TEMP B-TREE"),
             "the mount read must not sort the paths it bounds: {plan}"
         );
+    }
+
+    #[tokio::test]
+    async fn calendar_boundary_timestamps_do_not_panic_in_metric_history() {
+        assert_eq!(counted_evidence_floor("9999-12-31T23:59:59Z"), None);
+
+        let (_dir, database) = crate::test_support::test_database().await;
+        let pool = database.pool();
+        let now = "2026-08-12T10:00:00Z";
+        sqlx::query("INSERT INTO agents (agent_id, agent_epoch, created_at, updated_at) VALUES ('mh-agent', 1, $1, $2)")
+            .bind(now).bind(now).execute(pool).await.unwrap();
+        sqlx::query("INSERT INTO networks (network_key, display_name, genesis_hash, chain_id, p2p_network_id, address_hrp, created_at, updated_at) VALUES ('mh-net', 'MH', '0xgenesis', 1, 1, 'lat', $1, $2)")
+            .bind(now).bind(now).execute(pool).await.unwrap();
+        sqlx::query("INSERT INTO nodes (node_id, agent_id, network_key, rpc_endpoint, lifecycle, visibility, inventory_revision, first_seen_at, updated_at) VALUES ('mh-node', 'mh-agent', 'mh-net', 'ws://127.0.0.1:1', 'active', 'private', 1, $1, $2)")
+            .bind(now).bind(now).execute(pool).await.unwrap();
+
+        let edge: platpulse_core::Rfc3339 = "9999-12-31T23:59:59Z".parse().unwrap();
+        let window = RawWindow {
+            cutoff: "1970-01-01T00:00:00Z".to_owned(),
+        };
+        let gate = crate::capacity::HistoryGate::Record;
+
+        let mut tx = crate::database::begin(pool).await.unwrap();
+        record(
+            &mut tx,
+            &gate,
+            &window,
+            MetricDelivery {
+                scope: SeriesScope::node("mh-node", "process_cpu_percent"),
+                identity: edge,
+                timeline: edge,
+                received_at: now,
+                value: 10.0,
+            },
+        )
+        .await
+        .unwrap();
+        // Second delivery with different value triggers recompute_aggregates on the 9999-12-31 bucket.
+        record(
+            &mut tx,
+            &gate,
+            &window,
+            MetricDelivery {
+                scope: SeriesScope::node("mh-node", "process_cpu_percent"),
+                identity: edge,
+                timeline: edge,
+                received_at: now,
+                value: 20.0,
+            },
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
     }
 }

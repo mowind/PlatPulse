@@ -74,7 +74,7 @@ async fn unsettled_stretches(
         if last >= to_height {
             return Ok(stretches);
         }
-        next = next.max(last + 1);
+        next = next.max(last.saturating_add(1));
     }
     if next <= to_height {
         stretches.push((next, to_height));
@@ -89,15 +89,46 @@ async fn open_coverage_gap(
     to_height: u64,
     created_at: &str,
 ) -> Result<(), sqlx::Error> {
-    let overlap = sqlx::query_as::<_, (i64, i64, i64)>(
-        "SELECT coverage_id, first_height, last_height FROM block_coverage_intervals WHERE node_id=$1 AND status='open_recoverable_gap' AND first_height <= $2 AND last_height >= $3 ORDER BY first_height LIMIT 1",
+    let lower_bound = from_height.saturating_sub(1) as i64;
+    let upper_bound = (to_height as i64).saturating_add(1);
+    let overlaps = sqlx::query_as::<_, (i64, i64, i64, String)>(
+        "SELECT coverage_id, first_height, last_height, created_at FROM block_coverage_intervals WHERE node_id=$1 AND status='open_recoverable_gap' AND first_height <= $2 AND last_height >= $3 ORDER BY first_height, coverage_id",
     )
-    .bind(node_id).bind(to_height as i64).bind(from_height as i64)
-    .fetch_optional(&mut **tx).await?;
-    if let Some((coverage_id, _first, _last)) = overlap {
-        sqlx::query("UPDATE block_coverage_intervals SET first_height=CASE WHEN first_height <= $1 THEN first_height ELSE $1 END, last_height=CASE WHEN last_height >= $2 THEN last_height ELSE $2 END, updated_at=$3 WHERE coverage_id=$4")
-            .bind(from_height as i64).bind(to_height as i64).bind(created_at).bind(coverage_id)
-            .execute(&mut **tx).await?;
+    .bind(node_id)
+    .bind(upper_bound)
+    .bind(lower_bound)
+    .fetch_all(&mut **tx)
+    .await?;
+    if let Some(((keep_id, keep_first, keep_last, keep_created), rest)) = overlaps.split_first() {
+        let mut merged_first = (from_height as i64).min(*keep_first);
+        let mut merged_last = (to_height as i64).max(*keep_last);
+        let mut merged_created = keep_created.as_str();
+        for (_, first, last, existing_created) in rest {
+            merged_first = merged_first.min(*first);
+            merged_last = merged_last.max(*last);
+            if existing_created.as_str() < merged_created {
+                merged_created = existing_created.as_str();
+            }
+        }
+        sqlx::query("UPDATE block_coverage_intervals SET first_height=$1, last_height=$2, created_at=$3, updated_at=$4 WHERE coverage_id=$5")
+            .bind(merged_first)
+            .bind(merged_last)
+            .bind(merged_created)
+            .bind(created_at)
+            .bind(*keep_id)
+            .execute(&mut **tx)
+            .await?;
+        for chunk in rest.chunks(128) {
+            let sql = crate::database::number_placeholders(&format!(
+                "DELETE FROM block_coverage_intervals WHERE coverage_id IN ({})",
+                crate::database::placeholder_list(chunk.len())
+            ));
+            let mut statement = sqlx::query(&sql);
+            for (coverage_id, _, _, _) in chunk {
+                statement = statement.bind(*coverage_id);
+            }
+            statement.execute(&mut **tx).await?;
+        }
     } else {
         sqlx::query("INSERT INTO block_coverage_intervals (node_id, first_height, last_height, status, created_at, updated_at) VALUES ($1, $2, $3, 'open_recoverable_gap', $4, $5)")
             .bind(node_id).bind(from_height as i64).bind(to_height as i64).bind(created_at).bind(created_at)
@@ -129,13 +160,16 @@ async fn mark_covered_height(
         .await?,
         None => None,
     };
-    let above = sqlx::query_as::<_, (i64, i64)>(
-        "SELECT coverage_id, last_height FROM block_coverage_intervals WHERE node_id=$1 AND status='covered' AND first_height=$2 ORDER BY coverage_id LIMIT 1",
-    )
-    .bind(node_id)
-    .bind(height as i64 + 1)
-    .fetch_optional(&mut **tx)
-    .await?;
+    let above = match height.checked_add(1).and_then(|next| i64::try_from(next).ok()) {
+        Some(next) => sqlx::query_as::<_, (i64, i64)>(
+            "SELECT coverage_id, last_height FROM block_coverage_intervals WHERE node_id=$1 AND status='covered' AND first_height=$2 ORDER BY coverage_id LIMIT 1",
+        )
+        .bind(node_id)
+        .bind(next)
+        .fetch_optional(&mut **tx)
+        .await?,
+        None => None,
+    };
     // A neighbour the coverage compaction merged away concurrently updates no
     // row; the height is then recorded on its own row, which the next
     // compaction merges, so a covered height is never lost.
@@ -183,14 +217,20 @@ async fn insert_covered_interval(
     Ok(())
 }
 
-/// The open recoverable gap that contains `height`, if any.
-async fn open_gap_containing(
+/// All open recoverable gaps that contain `height`.
+async fn open_gaps_containing(
     tx: &mut Transaction<'_, Any>,
     node_id: &str,
     height: u64,
-) -> Result<Option<i64>, sqlx::Error> {
-    sqlx::query_scalar("SELECT coverage_id FROM block_coverage_intervals WHERE node_id=$1 AND status='open_recoverable_gap' AND first_height <= $2 AND last_height >= $3 LIMIT 1")
-        .bind(node_id).bind(height as i64).bind(height as i64).fetch_optional(&mut **tx).await
+) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT coverage_id FROM block_coverage_intervals WHERE node_id=$1 AND status='open_recoverable_gap' AND first_height <= $2 AND last_height >= $3 ORDER BY coverage_id",
+    )
+    .bind(node_id)
+    .bind(height as i64)
+    .bind(height as i64)
+    .fetch_all(&mut **tx)
+    .await
 }
 
 /// Whether the Server admits one GapBackfill sample (issue #281).
@@ -222,7 +262,19 @@ async fn backfill_admitted(
     node_id: &str,
     height: u64,
 ) -> Result<bool, sqlx::Error> {
-    if open_gap_containing(tx, node_id, height).await?.is_some() {
+    let height_i64 = height as i64;
+    let settled: i64 = sqlx::query_scalar(
+        "SELECT CASE WHEN EXISTS (SELECT 1 FROM block_coverage_intervals WHERE node_id=$1 AND status IN ('covered', 'permanent_gap') AND first_height <= $2 AND last_height >= $3) THEN 1 ELSE 0 END",
+    )
+    .bind(node_id)
+    .bind(height_i64)
+    .bind(height_i64)
+    .fetch_one(&mut **tx)
+    .await?;
+    if settled == 1 {
+        return Ok(false);
+    }
+    if !open_gaps_containing(tx, node_id, height).await?.is_empty() {
         return Ok(true);
     }
     let high_water_mark: Option<i64> = sqlx::query_scalar(
