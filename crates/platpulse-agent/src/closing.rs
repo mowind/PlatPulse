@@ -120,20 +120,21 @@ async fn store_closing<A: RpcAdapter>(
     }
     report.boot_transition = BootTransition::Closing;
     report.previous_boot_id = None;
-    report.block_summaries = crate::block::load_block_summaries(store).await?;
     let monitored_nodes = report
         .inventory
         .nodes
         .iter()
         .map(|node| node.node_id)
         .collect::<Vec<_>>();
+    report.block_summaries = crate::block::load_block_summaries(store, &monitored_nodes).await?;
     report.history_gaps = crate::block::load_history_gaps(store, &monitored_nodes).await?;
-    crate::collector::add_sample_capabilities(&mut report);
     report.host.spool = spool(store, note, report.generated_at).await?;
-    report
-        .validate()
-        .map_err(crate::collector::report_validation_error)?;
-    let body = crate::collector::report_body_bytes(&report, validated.server_managed_inventory)?;
+    let body = crate::collector::serialize_bounded_report(
+        store,
+        &mut report,
+        validated.server_managed_inventory,
+    )
+    .await?;
     crate::reporting::persist_closing_report(store, &body, boot).await?;
     Ok(StoredClosing {
         report_id: report.report_id,
@@ -402,6 +403,56 @@ mod tests {
             report.host.clock_skew.latest,
             last_good.host.clock_skew.latest
         );
+        store.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_restated_closing_succeeds_when_a_removed_node_has_pending_block_summaries() {
+        use platpulse_core::block::{BlockProductionAttribution, BlockSource, BlockSummary};
+
+        let dir = tempfile::tempdir().unwrap();
+        let last_good = last_good();
+        let (config, mut store, boot) = enrolled(dir.path(), Some(1), Some(&last_good)).await;
+        let removed_node_id: platpulse_core::NodeId =
+            "0195f2a1-0099-4099-8099-000000000099".parse().unwrap();
+        let hash = |byte: char| {
+            format!("0x{}", byte.to_string().repeat(64))
+                .parse()
+                .unwrap()
+        };
+        let orphan = BlockSummary {
+            node_id: removed_node_id,
+            network_identity: last_good.nodes[0]
+                .chain
+                .network_identity
+                .latest
+                .clone()
+                .unwrap(),
+            block_number: 7,
+            block_hash: hash('c'),
+            parent_hash: hash('d'),
+            block_timestamp_ms: 1_000,
+            observed_at: last_good.generated_at,
+            transaction_count: 2,
+            block_interval_ms: None,
+            source: BlockSource::Subscription,
+            attribution: BlockProductionAttribution::unknown_attribution(
+                format!("0x{}", "a".repeat(40)).parse().unwrap(),
+                "test attribution",
+            ),
+        };
+        crate::block::persist_block_summary(&mut store, &orphan, "2026-08-12T09:00:00Z")
+            .await
+            .unwrap();
+
+        let closing = store_restated_closing(&mut store, &config, &boot, note())
+            .await
+            .unwrap();
+
+        let body = stored_body(&mut store, &closing).await;
+        let report: AgentReport = serde_json::from_slice(&body).unwrap();
+        assert!(report.block_summaries.is_empty());
+        assert_eq!(report.validate(), Ok(()));
         store.close().await.unwrap();
     }
 }

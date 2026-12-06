@@ -785,6 +785,8 @@ struct PlannedSpoolDrop {
     row: SpoolReportRow,
     sample_count: u64,
     height_range: Option<(u64, u64)>,
+    block_summaries: Vec<platpulse_core::block::BlockSummary>,
+    history_gaps: Vec<platpulse_core::gap::HistoryGap>,
 }
 
 /// What one cleanup pass decided: the Reports it drops, or one corrupt Report it
@@ -792,6 +794,50 @@ struct PlannedSpoolDrop {
 struct SpoolCleanupPlan {
     drops: Vec<PlannedSpoolDrop>,
     defect: Option<(SpoolReportRow, String)>,
+}
+
+async fn current_protected_report_id(
+    connection: &mut sqlx::SqliteConnection,
+) -> Result<Option<String>, sqlx::Error> {
+    if let Some(id) = sqlx::query_scalar::<_, String>(
+        "SELECT r.report_id FROM reports r JOIN agent_state s ON s.singleton = 1 AND s.agent_id IS NOT NULL AND s.agent_epoch = r.agent_epoch AND s.boot_id = r.boot_id AND s.report_sequence = r.report_sequence ORDER BY r.created_at DESC, r.report_id DESC LIMIT 1",
+    )
+    .fetch_optional(&mut *connection)
+    .await?
+    {
+        return Ok(Some(id));
+    }
+    sqlx::query_scalar(
+        "SELECT report_id FROM reports ORDER BY agent_epoch DESC, report_sequence DESC, created_at DESC, report_id DESC LIMIT 1",
+    )
+    .fetch_optional(connection)
+    .await
+}
+
+fn is_report_expired(generated_at: &str, cutoff: Option<&time::OffsetDateTime>) -> bool {
+    cutoff.is_some_and(|cutoff| {
+        time::OffsetDateTime::parse(generated_at, &time::format_description::well_known::Rfc3339)
+            .map(|value| value < *cutoff)
+            .unwrap_or(false)
+    })
+}
+
+fn merge_min<T: Ord>(existing: Option<T>, incoming: Option<T>) -> Option<T> {
+    match (existing, incoming) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+fn merge_max<T: Ord>(existing: Option<T>, incoming: Option<T>) -> Option<T> {
+    match (existing, incoming) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
 }
 
 /// Apply a bounded, transactional spool policy. In-flight and newest complete
@@ -821,13 +867,26 @@ pub async fn enforce_spool_policy(
         return Ok(SpoolCleanupSummary::default());
     }
 
+    let max_bytes = policy.max_bytes.min(i64::MAX as u64) as i64;
     #[cfg(test)]
     let body_reads = store.spool_body_read_probe();
     let mut tx = store.write().await?;
     let mut defect: Option<String> = None;
     let transaction_result: Result<SpoolCleanupSummary, ReportStoreError> = async {
+        let mut live_bytes: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(SUM(CASE WHEN body_bytes > 0 THEN body_bytes ELSE 0 END), 0) FROM reports",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        let live_current_report_id = current_protected_report_id(&mut tx).await?;
         let mut summary = SpoolCleanupSummary::default();
         for planned in plan.drops {
+            if live_current_report_id.as_deref() == Some(planned.row.report_id.as_str()) {
+                continue;
+            }
+            if live_bytes <= max_bytes && !is_report_expired(&planned.row.generated_at, cutoff.as_ref()) {
+                continue;
+            }
             // Re-read under the permit and compare against the snapshot that was
             // validated outside it. Nothing here hashes or parses a body: the
             // bytes were already proven intact, and this only proves they are
@@ -861,6 +920,28 @@ pub async fn enforce_spool_policy(
             if deleted.rows_affected() == 0 {
                 continue;
             }
+            live_bytes = live_bytes.saturating_sub(planned.row.body_bytes.max(0));
+            for sample in &planned.block_summaries {
+                sqlx::query(
+                    "DELETE FROM block_summaries WHERE node_id = ? AND block_number = ? AND block_hash = ?",
+                )
+                .bind(sample.node_id.to_string())
+                .bind(sample.block_number as i64)
+                .bind(sample.block_hash.to_string())
+                .execute(&mut *tx)
+                .await?;
+            }
+            for gap in &planned.history_gaps {
+                sqlx::query(
+                    "DELETE FROM history_gaps WHERE node_id = ? AND from_height = ? AND to_height = ? AND kind = ?",
+                )
+                .bind(gap.node_id.to_string())
+                .bind(gap.from_height as i64)
+                .bind(gap.to_height as i64)
+                .bind(crate::block::gap_kind_name(gap.kind))
+                .execute(&mut *tx)
+                .await?;
+            }
             let sequence = planned.row.report_sequence as u64;
             let generated_at = planned.row.generated_at;
             summary.dropped_reports += 1;
@@ -885,15 +966,61 @@ pub async fn enforce_spool_policy(
                 );
             }
         }
-        sqlx::query("UPDATE spool_state SET dropped_reports=dropped_reports+?, dropped_samples=dropped_samples+?, dropped_sequence_from=COALESCE(MIN(dropped_sequence_from, ?), ?), dropped_sequence_to=MAX(COALESCE(dropped_sequence_to, ?), ?), dropped_time_from=COALESCE(MIN(dropped_time_from, ?), ?), dropped_time_to=MAX(COALESCE(dropped_time_to, ?), ?), dropped_height_from=COALESCE(MIN(dropped_height_from, ?), ?), dropped_height_to=MAX(COALESCE(dropped_height_to, ?), ?), pending_history_gaps=pending_history_gaps+?, updated_at=? WHERE singleton=1")
-        .bind(summary.dropped_reports as i64).bind(summary.dropped_samples as i64)
-        .bind(summary.sequence_range.map(|v| v.0 as i64)).bind(summary.sequence_range.map(|v| v.0 as i64))
-        .bind(summary.sequence_range.map(|v| v.1 as i64)).bind(summary.sequence_range.map(|v| v.1 as i64))
-        .bind(summary.time_range.as_ref().map(|v| v.0.as_str())).bind(summary.time_range.as_ref().map(|v| v.0.as_str()))
-        .bind(summary.time_range.as_ref().map(|v| v.1.as_str())).bind(summary.time_range.as_ref().map(|v| v.1.as_str()))
-        .bind(summary.height_range.map(|v| v.0 as i64)).bind(summary.height_range.map(|v| v.0 as i64))
-        .bind(summary.height_range.map(|v| v.1 as i64)).bind(summary.height_range.map(|v| v.1 as i64))
-        .bind(summary.pending_history_gaps as i64).bind(now).execute(&mut *tx).await?;
+        if summary.dropped_reports > 0 {
+            #[derive(sqlx::FromRow)]
+            struct SpoolLossRangesRow {
+                dropped_sequence_from: Option<i64>,
+                dropped_sequence_to: Option<i64>,
+                dropped_time_from: Option<String>,
+                dropped_time_to: Option<String>,
+                dropped_height_from: Option<i64>,
+                dropped_height_to: Option<i64>,
+            }
+            let existing: SpoolLossRangesRow = sqlx::query_as(
+                "SELECT dropped_sequence_from, dropped_sequence_to, dropped_time_from, dropped_time_to, dropped_height_from, dropped_height_to FROM spool_state WHERE singleton = 1",
+            )
+            .fetch_one(&mut *tx)
+            .await?;
+            let dropped_sequence_from = merge_min(
+                existing.dropped_sequence_from,
+                summary.sequence_range.map(|v| v.0 as i64),
+            );
+            let dropped_sequence_to = merge_max(
+                existing.dropped_sequence_to,
+                summary.sequence_range.map(|v| v.1 as i64),
+            );
+            let dropped_time_from = merge_min(
+                existing.dropped_time_from,
+                summary.time_range.as_ref().map(|v| v.0.clone()),
+            );
+            let dropped_time_to = merge_max(
+                existing.dropped_time_to,
+                summary.time_range.as_ref().map(|v| v.1.clone()),
+            );
+            let dropped_height_from = merge_min(
+                existing.dropped_height_from,
+                summary.height_range.map(|v| v.0 as i64),
+            );
+            let dropped_height_to = merge_max(
+                existing.dropped_height_to,
+                summary.height_range.map(|v| v.1 as i64),
+            );
+            sqlx::query(
+                "UPDATE spool_state SET dropped_reports=dropped_reports+?, dropped_samples=dropped_samples+?, dropped_sequence_from=?, dropped_sequence_to=?, dropped_time_from=?, dropped_time_to=?, dropped_height_from=?, dropped_height_to=?, pending_history_gaps=pending_history_gaps+?, updated_at=? WHERE singleton=1",
+            )
+            .bind(summary.dropped_reports as i64)
+            .bind(summary.dropped_samples as i64)
+            .bind(dropped_sequence_from)
+            .bind(dropped_sequence_to)
+            .bind(dropped_time_from)
+            .bind(dropped_time_to)
+            .bind(dropped_height_from)
+            .bind(dropped_height_to)
+            .bind(summary.pending_history_gaps as i64)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        }
         Ok(summary)
     }
     .await;
@@ -927,54 +1054,83 @@ async fn plan_spool_cleanup(
     policy: &SpoolPolicy,
     cutoff: Option<time::OffsetDateTime>,
 ) -> Result<SpoolCleanupPlan, ReportStoreError> {
+    #[derive(sqlx::FromRow)]
+    struct SpoolCleanupCandidate {
+        report_id: String,
+        agent_epoch: i64,
+        boot_id: String,
+        report_sequence: i64,
+        created_at: String,
+        generated_at: String,
+        body_bytes: i64,
+        in_flight: i64,
+    }
     #[cfg(test)]
     let body_reads = store.spool_body_read_probe();
-    let rows: Vec<(String, i64, String, i64, i64)> = sqlx::query_as(
-        "SELECT report_id, report_sequence, generated_at, body_bytes, in_flight FROM reports ORDER BY created_at, report_id",
+    let mut rows: Vec<SpoolCleanupCandidate> = sqlx::query_as(
+        "SELECT report_id, agent_epoch, boot_id, report_sequence, created_at, generated_at, body_bytes, in_flight FROM reports",
     )
     .fetch_all(store.connection())
     .await?;
+    let mut boot_min_created: std::collections::HashMap<(i64, String), String> =
+        std::collections::HashMap::new();
+    for candidate in &rows {
+        boot_min_created
+            .entry((candidate.agent_epoch, candidate.boot_id.clone()))
+            .and_modify(|earliest| {
+                if candidate.created_at < *earliest {
+                    *earliest = candidate.created_at.clone();
+                }
+            })
+            .or_insert_with(|| candidate.created_at.clone());
+    }
+    rows.sort_by(|left, right| {
+        let left_boot_time = boot_min_created
+            .get(&(left.agent_epoch, left.boot_id.clone()))
+            .map(String::as_str)
+            .unwrap_or(left.created_at.as_str());
+        let right_boot_time = boot_min_created
+            .get(&(right.agent_epoch, right.boot_id.clone()))
+            .map(String::as_str)
+            .unwrap_or(right.created_at.as_str());
+        (
+            left.agent_epoch,
+            left_boot_time,
+            &left.boot_id,
+            left.report_sequence,
+            &left.report_id,
+        )
+            .cmp(&(
+                right.agent_epoch,
+                right_boot_time,
+                &right.boot_id,
+                right.report_sequence,
+                &right.report_id,
+            ))
+    });
     let total: i64 = rows
         .iter()
-        .map(|(_, _, _, body_bytes, _)| (*body_bytes).max(0))
+        .map(|candidate| candidate.body_bytes.max(0))
         .sum();
-    let current_report_id: Option<String> = sqlx::query_scalar(
-        "SELECT r.report_id FROM reports r JOIN agent_state s ON s.singleton = 1 AND s.agent_id IS NOT NULL AND s.agent_epoch = r.agent_epoch AND s.boot_id = r.boot_id AND s.report_sequence = r.report_sequence ORDER BY r.created_at DESC, r.report_id DESC LIMIT 1",
-    )
-    .fetch_optional(store.connection())
-    .await?
-    .or(
-        sqlx::query_scalar(
-            "SELECT report_id FROM reports ORDER BY agent_epoch DESC, report_sequence DESC, created_at DESC, report_id DESC LIMIT 1",
-        )
-        .fetch_optional(store.connection())
-        .await?,
-    );
+    let current_report_id = current_protected_report_id(store.connection()).await?;
     let mut plan = SpoolCleanupPlan {
         drops: Vec::new(),
         defect: None,
     };
     let mut bytes = total;
     let max_bytes = policy.max_bytes.min(i64::MAX as u64) as i64;
-    for (report_id, _sequence, generated_at, body_bytes, in_flight) in rows {
-        if bytes <= max_bytes
-            && cutoff.as_ref().is_none_or(|cutoff| {
-                time::OffsetDateTime::parse(
-                    &generated_at,
-                    &time::format_description::well_known::Rfc3339,
-                )
-                .map(|value| value >= *cutoff)
-                .unwrap_or(true)
-            })
-        {
+    for candidate in rows {
+        if bytes <= max_bytes && !is_report_expired(&candidate.generated_at, cutoff.as_ref()) {
             continue;
         }
-        if in_flight == 1 || current_report_id.as_deref() == Some(report_id.as_str()) {
+        if candidate.in_flight == 1
+            || current_report_id.as_deref() == Some(candidate.report_id.as_str())
+        {
             continue;
         }
         let row: Option<SpoolReportRow> =
             sqlx::query_as(&format!("{SPOOL_REPORT_PROJECTION} WHERE report_id = ?"))
-                .bind(&report_id)
+                .bind(&candidate.report_id)
                 .fetch_optional(store.connection())
                 .await?;
         let Some(row) = row else {
@@ -989,21 +1145,17 @@ async fn plan_spool_cleanup(
             plan.defect = Some((row, reason));
             return Ok(plan);
         }
-        let (sample_count, height_range) = spool_report_loss_shape(&row.body)?;
-        bytes -= body_bytes.max(0);
-        plan.drops.push(PlannedSpoolDrop {
-            row,
-            sample_count,
-            height_range,
-        });
+        bytes -= candidate.body_bytes.max(0);
+        plan.drops.push(planned_spool_drop(row)?);
     }
     Ok(plan)
 }
 
-/// What one dropped Report contributes to the bounded loss diagnostics: how many
-/// samples it carried and the height range those samples covered.
-fn spool_report_loss_shape(body: &[u8]) -> Result<(u64, Option<(u64, u64)>), ReportStoreError> {
-    let report = NewReport::from_body(body.to_vec())?;
+/// Build one validated drop plan from a queued Report: how many samples it
+/// carried, the height range those samples covered, and the decoded samples so
+/// eviction can retire them cleanly.
+fn planned_spool_drop(row: SpoolReportRow) -> Result<PlannedSpoolDrop, ReportStoreError> {
+    let report = NewReport::from_body(row.body.clone())?;
     let mut sample_count = 0u64;
     let mut height_range: Option<(u64, u64)> = None;
     for sample in report.block_summaries() {
@@ -1022,7 +1174,14 @@ fn spool_report_loss_shape(body: &[u8]) -> Result<(u64, Option<(u64, u64)>), Rep
             }),
         );
     }
-    Ok((sample_count, height_range))
+    let (block_summaries, history_gaps) = report.into_samples();
+    Ok(PlannedSpoolDrop {
+        row,
+        sample_count,
+        height_range,
+        block_summaries,
+        history_gaps,
+    })
 }
 
 fn validate_spool_report(row: &SpoolReportRow) -> Option<String> {
@@ -1112,7 +1271,10 @@ pub(crate) async fn commit_store_fatal(
     Ok(())
 }
 
-async fn mark_report_too_large(store: &mut AgentStore, now: &str) -> Result<(), ReportStoreError> {
+pub(crate) async fn mark_report_too_large(
+    store: &mut AgentStore,
+    now: &str,
+) -> Result<(), ReportStoreError> {
     let mut tx = store.write().await?;
     sqlx::query("UPDATE spool_state SET report_too_large=1, store_error='minimum complete current report exceeds protocol limit', updated_at=? WHERE singleton=1")
         .bind(now).execute(&mut *tx).await?;
@@ -3308,6 +3470,242 @@ mod delivery_tests {
                 .contains("inventory_revision_conflict")
         );
         store.close().await.unwrap();
+    }
+
+    fn report_body_with_samples(
+        sequence: u64,
+        generated_at: &str,
+        blocks: &[platpulse_core::block::BlockSummary],
+        gaps: &[platpulse_core::gap::HistoryGap],
+    ) -> Vec<u8> {
+        let mut report: serde_json::Value = serde_json::from_str(REPORT_V1_MINIMAL).unwrap();
+        report["report_id"] = serde_json::Value::String(report_id(sequence));
+        report["report_sequence"] = serde_json::json!(sequence);
+        report["generated_at"] = serde_json::Value::String(generated_at.to_owned());
+        report["block_summaries"] = serde_json::json!(blocks);
+        report["history_gaps"] = serde_json::json!(gaps);
+        if !blocks.is_empty() {
+            report["agent_capabilities"] = serde_json::json!(["block_summary"]);
+        }
+        serde_json::to_vec(&report).unwrap()
+    }
+
+    fn sample_block(height: u64, generated_at: &str) -> platpulse_core::block::BlockSummary {
+        let canonical: serde_json::Value = serde_json::from_str(include_str!(
+            "../../platpulse-core/tests/fixtures/report_v1_canonical.json"
+        ))
+        .unwrap();
+        let mut block: platpulse_core::block::BlockSummary =
+            serde_json::from_value(canonical["block_summaries"][0].clone()).unwrap();
+        block.node_id = "0195f2a1-0014-4014-8014-000000000014".parse().unwrap();
+        block.block_number = height;
+        block.block_hash = format!("0x{height:064x}").parse().unwrap();
+        block.parent_hash = format!("0x{:064x}", height - 1).parse().unwrap();
+        block.observed_at = generated_at.parse().unwrap();
+        block
+    }
+
+    #[tokio::test]
+    async fn spool_eviction_of_sampleless_report_preserves_cumulative_dropped_height_range() {
+        let mut store = test_store().await;
+        let ts = "2026-08-12T09:00:00Z";
+        let blocks: Vec<_> = (10..=12).map(|h| sample_block(h, ts)).collect();
+        for b in &blocks {
+            crate::block::persist_block_summary(&mut store, b, ts)
+                .await
+                .unwrap();
+        }
+        let r1 = report_body_with_samples(1, ts, &blocks, &[]);
+        let r2 = report_body(2);
+        let r2_len = r2.len() as u64;
+        persist_immutable_report(&mut store, &r1).await.unwrap();
+        let policy = SpoolPolicy {
+            max_bytes: r2_len,
+            max_age_seconds: 365 * 24 * 60 * 60,
+            preflush_bytes: r2_len,
+        };
+        apply_spool_policy(&mut store, &policy, ts).await.unwrap();
+        persist_immutable_report(&mut store, &r2).await.unwrap();
+
+        let (height_from, height_to, dropped_reports, dropped_samples): (
+            Option<i64>,
+            Option<i64>,
+            i64,
+            i64,
+        ) = sqlx::query_as(
+            "SELECT dropped_height_from, dropped_height_to, dropped_reports, dropped_samples FROM spool_state WHERE singleton = 1",
+        )
+        .fetch_one(store.connection())
+        .await
+        .unwrap();
+        assert_eq!((height_from, height_to), (Some(10), Some(12)));
+        assert_eq!((dropped_reports, dropped_samples), (1, 3));
+
+        // Now evict the sampleless R2 by inserting R3 with the same policy.
+        let r3 = report_body(3);
+        persist_immutable_report(&mut store, &r3).await.unwrap();
+
+        let (height_from, height_to, dropped_reports, dropped_samples): (
+            Option<i64>,
+            Option<i64>,
+            i64,
+            i64,
+        ) = sqlx::query_as(
+            "SELECT dropped_height_from, dropped_height_to, dropped_reports, dropped_samples FROM spool_state WHERE singleton = 1",
+        )
+        .fetch_one(store.connection())
+        .await
+        .unwrap();
+        assert_eq!(
+            (height_from, height_to),
+            (Some(10), Some(12)),
+            "evicting a sampleless report must never erase existing dropped_height_from/to"
+        );
+        assert_eq!((dropped_reports, dropped_samples), (2, 3));
+        store.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn spool_eviction_deletes_evicted_samples_so_they_are_not_repacked_or_double_counted() {
+        let mut store = test_store().await;
+        let ts = "2026-08-12T09:00:00Z";
+        let node_id: platpulse_core::NodeId =
+            "0195f2a1-0014-4014-8014-000000000014".parse().unwrap();
+        let block = sample_block(10, ts);
+        let gap = platpulse_core::gap::HistoryGap {
+            node_id,
+            kind: platpulse_core::gap::GapKind::UnrecoverableBackfill,
+            from_height: 20,
+            to_height: 25,
+            reason: "backfill timed out".to_owned(),
+            recorded_at: ts.parse().unwrap(),
+        };
+        crate::block::persist_block_summary(&mut store, &block, ts)
+            .await
+            .unwrap();
+        crate::block::persist_history_gap(&mut store, &gap)
+            .await
+            .unwrap();
+
+        let r1 = report_body_with_samples(1, ts, &[block], &[gap]);
+        let r2 = report_body(2);
+        let r2_len = r2.len() as u64;
+        persist_immutable_report(&mut store, &r1).await.unwrap();
+        let policy = SpoolPolicy {
+            max_bytes: r2_len,
+            max_age_seconds: 365 * 24 * 60 * 60,
+            preflush_bytes: r2_len,
+        };
+        apply_spool_policy(&mut store, &policy, ts).await.unwrap();
+        persist_immutable_report(&mut store, &r2).await.unwrap();
+
+        assert_eq!(count(&mut store, "SELECT COUNT(*) FROM reports").await, 1);
+        assert_eq!(
+            count(&mut store, "SELECT COUNT(*) FROM block_summaries").await,
+            0,
+            "evicted report's block_summaries must be removed so they are never repacked"
+        );
+        assert_eq!(
+            count(&mut store, "SELECT COUNT(*) FROM history_gaps").await,
+            0,
+            "evicted report's history_gaps must be removed so they are never repacked"
+        );
+        assert!(
+            crate::block::load_block_summaries(&mut store, &[node_id])
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            crate::block::load_history_gaps(&mut store, &[node_id])
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let dropped_samples: i64 =
+            sqlx::query_scalar("SELECT dropped_samples FROM spool_state WHERE singleton = 1")
+                .fetch_one(store.connection())
+                .await
+                .unwrap();
+        assert_eq!(dropped_samples, 2);
+        store.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn spool_eviction_rechecks_live_spool_bytes_under_write_permit_against_concurrent_delivery()
+     {
+        let dir = tempdir().unwrap();
+        let db = dir.path().join("agent.db");
+        let permit = crate::database::AgentStoreWritePermit::new();
+        let acquisition_notify = permit.test_acquisition_notify();
+        let mut delivery_store =
+            AgentStore::open_with_write_permit(AgentDatabaseConfig::new(&db), permit.clone())
+                .await
+                .unwrap();
+        let mut evict_store =
+            AgentStore::open_with_write_permit(AgentDatabaseConfig::new(&db), permit.clone())
+                .await
+                .unwrap();
+
+        let body1 = report_body(1);
+        let body_size = body1.len() as u64;
+        for seq in 1..=3 {
+            let body = report_body(seq);
+            let report = NewReport::from_body(body).unwrap();
+            let mut tx = delivery_store.write().await.unwrap();
+            assert!(enqueue(&mut tx, &report).await.unwrap());
+            tx.commit().await.unwrap();
+        }
+        sqlx::query("UPDATE reports SET in_flight = 1 WHERE report_id = ?")
+            .bind(report_id(1))
+            .execute(delivery_store.connection())
+            .await
+            .unwrap();
+
+        // Hold the write permit across plan_spool_cleanup; delete R1 once
+        // enforce_spool_policy blocks waiting on the permit.
+        let mut tx = delivery_store.write().await.unwrap();
+        let baseline_attempts = permit.test_acquisition_attempts();
+        let policy = SpoolPolicy {
+            max_bytes: body_size * 2,
+            max_age_seconds: 365 * 24 * 60 * 60,
+            preflush_bytes: body_size,
+        };
+        let handle = tokio::spawn(async move {
+            let summary = enforce_spool_policy(&mut evict_store, &policy, "2026-08-12T10:00:00Z")
+                .await
+                .unwrap();
+            evict_store.close().await.unwrap();
+            summary
+        });
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while permit.test_acquisition_attempts() == baseline_attempts {
+                acquisition_notify.notified().await;
+            }
+        })
+        .await
+        .expect("enforce_spool_policy must finish planning and block on the write permit");
+        sqlx::query("DELETE FROM reports WHERE report_id = ?")
+            .bind(report_id(1))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+
+        let summary = tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            summary.dropped_reports, 0,
+            "live spool bytes already fit max_bytes after concurrent delivery removed R1"
+        );
+        assert_eq!(
+            count(&mut delivery_store, "SELECT COUNT(*) FROM reports").await,
+            2
+        );
+        delivery_store.close().await.unwrap();
     }
 }
 

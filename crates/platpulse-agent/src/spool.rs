@@ -345,18 +345,24 @@ pub(crate) async fn apply_receipt_typed<I: ReportInventory>(
                             .bind(kind)
                             .bind(from_height as i64)
                             .bind(to_height as i64)
-                            .bind(format!("{:?}", rejection.code).to_lowercase())
+                            .bind(rejection.code.as_str())
                             .bind(&rejection.reason)
                             .bind(applied_at)
                             .execute(&mut *tx)
                             .await?;
-                        sqlx::query("INSERT OR IGNORE INTO history_gaps (node_id, from_height, to_height, kind, created_at) VALUES (?, ?, ?, 'server_rejected', ?)")
-                            .bind(sample.node_id.to_string())
-                            .bind(from_height as i64)
-                            .bind(to_height as i64)
-                            .bind(applied_at)
-                            .execute(&mut *tx)
-                            .await?;
+                        if kind == "block"
+                            && rejection.code != platpulse_core::RejectionCode::ResyncReplay
+                        {
+                            let reason = bounded_server_rejected_reason(&rejection.reason);
+                            sqlx::query("INSERT OR IGNORE INTO history_gaps (node_id, from_height, to_height, kind, reason, created_at) VALUES (?, ?, ?, 'server_rejected', ?, ?)")
+                                .bind(sample.node_id.to_string())
+                                .bind(from_height as i64)
+                                .bind(to_height as i64)
+                                .bind(reason)
+                                .bind(applied_at)
+                                .execute(&mut *tx)
+                                .await?;
+                        }
                     }
                 }
             }
@@ -607,6 +613,9 @@ impl NewReport {
         if body.is_empty() {
             return Err(ReportStoreError::Empty);
         }
+        if body.len() > platpulse_core::protocol::MAX_REPORT_BODY_BYTES {
+            return Err(ReportStoreError::ReportTooLarge);
+        }
         if report_protocol_major(&body) == platpulse_core::protocol::PROTOCOL_VERSION_V2 {
             Self::read::<InventoryDeclaration>(body)
         } else {
@@ -667,6 +676,10 @@ impl NewReport {
 
     pub(crate) fn history_gaps(&self) -> &[HistoryGap] {
         &self.history_gaps
+    }
+
+    pub(crate) fn into_samples(self) -> (Vec<BlockSummary>, Vec<HistoryGap>) {
+        (self.block_summaries, self.history_gaps)
     }
 }
 
@@ -800,13 +813,40 @@ pub(crate) struct StoredReport {
     pub(crate) body_sha256: String,
 }
 
+/// Select the oldest report matching `in_flight` by picking the earliest Boot
+/// `(agent_epoch, created_at, report_sequence, report_id)` and then the lowest
+/// `report_sequence` inside that Boot, so an NTP backward step in `created_at`
+/// never delivers sequence N+1 before N.
+async fn select_oldest_report_id(
+    tx: &mut WriteTx<'_>,
+    in_flight: i64,
+) -> Result<Option<String>, sqlx::Error> {
+    let Some((agent_epoch, boot_id)): Option<(i64, String)> = sqlx::query_as(
+        "SELECT agent_epoch, boot_id FROM reports WHERE in_flight = ? ORDER BY agent_epoch, created_at, report_sequence, report_id LIMIT 1",
+    )
+    .bind(in_flight)
+    .fetch_optional(&mut **tx)
+    .await?
+    else {
+        return Ok(None);
+    };
+    sqlx::query_scalar(
+        "SELECT report_id FROM reports WHERE in_flight = ? AND agent_epoch = ? AND boot_id = ? ORDER BY report_sequence, report_id LIMIT 1",
+    )
+    .bind(in_flight)
+    .bind(agent_epoch)
+    .bind(boot_id)
+    .fetch_optional(&mut **tx)
+    .await
+}
+
 /// Claim exactly one report. An existing in-flight report is resumed first;
 /// otherwise the oldest unclaimed report is atomically marked in-flight.
 ///
-/// "Oldest" is by generation time, then by the sequence the Boot assigned
-/// within that second. created_at keeps only whole seconds, so ordering the tie
-/// by the random report_id could deliver a later Report first; the Server then
-/// refused the earlier one as stale_report behind the sequence it had accepted.
+/// "Oldest" picks the earliest `(agent_epoch, boot_id)` by generation time and
+/// then delivers that Boot strictly by `report_sequence`, so neither same-second
+/// ties nor NTP backward steps can deliver a later sequence before an earlier
+/// one.
 async fn claim_oldest_report(
     store: &mut AgentStore,
 ) -> Result<Option<StoredReport>, ReportStoreError> {
@@ -814,16 +854,11 @@ async fn claim_oldest_report(
     let body_reads = store.spool_body_read_probe();
     let mut tx = store.write().await?;
     let transaction_result: Result<Option<StoredReport>, ReportStoreError> = async {
-        let in_flight: Option<String> = sqlx::query_scalar(
-            "SELECT report_id FROM reports WHERE in_flight = 1 ORDER BY created_at, report_sequence, report_id LIMIT 1",
-        )
-        .fetch_optional(&mut *tx)
-        .await?;
+        let in_flight = select_oldest_report_id(&mut tx, 1).await?;
         let report_id = if let Some(id) = in_flight {
             id
         } else {
-            let Some(id) = sqlx::query_scalar::<_, String>("SELECT report_id FROM reports WHERE in_flight = 0 ORDER BY created_at, report_sequence, report_id LIMIT 1")
-                .fetch_optional(&mut *tx).await? else {
+            let Some(id) = select_oldest_report_id(&mut tx, 0).await? else {
                 return Ok(None);
             };
             sqlx::query("UPDATE reports SET in_flight = 1 WHERE report_id = ? AND in_flight = 0")
@@ -1175,6 +1210,26 @@ pub(crate) async fn quarantine_report(
     }
 }
 
+fn bounded_server_rejected_reason(reason: &str) -> &str {
+    let trimmed = reason.trim();
+    if trimmed.is_empty() {
+        "server rejected sample"
+    } else {
+        truncate_utf8_bytes(trimmed, 512)
+    }
+}
+
+pub(crate) fn truncate_utf8_bytes(value: &str, max_bytes: usize) -> &str {
+    if value.len() <= max_bytes {
+        return value;
+    }
+    let mut end = max_bytes;
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    &value[..end]
+}
+
 fn sample_reference(sample: SampleRef) -> (&'static str, u64, u64) {
     match sample {
         SampleRef::Block { height } => ("block", height, height),
@@ -1338,5 +1393,381 @@ mod tests {
             NewReport::from_body(invalid),
             Err(ReportStoreError::InvalidReport(_))
         ));
+    }
+
+    #[test]
+    fn new_report_rejects_body_exceeding_protocol_size_limit() {
+        let oversized = vec![b' '; platpulse_core::protocol::MAX_REPORT_BODY_BYTES + 1];
+        assert!(matches!(
+            NewReport::from_body(oversized),
+            Err(ReportStoreError::ReportTooLarge)
+        ));
+    }
+
+    #[tokio::test]
+    async fn terminally_rejected_history_gap_is_not_reinserted_and_records_wire_code() {
+        use platpulse_core::gap::{GapKind, HistoryGap};
+        use platpulse_core::{NodeReceipt, Rejection, RejectionCode};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = crate::database::AgentStore::open(
+            crate::database::AgentDatabaseConfig::new(dir.path().join("agent.db")),
+        )
+        .await
+        .unwrap();
+        let node_id: platpulse_core::NodeId =
+            "0195f2a1-0014-4014-8014-000000000014".parse().unwrap();
+        let gap = HistoryGap {
+            node_id,
+            kind: GapKind::UnrecoverableBackfill,
+            from_height: 100,
+            to_height: 120,
+            reason: "backfill timed out".to_owned(),
+            recorded_at: "2026-08-12T09:30:00Z".parse().unwrap(),
+        };
+        crate::block::persist_history_gap(&mut store, &gap)
+            .await
+            .unwrap();
+        let report_id = "0195f2a1-0054-4054-8054-000000000054";
+        let body = fixture_body(|report| {
+            report["report_id"] = serde_json::json!(report_id);
+            report["boot_id"] = serde_json::json!("0195f2a1-0053-4053-8053-000000000053");
+            report["report_sequence"] = serde_json::json!(1);
+            report["generated_at"] = serde_json::json!("2026-08-12T09:30:00Z");
+            report["history_gaps"] = serde_json::json!([gap]);
+        });
+        let report = NewReport::from_body(body).unwrap();
+        let mut tx = store.write().await.unwrap();
+        assert!(enqueue(&mut tx, &report).await.unwrap());
+        tx.commit().await.unwrap();
+
+        let receipt = ReportReceipt {
+            report_id: report_id.parse().unwrap(),
+            disposition: ReceiptDisposition::PartiallyAccepted,
+            report_body_sha256: report.body_sha256().parse().unwrap(),
+            server_version: "test".to_owned(),
+            supported_protocol_majors: vec![1],
+            server_time: "2026-08-12T09:30:01Z".parse().unwrap(),
+            rotation_hint: None,
+            inventory: Some(InventoryDisposition::Accepted),
+            rejections: vec![],
+            nodes: vec![NodeReceipt {
+                node_id,
+                current: NodeCurrentDisposition::Accepted,
+                accepted_component_revisions: vec![],
+                rejections: vec![],
+            }],
+            samples: vec![SampleDisposition {
+                node_id,
+                sample: SampleRef::Gap {
+                    from_height: 100,
+                    to_height: 120,
+                },
+                disposition: SampleDispositionKind::TerminalRejected,
+                rejection: Some(Rejection {
+                    code: RejectionCode::HistoryGapInvalid,
+                    retryable: false,
+                    reason: "gap invalid".to_owned(),
+                }),
+            }],
+        };
+
+        apply_receipt_typed::<NodeInventory>(
+            &mut store,
+            report_id,
+            report.body_sha256(),
+            "partially_accepted",
+            receipt,
+            None,
+            "2026-08-12T09:30:01Z",
+        )
+        .await
+        .unwrap();
+
+        let gap_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM history_gaps")
+            .fetch_one(store.connection())
+            .await
+            .unwrap();
+        assert_eq!(
+            gap_count, 0,
+            "a terminally rejected HistoryGap must not be re-inserted as server_rejected"
+        );
+        let ledger_codes: Vec<String> =
+            sqlx::query_scalar("SELECT rejection_code FROM rejection_ledger")
+                .fetch_all(store.connection())
+                .await
+                .unwrap();
+        assert_eq!(ledger_codes, vec!["history_gap_invalid".to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn resync_replay_block_rejection_records_ledger_without_creating_server_rejected_gap() {
+        use platpulse_core::{NodeReceipt, Rejection, RejectionCode};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = crate::database::AgentStore::open(
+            crate::database::AgentDatabaseConfig::new(dir.path().join("agent.db")),
+        )
+        .await
+        .unwrap();
+        let canonical: AgentReport = serde_json::from_slice(include_bytes!(
+            "../../platpulse-core/tests/fixtures/report_v1_canonical.json"
+        ))
+        .unwrap();
+        let node_id: platpulse_core::NodeId =
+            "0195f2a1-0014-4014-8014-000000000014".parse().unwrap();
+        let mut block10 = canonical.block_summaries[0].clone();
+        block10.node_id = node_id;
+        block10.block_number = 10;
+        block10.block_hash = "0x1010101010101010101010101010101010101010101010101010101010101010"
+            .parse()
+            .unwrap();
+        block10.parent_hash = "0x0909090909090909090909090909090909090909090909090909090909090909"
+            .parse()
+            .unwrap();
+        block10.observed_at = "2026-08-12T09:30:00Z".parse().unwrap();
+
+        let mut block11 = block10.clone();
+        block11.block_number = 11;
+        block11.block_hash = "0x1111111111111111111111111111111111111111111111111111111111111111"
+            .parse()
+            .unwrap();
+        block11.parent_hash = block10.block_hash.clone();
+
+        crate::block::persist_block_summary(&mut store, &block10, "2026-08-12T09:30:00Z")
+            .await
+            .unwrap();
+        crate::block::persist_block_summary(&mut store, &block11, "2026-08-12T09:30:00Z")
+            .await
+            .unwrap();
+
+        let report_id = "0195f2a1-0055-4055-8055-000000000055";
+        let body = fixture_body(|report| {
+            report["report_id"] = serde_json::json!(report_id);
+            report["boot_id"] = serde_json::json!("0195f2a1-0053-4053-8053-000000000053");
+            report["report_sequence"] = serde_json::json!(1);
+            report["generated_at"] = serde_json::json!("2026-08-12T09:30:00Z");
+            report["block_summaries"] = serde_json::json!([block10, block11]);
+            report["agent_capabilities"] = serde_json::json!(["block_summary"]);
+        });
+        let report = NewReport::from_body(body).unwrap();
+        let mut tx = store.write().await.unwrap();
+        assert!(enqueue(&mut tx, &report).await.unwrap());
+        tx.commit().await.unwrap();
+
+        let receipt = ReportReceipt {
+            report_id: report_id.parse().unwrap(),
+            disposition: ReceiptDisposition::PartiallyAccepted,
+            report_body_sha256: report.body_sha256().parse().unwrap(),
+            server_version: "test".to_owned(),
+            supported_protocol_majors: vec![1],
+            server_time: "2026-08-12T09:30:01Z".parse().unwrap(),
+            rotation_hint: None,
+            inventory: Some(InventoryDisposition::Accepted),
+            rejections: vec![],
+            nodes: vec![NodeReceipt {
+                node_id,
+                current: NodeCurrentDisposition::Accepted,
+                accepted_component_revisions: vec![],
+                rejections: vec![],
+            }],
+            samples: vec![
+                SampleDisposition {
+                    node_id,
+                    sample: SampleRef::Block { height: 10 },
+                    disposition: SampleDispositionKind::TerminalRejected,
+                    rejection: Some(Rejection {
+                        code: RejectionCode::ResyncReplay,
+                        retryable: false,
+                        reason: "already held below watermark".to_owned(),
+                    }),
+                },
+                SampleDisposition {
+                    node_id,
+                    sample: SampleRef::Block { height: 11 },
+                    disposition: SampleDispositionKind::TerminalRejected,
+                    rejection: Some(Rejection {
+                        code: RejectionCode::SampleHashMismatch,
+                        retryable: false,
+                        reason: "hash mismatch".to_owned(),
+                    }),
+                },
+            ],
+        };
+
+        apply_receipt_typed::<NodeInventory>(
+            &mut store,
+            report_id,
+            report.body_sha256(),
+            "partially_accepted",
+            receipt,
+            None,
+            "2026-08-12T09:30:01Z",
+        )
+        .await
+        .unwrap();
+
+        let block_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM block_summaries")
+            .fetch_one(store.connection())
+            .await
+            .unwrap();
+        assert_eq!(block_count, 0);
+
+        let ledger_codes: Vec<String> =
+            sqlx::query_scalar("SELECT rejection_code FROM rejection_ledger ORDER BY rejection_id")
+                .fetch_all(store.connection())
+                .await
+                .unwrap();
+        assert_eq!(
+            ledger_codes,
+            vec![
+                "resync_replay".to_owned(),
+                "sample_hash_mismatch".to_owned()
+            ]
+        );
+
+        let gaps: Vec<(i64, i64, String, String)> = sqlx::query_as(
+            "SELECT from_height, to_height, kind, reason FROM history_gaps ORDER BY from_height",
+        )
+        .fetch_all(store.connection())
+        .await
+        .unwrap();
+        assert_eq!(
+            gaps,
+            vec![(
+                11,
+                11,
+                "server_rejected".to_owned(),
+                "hash mismatch".to_owned()
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn reports_in_the_same_boot_are_claimed_in_sequence_order_after_clock_rollback() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = crate::database::AgentStore::open(
+            crate::database::AgentDatabaseConfig::new(dir.path().join("agent.db")),
+        )
+        .await
+        .unwrap();
+        for (sequence, generated_at, report_id) in [
+            (
+                10,
+                "2026-08-12T10:05:00Z",
+                "0195f2a1-ffff-4fff-8fff-000000000010",
+            ),
+            (
+                11,
+                "2026-08-12T10:03:00Z",
+                "0195f2a1-0000-4000-8000-000000000011",
+            ),
+        ] {
+            let body = fixture_body(|report| {
+                report["report_id"] = serde_json::json!(report_id);
+                report["boot_id"] = serde_json::json!("0195f2a1-0053-4053-8053-000000000053");
+                report["report_sequence"] = serde_json::json!(sequence);
+                report["generated_at"] = serde_json::json!(generated_at);
+            });
+            let report = NewReport::from_body(body).unwrap();
+            let mut tx = store.write().await.unwrap();
+            assert!(enqueue(&mut tx, &report).await.unwrap());
+            tx.commit().await.unwrap();
+        }
+
+        let claimed = claim_oldest_report(&mut store).await.unwrap().unwrap();
+        assert_eq!(
+            claimed.report_sequence, 10,
+            "within one Boot, sequence N must be delivered before N+1 even if NTP stepped created_at backward"
+        );
+    }
+
+    #[tokio::test]
+    async fn reports_across_boots_deliver_the_older_boot_first_even_when_its_uuid_sorts_later() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = crate::database::AgentStore::open(
+            crate::database::AgentDatabaseConfig::new(dir.path().join("agent.db")),
+        )
+        .await
+        .unwrap();
+        for (boot_id, sequence, generated_at, report_id) in [
+            (
+                "0195f2a1-ffff-4fff-8fff-00000000000a",
+                5,
+                "2026-08-12T09:00:00Z",
+                "0195f2a1-ffff-4fff-8fff-000000000005",
+            ),
+            (
+                "0195f2a1-0000-4000-8000-00000000000b",
+                1,
+                "2026-08-12T10:00:00Z",
+                "0195f2a1-0000-4000-8000-000000000001",
+            ),
+        ] {
+            let body = fixture_body(|report| {
+                report["report_id"] = serde_json::json!(report_id);
+                report["boot_id"] = serde_json::json!(boot_id);
+                report["report_sequence"] = serde_json::json!(sequence);
+                report["generated_at"] = serde_json::json!(generated_at);
+            });
+            let report = NewReport::from_body(body).unwrap();
+            let mut tx = store.write().await.unwrap();
+            assert!(enqueue(&mut tx, &report).await.unwrap());
+            tx.commit().await.unwrap();
+        }
+
+        let claimed = claim_oldest_report(&mut store).await.unwrap().unwrap();
+        assert_eq!(claimed.report_sequence, 5);
+        assert_eq!(claimed.report_id, "0195f2a1-ffff-4fff-8fff-000000000005");
+    }
+
+    #[tokio::test]
+    async fn claim_oldest_report_uses_delivery_indexes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = crate::database::AgentStore::open(
+            crate::database::AgentDatabaseConfig::new(dir.path().join("agent.db")),
+        )
+        .await
+        .unwrap();
+
+        let boot_plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(
+            "EXPLAIN QUERY PLAN SELECT agent_epoch, boot_id FROM reports WHERE in_flight = ? ORDER BY agent_epoch, created_at, report_sequence, report_id LIMIT 1",
+        )
+        .bind(0_i64)
+        .fetch_all(store.connection())
+        .await
+        .unwrap();
+        let boot_details: Vec<&str> = boot_plan.iter().map(|(_, _, _, d)| d.as_str()).collect();
+        assert!(
+            boot_details
+                .iter()
+                .any(|d| d.contains("reports_delivery_idx")),
+            "expected reports_delivery_idx, got {boot_details:?}"
+        );
+        assert!(
+            !boot_details.iter().any(|d| d.contains("TEMP B-TREE")),
+            "boot selection must not use TEMP B-TREE: {boot_details:?}"
+        );
+
+        let seq_plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(
+            "EXPLAIN QUERY PLAN SELECT report_id FROM reports WHERE in_flight = ? AND agent_epoch = ? AND boot_id = ? ORDER BY report_sequence, report_id LIMIT 1",
+        )
+        .bind(0_i64)
+        .bind(1_i64)
+        .bind("0195f2a1-0053-4053-8053-000000000053")
+        .fetch_all(store.connection())
+        .await
+        .unwrap();
+        let seq_details: Vec<&str> = seq_plan.iter().map(|(_, _, _, d)| d.as_str()).collect();
+        assert!(
+            seq_details
+                .iter()
+                .any(|d| d.contains("reports_boot_delivery_idx")),
+            "expected reports_boot_delivery_idx, got {seq_details:?}"
+        );
+        assert!(
+            !seq_details.iter().any(|d| d.contains("TEMP B-TREE")),
+            "sequence selection must not use TEMP B-TREE: {seq_details:?}"
+        );
     }
 }
