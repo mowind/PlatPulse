@@ -114,6 +114,7 @@ pub struct GeoRefreshMutationResponse {
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
+#[cfg_attr(test, derive(Serialize))]
 #[serde(rename_all = "snake_case")]
 pub struct GeoProviderUpdateRequest {
     pub provider: String,
@@ -369,11 +370,16 @@ pub(crate) async fn update_geo_provider(
     headers: HeaderMap,
     Extension(principal): Extension<crate::http::AuthenticatedSession>,
     Extension(request_id): Extension<crate::http::RequestId>,
-    Json(request): Json<GeoProviderUpdateRequest>,
+    body: axum::body::Bytes,
 ) -> Response {
     if let Some(response) = mutation_guard(&headers, &principal, state.auth(), &request_id, true) {
         return response;
     }
+    let request: GeoProviderUpdateRequest =
+        match crate::http::admin::parse_json_body(&body, &request_id.0) {
+            Ok(request) => request,
+            Err(response) => return *response,
+        };
     let Some(provider) = crate::geo::GeoProvider::parse(&request.provider) else {
         return (
             StatusCode::BAD_REQUEST,
@@ -588,6 +594,10 @@ mod tests {
         serde_json::from_slice(&body).unwrap()
     }
 
+    fn geo_json_body(value: &impl Serialize) -> axum::body::Bytes {
+        axum::body::Bytes::from(serde_json::to_vec(value).unwrap())
+    }
+
     #[tokio::test]
     async fn geo_provider_selection_is_guarded_persisted_and_audited() {
         let dir = tempdir().unwrap();
@@ -640,7 +650,7 @@ mod tests {
             HeaderMap::new(),
             Extension(session.clone()),
             Extension(geo_request_id()),
-            Json(GeoProviderUpdateRequest {
+            geo_json_body(&GeoProviderUpdateRequest {
                 provider: "local_mmdb".to_owned(),
             }),
         )
@@ -653,7 +663,7 @@ mod tests {
             geo_mutation_headers(),
             Extension(session.clone()),
             Extension(geo_request_id()),
-            Json(GeoProviderUpdateRequest {
+            geo_json_body(&GeoProviderUpdateRequest {
                 provider: "ip-api".to_owned(),
             }),
         )
@@ -702,7 +712,7 @@ mod tests {
             geo_mutation_headers(),
             Extension(session.clone()),
             Extension(geo_request_id()),
-            Json(GeoProviderUpdateRequest {
+            geo_json_body(&GeoProviderUpdateRequest {
                 provider: "local_mmdb".to_owned(),
             }),
         )
@@ -752,7 +762,7 @@ mod tests {
             geo_mutation_headers(),
             Extension(session.clone()),
             Extension(geo_request_id()),
-            Json(GeoProviderUpdateRequest {
+            geo_json_body(&GeoProviderUpdateRequest {
                 provider: "local_mmdb".to_owned(),
             }),
         )
@@ -764,7 +774,7 @@ mod tests {
             geo_mutation_headers(),
             Extension(session.clone()),
             Extension(geo_request_id()),
-            Json(GeoProviderUpdateRequest {
+            geo_json_body(&GeoProviderUpdateRequest {
                 provider: "disabled".to_owned(),
             }),
         )
@@ -787,7 +797,7 @@ mod tests {
             geo_mutation_headers(),
             Extension(session.clone()),
             Extension(geo_request_id()),
-            Json(GeoProviderUpdateRequest {
+            geo_json_body(&GeoProviderUpdateRequest {
                 provider: "ipinfo".to_owned(),
             }),
         )
@@ -834,7 +844,7 @@ mod tests {
             geo_mutation_headers(),
             Extension(session.clone()),
             Extension(geo_request_id()),
-            Json(GeoProviderUpdateRequest {
+            geo_json_body(&GeoProviderUpdateRequest {
                 provider: "geojs".to_owned(),
             }),
         )
@@ -887,7 +897,7 @@ mod tests {
             geo_mutation_headers(),
             Extension(session),
             Extension(geo_request_id()),
-            Json(GeoProviderUpdateRequest {
+            geo_json_body(&GeoProviderUpdateRequest {
                 provider: "disabled".to_owned(),
             }),
         )
@@ -912,7 +922,7 @@ mod tests {
             geo_mutation_headers(),
             Extension(session.clone()),
             Extension(geo_request_id()),
-            Json(GeoProviderUpdateRequest {
+            geo_json_body(&GeoProviderUpdateRequest {
                 provider: "local_mmdb".to_owned(),
             }),
         )
@@ -990,7 +1000,7 @@ mod tests {
             geo_mutation_headers(),
             Extension(session.clone()),
             Extension(geo_request_id()),
-            Json(GeoProviderUpdateRequest {
+            geo_json_body(&GeoProviderUpdateRequest {
                 provider: "local_mmdb".to_owned(),
             }),
         )
@@ -1030,7 +1040,7 @@ mod tests {
             geo_mutation_headers(),
             Extension(session.clone()),
             Extension(geo_request_id()),
-            Json(GeoProviderUpdateRequest {
+            geo_json_body(&GeoProviderUpdateRequest {
                 provider: "disabled".to_owned(),
             }),
         )
@@ -1127,7 +1137,7 @@ mod tests {
             geo_mutation_headers(),
             Extension(session.clone()),
             Extension(geo_request_id()),
-            Json(GeoProviderUpdateRequest {
+            geo_json_body(&GeoProviderUpdateRequest {
                 provider: "local_mmdb".to_owned(),
             }),
         )
@@ -1278,7 +1288,7 @@ mod tests {
             geo_mutation_headers(),
             Extension(session),
             Extension(geo_request_id()),
-            Json(GeoProviderUpdateRequest {
+            geo_json_body(&GeoProviderUpdateRequest {
                 provider: "local_mmdb".to_owned(),
             }),
         )

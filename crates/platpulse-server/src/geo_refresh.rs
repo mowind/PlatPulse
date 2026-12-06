@@ -314,6 +314,8 @@ impl ActiveRun {
 struct RegistryInner {
     /// The run the Admin surface reports: the newest one, running or terminal.
     active: Option<Arc<Mutex<ActiveRun>>>,
+    /// Spawned refresh task handles drained on graceful shutdown.
+    tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
 /// The process-local registry of the one refresh run. Cloning shares the same
@@ -445,6 +447,48 @@ impl GeoRefreshRegistry {
                 .abort(reason, now)
         })
     }
+
+    fn track_task(&self, handle: tokio::task::JoinHandle<()>) {
+        let mut inner = self
+            .inner
+            .lock()
+            .expect("Geo refresh registry lock poisoned");
+        inner.tasks.retain(|task| !task.is_finished());
+        inner.tasks.push(handle);
+    }
+
+    /// Wait for any spawned refresh tasks to finish up to `deadline`, aborting
+    /// stragglers on timeout.
+    pub async fn drain(&self, deadline: tokio::time::Instant) -> bool {
+        let mut tasks = {
+            let mut inner = self
+                .inner
+                .lock()
+                .expect("Geo refresh registry lock poisoned");
+            std::mem::take(&mut inner.tasks)
+        };
+        let mut drained = true;
+        let mut timed_out = false;
+        for task in tasks.iter_mut() {
+            match tokio::time::timeout_at(deadline, task).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => drained = false,
+                Err(_) => {
+                    drained = false;
+                    timed_out = true;
+                    break;
+                }
+            }
+        }
+        if timed_out {
+            for task in tasks.iter() {
+                if !task.is_finished() {
+                    task.abort();
+                }
+            }
+        }
+        drained
+    }
 }
 
 enum Install {
@@ -528,8 +572,14 @@ pub async fn begin_refresh(
 /// concurrency the background pass uses, and each result is written through
 /// the same generation-guarded cache write.
 pub fn spawn_refresh(state: &AppState, prepared: PreparedRefresh) {
+    if state.is_shutting_down() {
+        prepared.abandon(RefreshAbort::ServerShutdown, &clock());
+        return;
+    }
+    let registry = state.geo_refresh().clone();
     let state = state.clone();
-    tokio::spawn(run_refresh(state, prepared));
+    let handle = tokio::spawn(run_refresh(state, prepared));
+    registry.track_task(handle);
 }
 
 fn clock() -> String {
@@ -564,6 +614,10 @@ async fn run_refresh(state: AppState, prepared: PreparedRefresh) {
     publish_geo(&state);
 
     loop {
+        if state.is_shutting_down() {
+            finish_run(&run, RefreshAbort::ServerShutdown);
+            break;
+        }
         if !run
             .lock()
             .expect("Geo refresh run lock poisoned")
@@ -574,6 +628,10 @@ async fn run_refresh(state: AppState, prepared: PreparedRefresh) {
         // Keep a bounded window in flight: the queue may be far larger than
         // the concurrency bound, so work is scheduled only as results arrive.
         while in_flight.len() < concurrency {
+            if state.is_shutting_down() {
+                finish_run(&run, RefreshAbort::ServerShutdown);
+                break;
+            }
             let Some(ip) = queue.pop_front() else {
                 break;
             };
@@ -598,6 +656,10 @@ async fn run_refresh(state: AppState, prepared: PreparedRefresh) {
         } else {
             tokio::select! {
                 biased;
+                _ = state.shutdown_signal() => {
+                    finish_run(&run, RefreshAbort::ServerShutdown);
+                    None
+                }
                 _ = cancel.notified() => None,
                 joined = in_flight.join_next() => joined,
             }
@@ -1472,5 +1534,39 @@ mod tests {
             .unwrap();
         assert_eq!(row.0.as_deref(), Some("SE"));
         assert_eq!(row.1, "current");
+    }
+
+    #[tokio::test]
+    async fn server_shutdown_aborts_active_refresh_and_drains_task() {
+        let dir = tempdir().unwrap();
+        let stub = StubServer::start(vec![
+            StubReply::Slow(5_000, r#"{"country":"SE"}"#.to_owned()),
+            StubReply::country("US"),
+        ])
+        .await;
+        let state = external_state(&dir, &stub, GeoProvider::Ipinfo, Duration::from_secs(10)).await;
+        seed_node(&state, "geo-node-a").await;
+        insert_peer(&state, "geo-node-a", "p1", RESOLVABLE).await;
+        insert_peer(&state, "geo-node-a", "p2", "8.8.8.8").await;
+
+        let prepared = match begin_refresh(&state, "run-shutdown".to_owned(), NOW)
+            .await
+            .unwrap()
+        {
+            RefreshStart::Started(prepared) => prepared,
+            RefreshStart::Joined(_) => panic!("expected new run"),
+        };
+        spawn_refresh(&state, prepared);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        state.begin_shutdown();
+        let drained = state
+            .geo_refresh()
+            .drain(tokio::time::Instant::now() + Duration::from_secs(2))
+            .await;
+        assert!(drained, "geo refresh task must drain promptly on shutdown");
+        let snapshot = state.geo_refresh().snapshot().unwrap();
+        assert_eq!(snapshot.state, RefreshState::Aborted);
+        assert_eq!(snapshot.abort, Some(RefreshAbort::ServerShutdown));
     }
 }

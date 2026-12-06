@@ -694,33 +694,39 @@ pub(crate) async fn finalize(
         .map(serde_json::to_string)
         .transpose()?;
     let mut tx = crate::database::begin(state.db().pool()).await?;
-    sqlx::query(
-        "UPDATE operations SET status = $1, result_json = $2, finished_at = $3 WHERE operation_id = $4",
+    let updated = sqlx::query(
+        "UPDATE operations SET status = $1, result_json = $2, finished_at = $3 WHERE operation_id = $4 AND status IN ($5, $6)",
     )
     .bind(status)
     .bind(&result_text)
     .bind(&now)
     .bind(operation_id)
+    .bind(STATUS_QUEUED)
+    .bind(STATUS_RUNNING)
     .execute(&mut *tx)
     .await?;
-    crate::auth::insert_audit_event(
-        &mut *tx,
-        None,
-        "operation_finished",
-        "operation",
-        operation_id,
-        Some(&serde_json::json!({
-            "status": status,
-            "result": sanitized_result,
-        })),
-    )
-    .await?;
+    if updated.rows_affected() > 0 {
+        crate::auth::insert_audit_event(
+            &mut *tx,
+            None,
+            "operation_finished",
+            "operation",
+            operation_id,
+            Some(&serde_json::json!({
+                "status": status,
+                "result": sanitized_result,
+            })),
+        )
+        .await?;
+    }
     tx.commit().await?;
-    state
-        .admin_realtime()
-        .publish(AdminResource::Operations, Some(operation_id));
-    for resource in publish_resources {
-        state.admin_realtime().publish(*resource, None::<String>);
+    if updated.rows_affected() > 0 {
+        state
+            .admin_realtime()
+            .publish(AdminResource::Operations, Some(operation_id));
+        for resource in publish_resources {
+            state.admin_realtime().publish(*resource, None::<String>);
+        }
     }
     Ok(())
 }
@@ -778,6 +784,80 @@ pub async fn requeue_interrupted_operations(pool: &AnyPool) -> Result<u64, Opera
     Ok(counted + result.rows_affected())
 }
 
+fn operation_resource(kind: &str) -> AdminResource {
+    match kind {
+        KIND_RETENTION_RUN => AdminResource::Retention,
+        KIND_BACKUP_CREATE | KIND_BACKUP_VERIFY => AdminResource::Backups,
+        KIND_DOCTOR_RUN => AdminResource::Doctor,
+        KIND_RESTORE => AdminResource::Backups,
+        _ => AdminResource::Operations,
+    }
+}
+
+async fn execute_operation_kind(
+    state: &AppState,
+    operation_id: &str,
+    kind: &str,
+) -> Result<(), OperationError> {
+    match kind {
+        KIND_RETENTION_RUN => crate::retention::execute_step(state, operation_id).await?,
+        // ADR 0008 retired in-process creation. Cancellation still wins: an
+        // in-flight row cancelled mid-step is finalized Cancelled, never
+        // overwritten. Any other surviving row (a queued historical
+        // `backup_create`) fails loudly instead of creating an artifact inside
+        // the serving process.
+        KIND_BACKUP_CREATE => {
+            if crate::operations::is_cancel_requested(state, operation_id).await? {
+                crate::operations::finalize(
+                    state,
+                    operation_id,
+                    STATUS_CANCELLED,
+                    None,
+                    &[AdminResource::Backups],
+                )
+                .await?;
+            } else {
+                crate::operations::add_error(
+                    state,
+                    operation_id,
+                    "backup_create_retired",
+                    "In-process backup creation was retired (ADR 0008); run `platpulse-server backup` in an offline backup window",
+                )
+                .await?;
+                crate::operations::finalize(
+                    state,
+                    operation_id,
+                    STATUS_FAILED,
+                    None,
+                    &[AdminResource::Backups],
+                )
+                .await?;
+            }
+        }
+        KIND_BACKUP_VERIFY => crate::backup::verify(state, operation_id).await?,
+        KIND_DOCTOR_RUN => crate::doctor::run(state, operation_id).await?,
+        KIND_RESTORE => crate::restore::execute(state, operation_id).await?,
+        _ => {
+            let _ = crate::operations::add_error(
+                state,
+                operation_id,
+                "unknown_operation_kind",
+                "Server does not know this Operation kind",
+            )
+            .await;
+            let _ = crate::operations::finalize(
+                state,
+                operation_id,
+                STATUS_FAILED,
+                None,
+                &[AdminResource::Operations],
+            )
+            .await;
+        }
+    }
+    Ok(())
+}
+
 /// Advance the oldest queued operation by one bounded step. Returns `Ok(0)`
 /// when the queue is empty, `Ok(1)` after a step was taken.
 pub async fn process_operations(state: &AppState) -> Result<usize, OperationError> {
@@ -787,62 +867,44 @@ pub async fn process_operations(state: &AppState) -> Result<usize, OperationErro
     if !mark_running(state.db().pool(), &operation_id).await? {
         return Ok(1); // cancelled before pickup; already terminal
     }
-    let kind = operation_kind(state.db().pool(), &operation_id).await?;
-    match kind.as_str() {
-        KIND_RETENTION_RUN => crate::retention::execute_step(state, &operation_id).await?,
-        // ADR 0008 retired in-process creation. Cancellation still wins: an
-        // in-flight row cancelled mid-step is finalized Cancelled, never
-        // overwritten. Any other surviving row (a queued historical
-        // `backup_create`) fails loudly instead of creating an artifact inside
-        // the serving process.
-        KIND_BACKUP_CREATE => {
-            if crate::operations::is_cancel_requested(state, &operation_id).await? {
-                crate::operations::finalize(
-                    state,
-                    &operation_id,
-                    STATUS_CANCELLED,
-                    None,
-                    &[AdminResource::Backups],
-                )
-                .await?;
-            } else {
-                crate::operations::add_error(
-                    state,
-                    &operation_id,
-                    "backup_create_retired",
-                    "In-process backup creation was retired (ADR 0008); run `platpulse-server backup` in an offline backup window",
-                )
-                .await?;
-                crate::operations::finalize(
-                    state,
-                    &operation_id,
-                    STATUS_FAILED,
-                    None,
-                    &[AdminResource::Backups],
-                )
-                .await?;
-            }
+    let (resource, step_result) = match operation_kind(state.db().pool(), &operation_id).await {
+        Ok(kind) => {
+            let resource = operation_resource(&kind);
+            let result = execute_operation_kind(state, &operation_id, &kind).await;
+            (resource, result)
         }
-        KIND_BACKUP_VERIFY => crate::backup::verify(state, &operation_id).await?,
-        KIND_DOCTOR_RUN => crate::doctor::run(state, &operation_id).await?,
-        KIND_RESTORE => crate::restore::execute(state, &operation_id).await?,
-        _ => {
-            let _ = crate::operations::add_error(
-                state,
-                &operation_id,
-                "unknown_operation_kind",
-                "Server does not know this Operation kind",
-            )
-            .await;
-            let _ = crate::operations::finalize(
-                state,
-                &operation_id,
-                STATUS_FAILED,
-                None,
-                &[AdminResource::Operations],
-            )
-            .await;
+        Err(error) => (AdminResource::Operations, Err(error)),
+    };
+    if let Err(error) = step_result {
+        if let OperationError::Sqlx(db_error) = &error {
+            state.note_database_error(db_error);
         }
+        let detail = error.to_string();
+        if let Err(record_error) =
+            add_error(state, &operation_id, "operation_execution_failed", &detail).await
+        {
+            tracing::warn!(
+                operation_id = %operation_id,
+                error = %record_error,
+                "operation failure error record deferred"
+            );
+            return Err(error);
+        }
+        if let Err(finalize_error) =
+            finalize(state, &operation_id, STATUS_FAILED, None, &[resource]).await
+        {
+            tracing::warn!(
+                operation_id = %operation_id,
+                error = %finalize_error,
+                "operation failure finalization deferred"
+            );
+            return Err(error);
+        }
+        tracing::warn!(
+            operation_id = %operation_id,
+            error = %error,
+            "operation execution failed and finalized"
+        );
     }
     Ok(1)
 }
@@ -1225,5 +1287,59 @@ mod tests {
                 .unwrap()
                 .contains("review state and re-run")
         );
+    }
+
+    #[tokio::test]
+    async fn failed_operation_is_finalized_to_failed_and_does_not_starve_queue() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let database = crate::test_support::test_database_in(dir.path()).await;
+        let pepper_path = dir.path().join("pepper");
+        crate::secrets::create_pepper_file(&pepper_path).unwrap();
+        let auth = crate::auth::AuthConfig::development(
+            crate::secrets::load_pepper_file(&pepper_path).unwrap(),
+            "http://127.0.0.1:8080".to_owned(),
+        );
+        let state = crate::AppState::new(database, None, auth);
+        let pool = state.db().pool();
+
+        sqlx::query(
+            "INSERT INTO operations (operation_id, kind, status, params_json, warnings_json, errors_json, created_at)
+             VALUES ('op-bad-json', 'retention_run', 'queued', '{not-json', '[]', '[]', '2026-01-01T00:00:00Z')",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO operations (operation_id, kind, status, params_json, warnings_json, errors_json, created_at)
+             VALUES ('op-next-doctor', 'doctor_run', 'queued', '{}', '[]', '[]', '2026-01-01T00:00:01Z')",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+
+        assert_eq!(process_operations(&state).await.unwrap(), 1);
+        let (bad_status, bad_errors): (String, String) = sqlx::query_as(
+            "SELECT status, errors_json FROM operations WHERE operation_id = 'op-bad-json'",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(bad_status, STATUS_FAILED);
+        assert!(bad_errors.contains("operation_execution_failed"));
+
+        // The next operation in the queue is now picked up instead of starving behind op-bad-json.
+        assert_eq!(
+            next_queued(pool).await.unwrap().as_deref(),
+            Some("op-next-doctor")
+        );
+        assert_eq!(process_operations(&state).await.unwrap(), 1);
+        let next_status: String = sqlx::query_scalar(
+            "SELECT status FROM operations WHERE operation_id = 'op-next-doctor'",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_ne!(next_status, STATUS_QUEUED);
+        assert_ne!(next_status, STATUS_RUNNING);
     }
 }

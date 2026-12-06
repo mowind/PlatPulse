@@ -405,6 +405,10 @@ pub async fn recover(
     let Some(row) = row else {
         return Err(RecoveryError::Invalid);
     };
+    let expected_digest = pepper.hmac_digest(full_token.as_bytes());
+    if !bool::from(expected_digest.ct_eq(&row.token_digest)) {
+        return Err(RecoveryError::Invalid);
+    }
     if row.revoked_at.is_some() {
         return Err(RecoveryError::Invalid);
     }
@@ -418,10 +422,6 @@ pub async fn recover(
     };
     if now >= expires_at {
         return Err(RecoveryError::Expired);
-    }
-    let expected_digest = pepper.hmac_digest(full_token.as_bytes());
-    if !bool::from(expected_digest.ct_eq(&row.token_digest)) {
-        return Err(RecoveryError::Invalid);
     }
 
     let epoch: Option<i64> = sqlx::query_scalar(
@@ -550,6 +550,10 @@ pub async fn enroll(
     let Some(row) = row else {
         return Err(EnrollmentError::Invalid);
     };
+    let expected_digest = pepper.hmac_digest(full_token.as_bytes());
+    if !bool::from(expected_digest.ct_eq(&row.token_digest)) {
+        return Err(EnrollmentError::Invalid);
+    }
     if row.revoked_at.is_some() {
         return Err(EnrollmentError::Invalid);
     }
@@ -566,10 +570,6 @@ pub async fn enroll(
     };
     if now >= expires_at {
         return Err(EnrollmentError::Expired);
-    }
-    let expected_digest = pepper.hmac_digest(full_token.as_bytes());
-    if !bool::from(expected_digest.ct_eq(&row.token_digest)) {
-        return Err(EnrollmentError::Invalid);
     }
 
     // A valid, unconsumed token: issue the identity in the same
@@ -681,6 +681,10 @@ pub async fn authenticate_agent_credential(
     else {
         return Ok(None);
     };
+    let expected_digest = pepper.hmac_digest(full_token.as_bytes());
+    if !bool::from(expected_digest.ct_eq(&row.credential_digest)) {
+        return Ok(None);
+    }
     if row.revoked_at.is_some() {
         return Ok(None);
     }
@@ -692,10 +696,6 @@ pub async fn authenticate_agent_credential(
         .as_deref()
         .is_some_and(|after| parse_rfc3339(after).is_none_or(|deadline| now_utc() >= deadline))
     {
-        return Ok(None);
-    }
-    let expected_digest = pepper.hmac_digest(full_token.as_bytes());
-    if !bool::from(expected_digest.ct_eq(&row.credential_digest)) {
         return Ok(None);
     }
     Ok(Some(AgentAuthInfo {
@@ -1298,6 +1298,41 @@ mod tests {
         assert_eq!(
             enroll(&db, &pepper, &expired_token).await.unwrap_err(),
             EnrollmentError::Expired
+        );
+
+        // Forged secret with known consumed or expired token_id must read as Invalid,
+        // never revealing token lifecycle status prior to HMAC verification.
+        let (consumed_id, _) = split_kind_token(&full_token, ENROLLMENT_TOKEN_PREFIX).unwrap();
+        let forged_consumed = format!("{ENROLLMENT_TOKEN_PREFIX}{consumed_id}_{}", "0".repeat(64));
+        assert_eq!(
+            enroll(&db, &pepper, &forged_consumed).await.unwrap_err(),
+            EnrollmentError::Invalid
+        );
+        let forged_expired = format!("{ENROLLMENT_TOKEN_PREFIX}{token_id}_{}", "f".repeat(64));
+        assert_eq!(
+            enroll(&db, &pepper, &forged_expired).await.unwrap_err(),
+            EnrollmentError::Invalid
+        );
+
+        // Same non-oracle guarantee for recovery tokens.
+        let agent_id: String = sqlx::query_scalar("SELECT agent_id FROM agents LIMIT 1")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        let rec = create_recovery_token(
+            &db,
+            &pepper,
+            None,
+            &agent_id,
+            ENROLLMENT_TOKEN_DEFAULT_LIFETIME,
+        )
+        .await
+        .unwrap();
+        recover(&db, &pepper, &rec.token).await.unwrap();
+        let forged_rec = format!("{RECOVERY_TOKEN_PREFIX}{}_{}", rec.token_id, "0".repeat(64));
+        assert_eq!(
+            recover(&db, &pepper, &forged_rec).await.unwrap_err(),
+            RecoveryError::Invalid
         );
 
         let agents: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM agents")

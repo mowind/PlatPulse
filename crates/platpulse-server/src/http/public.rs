@@ -161,7 +161,10 @@ pub(crate) async fn login_handler(
     // 1. Strict Origin validation (design §10.2): login carries no existing
     //    session, so the configured origin is the only acceptable one. Parse
     //    only after this check so malformed input cannot bypass the boundary.
-    if !state.auth().origin_matches(headers.get(header::ORIGIN)) {
+    if !state
+        .auth()
+        .origin_matches(crate::auth::single_header(&headers, header::ORIGIN))
+    {
         return error_response(
             &request_id.0,
             StatusCode::FORBIDDEN,
@@ -218,9 +221,11 @@ pub(crate) async fn login_handler(
         );
     }
 
-    // 4. Independent login rate limit (design §10.2).
-    let limiter_key = (client.0.as_str(), body.username.as_str());
-    if state.login_limiter().is_blocked(limiter_key) {
+    // 4. Independent login rate limit (design §10.2): both per-(client,
+    //    username) and per-client-IP across distinct usernames.
+    let pair_key = (client.0.as_str(), body.username.as_str());
+    let ip_key = (client.0.as_str(), "");
+    if state.login_limiter().is_blocked(pair_key) || state.login_ip_limiter().is_blocked(ip_key) {
         return error_response(
             &request_id.0,
             StatusCode::TOO_MANY_REQUESTS,
@@ -248,7 +253,7 @@ pub(crate) async fn login_handler(
     .await
     {
         Ok((session, full_token)) => {
-            state.login_limiter().record_success(limiter_key);
+            state.login_limiter().record_success(pair_key);
             let cookie = session_cookie_header(
                 &state.auth().cookie_name,
                 &full_token,
@@ -268,18 +273,25 @@ pub(crate) async fn login_handler(
                 .into_response()
         }
         Err(LoginError::InvalidCredentials) => {
-            state.login_limiter().record_failure(limiter_key);
-            let after = serde_json::json!({ "username": body.username });
-            write_audit_event(
-                state.db(),
-                None,
-                "login_failed",
-                "user",
-                &body.username,
-                Some(&after),
-            )
-            .await
-            .ok();
+            state.login_limiter().record_failure(pair_key);
+            state.login_ip_limiter().record_failure(ip_key);
+            tracing::warn!(outcome = "login_failed", "login attempt failed");
+            if state
+                .login_audit_throttle()
+                .should_record(&client.0, &body.username)
+            {
+                let after = serde_json::json!({ "username": body.username });
+                write_audit_event(
+                    state.db(),
+                    None,
+                    "login_failed",
+                    "user",
+                    &body.username,
+                    Some(&after),
+                )
+                .await
+                .ok();
+            }
             error_response(
                 &request_id.0,
                 StatusCode::UNAUTHORIZED,
@@ -2757,9 +2769,12 @@ mod tests {
             headers,
             axum::Extension(session),
             axum::Extension(crate::http::RequestId(std::sync::Arc::from("req-ipinfo"))),
-            Json(crate::http::admin::GeoProviderUpdateRequest {
-                provider: "ipinfo".to_owned(),
-            }),
+            Bytes::from(
+                serde_json::to_vec(&crate::http::admin::GeoProviderUpdateRequest {
+                    provider: "ipinfo".to_owned(),
+                })
+                .unwrap(),
+            ),
         )
         .await;
         assert_eq!(response.status(), StatusCode::OK);
@@ -2872,9 +2887,12 @@ mod tests {
             headers,
             axum::Extension(session),
             axum::Extension(crate::http::RequestId(std::sync::Arc::from("req-geojs"))),
-            Json(crate::http::admin::GeoProviderUpdateRequest {
-                provider: "geojs".to_owned(),
-            }),
+            Bytes::from(
+                serde_json::to_vec(&crate::http::admin::GeoProviderUpdateRequest {
+                    provider: "geojs".to_owned(),
+                })
+                .unwrap(),
+            ),
         )
         .await;
         assert_eq!(response.status(), StatusCode::OK);

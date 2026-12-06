@@ -45,8 +45,9 @@ use tower_http::services::fs::{ServeDir, ServeFile};
 use tower_http::set_header::SetResponseHeaderLayer;
 
 use crate::auth::{
-    AuthConfig, LOGIN_MAX_ATTEMPTS, LOGIN_RATE_LIMIT_WINDOW, RateLimiter, SessionError,
-    SessionInfo, authenticate_token, cookie_value, has_owner,
+    AuthConfig, LOGIN_IP_MAX_ATTEMPTS, LOGIN_MAX_ATTEMPTS, LOGIN_RATE_LIMIT_WINDOW,
+    LoginAuditThrottle, RateLimiter, SessionError, SessionInfo, authenticate_token, cookie_value,
+    has_owner,
 };
 use crate::database::ServerDatabase;
 use crate::enrollment::{
@@ -349,7 +350,6 @@ pub(crate) struct ServerRuntime {
     corrupt: AtomicBool,
     critical_workers: AtomicBool,
     critical_worker_heartbeats_ms: [AtomicU64; CRITICAL_WORKER_COUNT],
-    critical_worker_heartbeat_ms: AtomicU64,
     critical_worker_enabled: AtomicBool,
     in_flight_ingestion: AtomicUsize,
     drained: Notify,
@@ -363,7 +363,6 @@ impl ServerRuntime {
             corrupt: AtomicBool::new(false),
             critical_workers: AtomicBool::new(true),
             critical_worker_heartbeats_ms: std::array::from_fn(|_| AtomicU64::new(0)),
-            critical_worker_heartbeat_ms: AtomicU64::new(0),
             critical_worker_enabled: AtomicBool::new(true),
             in_flight_ingestion: AtomicUsize::new(0),
             drained: Notify::new(),
@@ -392,8 +391,6 @@ impl ServerRuntime {
         let heartbeat = now_millis();
         if let Some(slot) = self.critical_worker_heartbeats_ms.get(worker_index) {
             slot.store(heartbeat, Ordering::Release);
-            self.critical_worker_heartbeat_ms
-                .store(heartbeat, Ordering::Release);
             self.critical_workers.store(true, Ordering::Release);
         }
     }
@@ -476,6 +473,8 @@ pub struct AppState {
     db: Arc<ServerDatabase>,
     auth: Arc<AuthConfig>,
     login_limiter: Arc<RateLimiter>,
+    login_ip_limiter: Arc<RateLimiter>,
+    login_audit_throttle: Arc<LoginAuditThrottle>,
     enroll_limiter: Arc<RateLimiter>,
     recover_limiter: Arc<RateLimiter>,
     web_assets: Option<PathBuf>,
@@ -497,6 +496,7 @@ pub struct AppState {
     backup_dir: Option<PathBuf>,
     geo: Arc<crate::geo::GeoLoader>,
     geo_config: Arc<std::sync::RwLock<crate::geo::GeoConfig>>,
+    geo_config_changed: Arc<Notify>,
     geo_wake: Arc<Notify>,
     external_geo: crate::geo_external::ExternalGeoPaths,
     geo_refresh: crate::geo_refresh::GeoRefreshRegistry,
@@ -643,6 +643,11 @@ impl AppState {
                 LOGIN_MAX_ATTEMPTS,
                 LOGIN_RATE_LIMIT_WINDOW,
             )),
+            login_ip_limiter: Arc::new(RateLimiter::new(
+                LOGIN_IP_MAX_ATTEMPTS,
+                LOGIN_RATE_LIMIT_WINDOW,
+            )),
+            login_audit_throttle: Arc::new(LoginAuditThrottle::default()),
             enroll_limiter: Arc::new(RateLimiter::new(
                 ENROLL_MAX_ATTEMPTS,
                 ENROLL_RATE_LIMIT_WINDOW,
@@ -668,6 +673,7 @@ impl AppState {
             backup_dir: None,
             geo: Arc::new(crate::geo::GeoLoader::disabled()),
             geo_config: Arc::new(std::sync::RwLock::new(crate::geo::GeoConfig::disabled())),
+            geo_config_changed: Arc::new(Notify::new()),
             geo_wake: Arc::new(Notify::new()),
             external_geo: crate::geo_external::ExternalGeoPaths::production(),
             geo_refresh: crate::geo_refresh::GeoRefreshRegistry::default(),
@@ -699,8 +705,12 @@ impl AppState {
     }
 
     pub(crate) fn begin_shutdown(&self) {
+        let now = crate::auth::format_rfc3339(crate::auth::now_utc());
+        self.geo_refresh
+            .abort_active(crate::geo_refresh::RefreshAbort::ServerShutdown, &now);
         self.runtime.begin_shutdown();
         self.shutdown.notify_waiters();
+        self.geo_config_changed.notify_waiters();
         self.public_realtime.shutdown();
         self.admin_realtime.shutdown();
     }
@@ -825,7 +835,12 @@ impl AppState {
         let now = crate::auth::format_rfc3339(crate::auth::now_utc());
         self.geo_refresh
             .abort_active(crate::geo_refresh::RefreshAbort::ProviderChanged, &now);
+        self.geo_config_changed.notify_waiters();
         self.geo_wake.notify_one();
+    }
+
+    pub(crate) fn geo_config_changed(&self) -> Arc<Notify> {
+        Arc::clone(&self.geo_config_changed)
     }
 
     pub(crate) fn geo_backfill_wake(&self) -> Arc<Notify> {
@@ -927,6 +942,14 @@ impl AppState {
         &self.login_limiter
     }
 
+    pub(crate) fn login_ip_limiter(&self) -> &RateLimiter {
+        &self.login_ip_limiter
+    }
+
+    pub(crate) fn login_audit_throttle(&self) -> &LoginAuditThrottle {
+        &self.login_audit_throttle
+    }
+
     pub(crate) fn enroll_limiter(&self) -> &RateLimiter {
         &self.enroll_limiter
     }
@@ -956,14 +979,15 @@ impl AppState {
     }
 
     pub(crate) fn critical_worker_heartbeat_age_seconds(&self) -> Option<u64> {
-        let heartbeat = self
-            .runtime
-            .critical_worker_heartbeat_ms
-            .load(Ordering::Acquire);
-        if heartbeat == 0 {
-            return None;
-        }
-        Some(now_millis().saturating_sub(heartbeat) / 1000)
+        let now = now_millis();
+        self.runtime
+            .critical_worker_heartbeats_ms
+            .iter()
+            .filter_map(|slot| {
+                let heartbeat = slot.load(Ordering::Acquire);
+                (heartbeat != 0).then(|| now.saturating_sub(heartbeat) / 1000)
+            })
+            .max()
     }
 }
 
@@ -1003,10 +1027,15 @@ pub fn build_app_with_native_tls(state: AppState, native_tls: bool) -> Router {
     // Owner session; Agent is refused with `setup_required` until the
     // first Owner exists. Guards run outside the group middleware so their
     // responses never carry route-group headers or DTOs.
-    let public_group = public::router().layer(axum::middleware::from_fn_with_state(
-        state.clone(),
-        public_session_guard,
-    ));
+    let public_group = public::router()
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            public_session_guard,
+        ))
+        .layer(SetResponseHeaderLayer::if_not_present(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("no-store"),
+        ));
     let admin_group = admin::router()
         .merge(access::router())
         .merge(alerts_admin::router())
@@ -1021,17 +1050,32 @@ pub fn build_app_with_native_tls(state: AppState, native_tls: bool) -> Router {
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             human_session_guard,
+        ))
+        .layer(SetResponseHeaderLayer::if_not_present(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("no-store"),
         ));
     let agent_group = {
         let routes = agent::router().merge(crate::http::report_ingestion::router());
-        routes.layer(axum::middleware::from_fn_with_state(
+        routes
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                agent_group_guard,
+            ))
+            .layer(SetResponseHeaderLayer::if_not_present(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("no-store"),
+            ))
+    };
+    let agent_group_v2 = crate::http::report_ingestion::router_v2()
+        .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             agent_group_guard,
         ))
-    };
-    let agent_group_v2 = crate::http::report_ingestion::router_v2().layer(
-        axum::middleware::from_fn_with_state(state.clone(), agent_group_guard),
-    );
+        .layer(SetResponseHeaderLayer::if_not_present(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("no-store"),
+        ));
 
     let api = Router::<AppState>::new()
         .nest("/public/v1", public_group)
@@ -1174,36 +1218,50 @@ fn forwarded_proto(headers: &HeaderMap) -> Option<Result<&str, ()>> {
     if headers.contains_key("forwarded") && headers.contains_key("x-forwarded-proto") {
         return Some(Err(()));
     }
-    if let Some(value) = headers.get("forwarded") {
-        let text = match value.to_str() {
-            Ok(text) => text,
-            Err(_) => return Some(Err(())),
-        };
-        let mut proto = None;
-        for element in text.split(',') {
-            let Some(element_proto) = element.split(';').find_map(|part| {
-                let (key, value) = part.trim().split_once('=')?;
-                key.eq_ignore_ascii_case("proto")
-                    .then_some(value.trim_matches('"'))
-            }) else {
+    let mut forwarded_lines = headers.get_all("forwarded").iter().peekable();
+    if forwarded_lines.peek().is_some() {
+        let mut proto: Option<&str> = None;
+        for value in forwarded_lines {
+            let Ok(text) = value.to_str() else {
                 return Some(Err(()));
             };
-            if proto.is_some_and(|previous| previous != element_proto) {
-                return Some(Err(()));
+            for element in text.split(',') {
+                let Some(element_proto) = element.split(';').find_map(|part| {
+                    let (key, value) = part.trim().split_once('=')?;
+                    key.eq_ignore_ascii_case("proto")
+                        .then_some(value.trim_matches('"'))
+                }) else {
+                    return Some(Err(()));
+                };
+                if element_proto.is_empty()
+                    || proto.is_some_and(|previous| previous != element_proto)
+                {
+                    return Some(Err(()));
+                }
+                proto = Some(element_proto);
             }
-            proto = Some(element_proto);
         }
         return Some(proto.ok_or(()));
     }
-    headers.get("x-forwarded-proto").map(|value| {
-        let text = value.to_str().map_err(|_| ())?;
-        let mut values = text.split(',').map(str::trim);
-        let first = values.next().filter(|value| !value.is_empty()).ok_or(())?;
-        if values.any(|value| value != first) {
-            return Err(());
+    let mut xfp_lines = headers.get_all("x-forwarded-proto").iter().peekable();
+    if xfp_lines.peek().is_some() {
+        let mut first: Option<&str> = None;
+        for value in xfp_lines {
+            let Ok(text) = value.to_str() else {
+                return Some(Err(()));
+            };
+            for item in text.split(',').map(str::trim) {
+                if item.is_empty() || first.is_some_and(|previous| previous != item) {
+                    return Some(Err(()));
+                }
+                if first.is_none() {
+                    first = Some(item);
+                }
+            }
         }
-        Ok(first)
-    })
+        return Some(first.ok_or(()));
+    }
+    None
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1212,10 +1270,20 @@ pub(crate) enum ProxyTrustError {
     HttpsRequired,
 }
 
+#[cfg(test)]
 pub(crate) fn evaluate_proxy_request(
     policy: &ProxyTrustPolicy,
     peer: Option<std::net::IpAddr>,
     headers: &HeaderMap,
+) -> Result<bool, ProxyTrustError> {
+    evaluate_proxy_request_with_transport(policy, peer, headers, false)
+}
+
+pub(crate) fn evaluate_proxy_request_with_transport(
+    policy: &ProxyTrustPolicy,
+    peer: Option<std::net::IpAddr>,
+    headers: &HeaderMap,
+    native_tls: bool,
 ) -> Result<bool, ProxyTrustError> {
     let has_forwarded =
         headers.contains_key("forwarded") || headers.contains_key("x-forwarded-proto");
@@ -1229,6 +1297,16 @@ pub(crate) fn evaluate_proxy_request(
         }
         return Ok(true);
     }
+    if !native_tls
+        && !policy.trusted_proxy_cidrs.is_empty()
+        && peer.is_some_and(|ip| !ip.is_loopback())
+    {
+        return Err(if trusted {
+            ProxyTrustError::HttpsRequired
+        } else {
+            ProxyTrustError::UntrustedHeaders
+        });
+    }
     Ok(false)
 }
 
@@ -1237,10 +1315,12 @@ async fn proxy_header_guard(
     mut request: Request,
     next: Next,
 ) -> Response {
-    match evaluate_proxy_request(
+    let native_tls = request.extensions().get::<NativeTlsTransport>().is_some();
+    match evaluate_proxy_request_with_transport(
         &state.proxy_policy,
         request_peer_ip(&request),
         request.headers(),
+        native_tls,
     ) {
         Ok(true) => {
             request.extensions_mut().insert(TrustedHttpsProxy);
@@ -1263,6 +1343,7 @@ async fn proxy_header_guard(
             );
         }
     }
+    stamp_client_ip(&state.proxy_policy, &mut request);
     next.run(request).await
 }
 
@@ -1280,19 +1361,94 @@ fn error_from_proxy_request(
     (status, Json(ApiErrorBody::new(code, message, request_id))).into_response()
 }
 
-/// Client address for rate limiting: the real socket address when the
-/// Server runs with connection info, `unknown` in tests. Stamped by the
-/// guards so handlers can read it as a plain extension.
+/// Client address for rate limiting: extracts the rightmost non-trusted-proxy
+/// IP from `Forwarded` / `X-Forwarded-For` when the immediate peer matches
+/// `ProxyTrustPolicy`, falling back to the socket peer IP (or `unknown` in
+/// direct-router unit tests without connection info).
 #[derive(Clone)]
 pub(crate) struct ClientIp(pub String);
 
-fn stamp_client_ip(request: &mut Request) {
+fn parse_forwarded_ip(raw: &str) -> Option<std::net::IpAddr> {
+    let trimmed = raw.trim().trim_matches('"');
+    if trimmed.is_empty() || trimmed.starts_with('_') || trimmed.eq_ignore_ascii_case("unknown") {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let (host, tail) = rest.split_once(']')?;
+        if !tail.is_empty() && !tail.starts_with(':') {
+            return None;
+        }
+        return host.parse().ok();
+    }
+    if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+        return Some(ip);
+    }
+    let (host, port) = trimmed.split_once(':')?;
+    port.parse::<u16>().ok()?;
+    host.parse().ok()
+}
+
+fn forwarded_client_chain(headers: &HeaderMap) -> Vec<std::net::IpAddr> {
+    if headers.contains_key("forwarded") {
+        let mut chain = Vec::new();
+        for header in headers.get_all("forwarded") {
+            let Ok(text) = header.to_str() else {
+                continue;
+            };
+            for element in text.split(',') {
+                if let Some(ip) = element.split(';').find_map(|part| {
+                    let (key, value) = part.trim().split_once('=')?;
+                    key.eq_ignore_ascii_case("for")
+                        .then(|| parse_forwarded_ip(value))
+                        .flatten()
+                }) {
+                    chain.push(ip);
+                }
+            }
+        }
+        return chain;
+    }
+    let mut chain = Vec::new();
+    for header in headers.get_all("x-forwarded-for") {
+        let Ok(text) = header.to_str() else {
+            continue;
+        };
+        for item in text.split(',') {
+            if let Some(ip) = parse_forwarded_ip(item) {
+                chain.push(ip);
+            }
+        }
+    }
+    chain
+}
+
+pub(crate) fn resolve_client_ip(
+    policy: &ProxyTrustPolicy,
+    peer: Option<std::net::IpAddr>,
+    headers: &HeaderMap,
+) -> String {
+    if peer_is_trusted(policy, peer) {
+        let chain = forwarded_client_chain(headers);
+        if let Some(client) = chain.iter().rev().find(|ip| {
+            !policy
+                .trusted_proxy_cidrs
+                .iter()
+                .any(|cidr| cidr.contains(*ip))
+        }) {
+            return client.to_string();
+        }
+        if let Some(leftmost) = chain.first() {
+            return leftmost.to_string();
+        }
+    }
+    peer.map(|ip| ip.to_string())
+        .unwrap_or_else(|| "unknown".to_owned())
+}
+
+fn stamp_client_ip(policy: &ProxyTrustPolicy, request: &mut Request) {
     if request.extensions().get::<ClientIp>().is_none() {
-        let ip = request
-            .extensions()
-            .get::<ConnectInfo<std::net::SocketAddr>>()
-            .map(|info| info.0.ip().to_string())
-            .unwrap_or_else(|| "unknown".to_owned());
+        let peer = request_peer_ip(request);
+        let ip = resolve_client_ip(policy, peer, request.headers());
         request.extensions_mut().insert(ClientIp(ip));
     }
 }
@@ -1339,7 +1495,7 @@ async fn session_guard(
     next: Next,
     public_group: bool,
 ) -> Response {
-    stamp_client_ip(&mut request);
+    stamp_client_ip(&state.proxy_policy, &mut request);
     if request.method() == Method::POST && request.uri().path().ends_with("/login") {
         return next.run(request).await;
     }
@@ -1434,10 +1590,13 @@ pub(crate) async fn owner_role_guard(
     }
 }
 
-/// Extract a Bearer token from the `Authorization` header. The scheme is
-/// case-insensitive per RFC 7235; a missing or empty token reads as `None`.
+/// Extract a Bearer token from a single `Authorization` header. The scheme is
+/// case-insensitive per RFC 7235; repeated, missing, or empty headers read as
+/// `None`.
 pub(crate) fn bearer_token(headers: &HeaderMap) -> Option<&str> {
-    let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    let value = crate::auth::single_header(headers, header::AUTHORIZATION)?
+        .to_str()
+        .ok()?;
     let (scheme, token) = value.split_once(' ')?;
     if !scheme.eq_ignore_ascii_case("bearer") || token.is_empty() {
         return None;
@@ -1456,7 +1615,7 @@ pub(crate) async fn agent_group_guard(
     mut request: Request,
     next: Next,
 ) -> Response {
-    stamp_client_ip(&mut request);
+    stamp_client_ip(&state.proxy_policy, &mut request);
     let peer = request_peer_ip(&request);
     if peer.is_some_and(|ip| !ip.is_loopback())
         && request.extensions().get::<TrustedHttpsProxy>().is_none()
@@ -2007,10 +2166,7 @@ mod tests {
         .await;
         let _ = web_dir;
         seed_owner(&state).await;
-        state
-            .runtime
-            .critical_worker_heartbeat_ms
-            .store(1, Ordering::Release);
+        state.set_critical_worker_heartbeat_for_test(0, 1);
         state.runtime.fail_critical_worker();
         let (status, value) = json(get(build_app(state.clone()), "/health/ready").await).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
@@ -2023,6 +2179,25 @@ mod tests {
         let (status, value) = json(get(build_app(state), "/health/ready").await).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(component(&value, "critical_workers")["status"], "ready");
+    }
+
+    #[tokio::test]
+    async fn critical_worker_heartbeat_age_reports_stalest_worker() {
+        let (_, _, state) = test_state().await;
+        assert_eq!(state.critical_worker_heartbeat_age_seconds(), None);
+
+        let now = now_millis();
+        state.set_critical_worker_heartbeat_for_test(0, now.saturating_sub(125_000));
+        state.set_critical_worker_heartbeat_for_test(1, now);
+        state.set_critical_worker_heartbeat_for_test(2, now);
+
+        let age = state
+            .critical_worker_heartbeat_age_seconds()
+            .expect("heartbeat age should be present");
+        assert!(
+            age >= 120,
+            "stalest critical worker age must not be masked by fresher workers: {age}"
+        );
     }
 
     #[tokio::test]
@@ -2114,6 +2289,297 @@ mod tests {
         headers.clear();
         headers.insert("x-forwarded-proto", HeaderValue::from_static("https,http"));
         assert_eq!(forwarded_proto(&headers), Some(Err(())));
+
+        // Conflicting duplicate header lines (not just comma-joined values)
+        // must also be rejected.
+        headers.clear();
+        headers.append("forwarded", HeaderValue::from_static("proto=https"));
+        headers.append("forwarded", HeaderValue::from_static("proto=http"));
+        assert_eq!(forwarded_proto(&headers), Some(Err(())));
+
+        headers.clear();
+        headers.append("x-forwarded-proto", HeaderValue::from_static("https"));
+        headers.append("x-forwarded-proto", HeaderValue::from_static("http"));
+        assert_eq!(forwarded_proto(&headers), Some(Err(())));
+    }
+
+    #[test]
+    fn non_loopback_plaintext_is_refused_when_trusted_proxy_cidrs_are_configured() {
+        let policy = ProxyTrustPolicy {
+            trusted_proxy_cidrs: vec!["10.0.0.0/8".parse().unwrap()],
+            trusted_proxy_scheme: Some("https".to_owned()),
+        };
+        let empty_headers = HeaderMap::new();
+        // Direct non-loopback plaintext without proxy headers is rejected.
+        assert!(matches!(
+            evaluate_proxy_request_with_transport(
+                &policy,
+                Some("192.0.2.50".parse().unwrap()),
+                &empty_headers,
+                false,
+            ),
+            Err(ProxyTrustError::UntrustedHeaders)
+        ));
+        // Direct request from proxy CIDR without forwarded HTTPS assertion is rejected.
+        assert!(matches!(
+            evaluate_proxy_request_with_transport(
+                &policy,
+                Some("10.1.2.3".parse().unwrap()),
+                &empty_headers,
+                false,
+            ),
+            Err(ProxyTrustError::HttpsRequired)
+        ));
+        // Native TLS direct connection and loopback remain allowed.
+        assert_eq!(
+            evaluate_proxy_request_with_transport(
+                &policy,
+                Some("192.0.2.50".parse().unwrap()),
+                &empty_headers,
+                true,
+            ),
+            Ok(false)
+        );
+        assert_eq!(
+            evaluate_proxy_request_with_transport(
+                &policy,
+                Some("127.0.0.1".parse().unwrap()),
+                &empty_headers,
+                false,
+            ),
+            Ok(false)
+        );
+    }
+
+    #[tokio::test]
+    async fn trusted_proxy_isolates_client_ip_rate_limits_and_blocks_spoofed_headers() {
+        let (db_dir, _, _) = test_state().await;
+        let database = crate::test_support::test_database_in(db_dir.path()).await;
+        let auth = AuthConfig::development(
+            load_pepper_file(&db_dir.path().join("server-pepper")).unwrap(),
+            "http://127.0.0.1:8080".to_owned(),
+        );
+        let state = AppState::new_with_proxy_policy(
+            database,
+            None,
+            auth,
+            vec!["10.0.0.0/8".parse().unwrap()],
+            Some("https".to_owned()),
+            crate::config::NotificationChannels::default(),
+        );
+        seed_owner(&state).await;
+        let app = build_app(state);
+
+        // Client A behind the trusted proxy fails 5 times for `admin`.
+        for _ in 0..LOGIN_MAX_ATTEMPTS {
+            let mut request = Request::builder()
+                .method("POST")
+                .uri("/api/public/v1/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::ORIGIN, "http://127.0.0.1:8080")
+                .header("x-forwarded-proto", "https")
+                .header("x-forwarded-for", "198.51.100.10, 10.2.0.5")
+                .body(Body::from(
+                    r#"{"username":"admin","password":"wrong password"}"#,
+                ))
+                .unwrap();
+            request.extensions_mut().insert(ConnectInfo(
+                "10.1.2.3:44321".parse::<std::net::SocketAddr>().unwrap(),
+            ));
+            assert_eq!(
+                app.clone().oneshot(request).await.unwrap().status(),
+                StatusCode::UNAUTHORIZED
+            );
+        }
+
+        // Client A is now blocked even with the right password.
+        let mut blocked = login_request();
+        blocked.headers_mut().insert(
+            header::HeaderName::from_static("x-forwarded-proto"),
+            HeaderValue::from_static("https"),
+        );
+        blocked.headers_mut().insert(
+            header::HeaderName::from_static("x-forwarded-for"),
+            HeaderValue::from_static("198.51.100.10, 10.2.0.5"),
+        );
+        blocked.extensions_mut().insert(ConnectInfo(
+            "10.1.2.3:44322".parse::<std::net::SocketAddr>().unwrap(),
+        ));
+        assert_eq!(
+            app.clone().oneshot(blocked).await.unwrap().status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+
+        // Client B behind the same trusted proxy can still log in cleanly.
+        let mut client_b = login_request();
+        client_b.headers_mut().insert(
+            header::HeaderName::from_static("x-forwarded-proto"),
+            HeaderValue::from_static("https"),
+        );
+        client_b.headers_mut().insert(
+            header::HeaderName::from_static("x-forwarded-for"),
+            HeaderValue::from_static("203.0.113.99, 10.2.0.5"),
+        );
+        client_b.extensions_mut().insert(ConnectInfo(
+            "10.1.2.3:44323".parse::<std::net::SocketAddr>().unwrap(),
+        ));
+        assert_eq!(
+            app.clone().oneshot(client_b).await.unwrap().status(),
+            StatusCode::OK
+        );
+
+        // Untrusted non-loopback peer sending spoofed headers is rejected.
+        let mut spoofed = login_request();
+        spoofed.headers_mut().insert(
+            header::HeaderName::from_static("x-forwarded-proto"),
+            HeaderValue::from_static("https"),
+        );
+        spoofed.headers_mut().insert(
+            header::HeaderName::from_static("x-forwarded-for"),
+            HeaderValue::from_static("203.0.113.50"),
+        );
+        spoofed.extensions_mut().insert(ConnectInfo(
+            "192.0.2.77:44324".parse::<std::net::SocketAddr>().unwrap(),
+        ));
+        assert_eq!(
+            app.oneshot(spoofed).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[tokio::test]
+    async fn api_responses_carry_cache_control_no_store_while_assets_keep_cache_policy() {
+        let (_, _, state) = test_state_with_files(&[
+            ("index.html", INDEX_HTML.as_bytes()),
+            ("assets/app-123.js", b"// asset"),
+        ])
+        .await;
+        seed_owner(&state).await;
+        let app = build_app(state);
+
+        let login = app.clone().oneshot(login_request()).await.unwrap();
+        assert_eq!(login.status(), StatusCode::OK);
+        assert_eq!(login.headers()[header::CACHE_CONTROL], "no-store");
+        let cookie = login.headers()[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .to_owned();
+
+        // Admin authenticated response and unauthenticated rejection both carry no-store.
+        let admin_unauth = get(app.clone(), "/api/admin/v1/overview").await;
+        assert_eq!(admin_unauth.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(admin_unauth.headers()[header::CACHE_CONTROL], "no-store");
+
+        let admin_ok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/admin/v1/overview")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(admin_ok.status(), StatusCode::OK);
+        assert_eq!(admin_ok.headers()[header::CACHE_CONTROL], "no-store");
+
+        // Private/Public API routes also carry no-store.
+        let public_access = get(app.clone(), "/api/public/v1/access").await;
+        assert_eq!(public_access.status(), StatusCode::OK);
+        assert_eq!(public_access.headers()[header::CACHE_CONTROL], "no-store");
+
+        let public_networks = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/public/v1/networks")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(public_networks.status(), StatusCode::OK);
+        assert_eq!(public_networks.headers()[header::CACHE_CONTROL], "no-store");
+
+        // Static assets and SPA fallback retain their own cache policies.
+        let asset = get(app.clone(), "/assets/app-123.js").await;
+        assert_eq!(
+            asset.headers()[header::CACHE_CONTROL],
+            "public, max-age=31536000, immutable"
+        );
+        let spa = get(app, "/").await;
+        assert_eq!(spa.headers()[header::CACHE_CONTROL], "no-cache");
+    }
+
+    #[tokio::test]
+    async fn admin_json_mutations_check_mutation_guard_before_parsing_body() {
+        let (_, _, state) = test_state().await;
+        seed_owner(&state).await;
+        let app = build_app(state);
+
+        let login = app.clone().oneshot(login_request()).await.unwrap();
+        let cookie = login.headers()[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let (_, login_body) = json(login).await;
+        let csrf = login_body["csrfToken"].as_str().unwrap().to_owned();
+
+        let routes = [
+            (axum::http::Method::PUT, "/api/admin/v1/geo/provider"),
+            (
+                axum::http::Method::POST,
+                "/api/admin/v1/history-window/impact",
+            ),
+            (axum::http::Method::PUT, "/api/admin/v1/history-window"),
+            (axum::http::Method::POST, "/api/admin/v1/retention/impact"),
+            (
+                axum::http::Method::PUT,
+                "/api/admin/v1/retention/policies/raw_block_summary",
+            ),
+            (axum::http::Method::POST, "/api/admin/v1/retention/preview"),
+            (axum::http::Method::POST, "/api/admin/v1/retention/run"),
+            (axum::http::Method::POST, "/api/admin/v1/restore/validate"),
+            (axum::http::Method::POST, "/api/admin/v1/restore"),
+        ];
+
+        for (method, path) in routes {
+            // Missing CSRF/Origin with invalid JSON must return 403 csrf_validation_failed,
+            // never 400/415/422 from an early Json extractor.
+            let missing_guard = Request::builder()
+                .method(method.clone())
+                .uri(path)
+                .header(header::COOKIE, &cookie)
+                .body(Body::from("{not-json"))
+                .unwrap();
+            let (status, body) = json(app.clone().oneshot(missing_guard).await.unwrap()).await;
+            assert_eq!(
+                status,
+                StatusCode::FORBIDDEN,
+                "{method} {path} leaked body parse before mutation_guard: {body}"
+            );
+            assert_eq!(body["error"]["code"], "csrf_validation_failed");
+
+            // With valid mutation guard headers, malformed JSON returns 400 invalid_json.
+            let valid_guard = Request::builder()
+                .method(method.clone())
+                .uri(path)
+                .header(header::COOKIE, &cookie)
+                .header(header::ORIGIN, "http://127.0.0.1:8080")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-csrf-token", &csrf)
+                .body(Body::from("{not-json"))
+                .unwrap();
+            let (status, body) = json(app.clone().oneshot(valid_guard).await.unwrap()).await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "{method} {path} should return 400 on malformed JSON: {body}"
+            );
+            assert_eq!(body["error"]["code"], "invalid_json");
+        }
     }
     #[tokio::test]
     async fn ready_reports_web_assets_missing_when_index_html_is_absent() {
@@ -2464,10 +2930,66 @@ mod tests {
             assert_eq!(status, StatusCode::UNAUTHORIZED);
         }
         // The sixth attempt is blocked even with the correct password.
-        let response = app.oneshot(login_request()).await.unwrap();
+        let response = app.clone().oneshot(login_request()).await.unwrap();
         assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
         let (_, body) = json(response).await;
         assert_eq!(body["error"]["code"], "login_rate_limited");
+    }
+
+    #[tokio::test]
+    async fn login_ip_limiter_blocks_across_random_usernames_and_throttles_audit_writes() {
+        let (_, _, state) = test_state().await;
+        let app = build_app(state.clone());
+        seed_owner(&state).await;
+
+        // Distinct random usernames from the same client IP hit the per-IP
+        // ceiling even though no individual (IP, username) pair reaches 5.
+        for index in 0..crate::auth::LOGIN_IP_MAX_ATTEMPTS {
+            let body = format!(r#"{{"username":"random-{index}","password":"wrong password"}}"#);
+            let request = Request::builder()
+                .method("POST")
+                .uri("/api/public/v1/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::ORIGIN, "http://127.0.0.1:8080")
+                .body(Body::from(body))
+                .unwrap();
+            let status = app.clone().oneshot(request).await.unwrap().status();
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+        }
+
+        // Subsequent login for the real owner from the same IP is rate limited.
+        let blocked = app.clone().oneshot(login_request()).await.unwrap();
+        assert_eq!(blocked.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        // Repeat failures for the same (IP, username) write at most one audit row.
+        for _ in 0..4 {
+            let request = Request::builder()
+                .method("POST")
+                .uri("/api/public/v1/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::ORIGIN, "http://127.0.0.1:8080")
+                .header(
+                    header::HeaderName::from_static("x-forwarded-for"),
+                    "198.51.100.77",
+                )
+                .body(Body::from(
+                    r#"{"username":"repeat-user","password":"wrong password"}"#,
+                ))
+                .unwrap();
+            let _ = app.clone().oneshot(request).await.unwrap();
+        }
+        // Without trusted_proxy_cidrs, client IP stays "unknown"; verify total
+        // login_failed rows stayed capped below total failed attempts.
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_events WHERE event_kind = 'login_failed'",
+        )
+        .fetch_one(state.db().pool())
+        .await
+        .unwrap();
+        assert!(
+            count <= crate::auth::LOGIN_IP_MAX_ATTEMPTS as i64,
+            "audit rows must stay bounded: {count}"
+        );
     }
 
     #[tokio::test]

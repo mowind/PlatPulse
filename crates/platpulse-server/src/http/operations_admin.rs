@@ -136,6 +136,7 @@ pub struct RetentionPreviewDto {
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
+#[cfg_attr(test, derive(Serialize))]
 #[serde(rename_all = "camelCase")]
 pub struct RetentionPreviewRequest {
     /// Restrict the preview to these families; absent means every enabled and
@@ -144,6 +145,7 @@ pub struct RetentionPreviewRequest {
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
+#[cfg_attr(test, derive(Serialize))]
 #[serde(rename_all = "camelCase")]
 pub struct RetentionImpactRequest {
     pub family: String,
@@ -170,6 +172,7 @@ pub struct RetentionBounds {
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
+#[cfg_attr(test, derive(Serialize))]
 #[serde(rename_all = "camelCase")]
 pub struct RetentionPolicyUpdateRequest {
     pub retention_days: i64,
@@ -200,6 +203,7 @@ pub struct HistoryWindowResponse {
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
+#[cfg_attr(test, derive(Serialize))]
 #[serde(rename_all = "camelCase")]
 pub struct HistoryWindowUpdateRequest {
     pub window_days: i64,
@@ -207,6 +211,7 @@ pub struct HistoryWindowUpdateRequest {
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
+#[cfg_attr(test, derive(Serialize))]
 #[serde(rename_all = "camelCase")]
 pub struct HistoryWindowImpactRequest {
     pub window_days: i64,
@@ -288,11 +293,16 @@ pub(crate) async fn history_window_impact(
     headers: HeaderMap,
     Extension(principal): Extension<AuthenticatedSession>,
     Extension(request_id): Extension<RequestId>,
-    Json(request): Json<HistoryWindowImpactRequest>,
+    body: axum::body::Bytes,
 ) -> Response {
     if let Some(response) = mutation_guard(&headers, &principal, state.auth(), &request_id, true) {
         return response;
     }
+    let request: HistoryWindowImpactRequest =
+        match crate::http::admin::parse_json_body(&body, &request_id.0) {
+            Ok(request) => request,
+            Err(response) => return *response,
+        };
     let family = crate::retention::FAMILY_RAW_BLOCK_SUMMARY;
     if let Err(message) = crate::retention::validate_policy_days(family, request.window_days) {
         return (
@@ -348,11 +358,16 @@ pub(crate) async fn update_history_window(
     headers: HeaderMap,
     Extension(principal): Extension<AuthenticatedSession>,
     Extension(request_id): Extension<RequestId>,
-    Json(request): Json<HistoryWindowUpdateRequest>,
+    body: axum::body::Bytes,
 ) -> Response {
     if let Some(response) = mutation_guard(&headers, &principal, state.auth(), &request_id, true) {
         return response;
     }
+    let request: HistoryWindowUpdateRequest =
+        match crate::http::admin::parse_json_body(&body, &request_id.0) {
+            Ok(request) => request,
+            Err(response) => return *response,
+        };
     if let Err(error) = crate::retention::ensure_seeded(state.db().pool()).await {
         return storage_failure(&state, &request_id.0, &error);
     }
@@ -473,6 +488,7 @@ pub(crate) async fn update_history_window(
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
+#[cfg_attr(test, derive(Serialize))]
 #[serde(rename_all = "camelCase")]
 pub struct RetentionRunRequest {
     /// The confirmed impact preview. A run never re-estimates impact: the plan
@@ -546,6 +562,7 @@ pub struct DoctorOverview {
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
+#[cfg_attr(test, derive(Serialize))]
 #[serde(rename_all = "camelCase")]
 pub struct RestoreValidateRequest {
     pub artifact_id: String,
@@ -584,6 +601,7 @@ pub struct RestoreValidation {
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
+#[cfg_attr(test, derive(Serialize))]
 #[serde(rename_all = "camelCase")]
 pub struct RestoreSubmitRequest {
     pub artifact_id: String,
@@ -1127,11 +1145,16 @@ pub(crate) async fn retention_impact(
     headers: HeaderMap,
     Extension(principal): Extension<AuthenticatedSession>,
     Extension(request_id): Extension<RequestId>,
-    Json(request): Json<RetentionImpactRequest>,
+    body: axum::body::Bytes,
 ) -> Response {
     if let Some(response) = mutation_guard(&headers, &principal, state.auth(), &request_id, true) {
         return response;
     }
+    let request: RetentionImpactRequest =
+        match crate::http::admin::parse_json_body(&body, &request_id.0) {
+            Ok(request) => request,
+            Err(response) => return *response,
+        };
     let Some(catalog) = crate::retention::catalog_family(&request.family) else {
         return (
             StatusCode::BAD_REQUEST,
@@ -1209,11 +1232,16 @@ pub(crate) async fn update_retention_policy(
     headers: HeaderMap,
     Extension(principal): Extension<AuthenticatedSession>,
     Extension(request_id): Extension<RequestId>,
-    Json(request): Json<RetentionPolicyUpdateRequest>,
+    body: axum::body::Bytes,
 ) -> Response {
     if let Some(response) = mutation_guard(&headers, &principal, state.auth(), &request_id, true) {
         return response;
     }
+    let request: RetentionPolicyUpdateRequest =
+        match crate::http::admin::parse_json_body(&body, &request_id.0) {
+            Ok(request) => request,
+            Err(response) => return *response,
+        };
     let Some(catalog) = crate::retention::catalog_family(&family) else {
         return (
             StatusCode::NOT_FOUND,
@@ -1390,11 +1418,16 @@ pub(crate) async fn retention_preview(
     headers: HeaderMap,
     Extension(principal): Extension<AuthenticatedSession>,
     Extension(request_id): Extension<RequestId>,
-    Json(request): Json<RetentionPreviewRequest>,
+    body: axum::body::Bytes,
 ) -> Response {
     if let Some(response) = mutation_guard(&headers, &principal, state.auth(), &request_id, true) {
         return response;
     }
+    let request: RetentionPreviewRequest =
+        match crate::http::admin::parse_json_body(&body, &request_id.0) {
+            Ok(request) => request,
+            Err(response) => return *response,
+        };
     match crate::retention::create_preview(
         state.db().pool(),
         &principal.0.user_id,
@@ -1449,11 +1482,16 @@ pub(crate) async fn retention_run(
     headers: HeaderMap,
     Extension(principal): Extension<AuthenticatedSession>,
     Extension(request_id): Extension<RequestId>,
-    Json(request): Json<RetentionRunRequest>,
+    body: axum::body::Bytes,
 ) -> Response {
     if let Some(response) = mutation_guard(&headers, &principal, state.auth(), &request_id, true) {
         return response;
     }
+    let request: RetentionRunRequest =
+        match crate::http::admin::parse_json_body(&body, &request_id.0) {
+            Ok(request) => request,
+            Err(response) => return *response,
+        };
     // The command identity is validated before any work: a blank or oversized
     // requestId can never be recorded, so refusing it early keeps the ledger
     // keys bounded and the browser's retry meaningful.
@@ -1927,11 +1965,16 @@ pub(crate) async fn restore_validate(
     headers: HeaderMap,
     Extension(principal): Extension<AuthenticatedSession>,
     Extension(request_id): Extension<RequestId>,
-    Json(request): Json<RestoreValidateRequest>,
+    body: axum::body::Bytes,
 ) -> Response {
     if let Some(response) = mutation_guard(&headers, &principal, state.auth(), &request_id, true) {
         return response;
     }
+    let request: RestoreValidateRequest =
+        match crate::http::admin::parse_json_body(&body, &request_id.0) {
+            Ok(request) => request,
+            Err(response) => return *response,
+        };
     let identity =
         match crate::restore::load_identity(state.db().pool(), &request.artifact_id).await {
             Ok(Some(identity)) => identity,
@@ -2025,11 +2068,16 @@ pub(crate) async fn restore_submit(
     headers: HeaderMap,
     Extension(principal): Extension<AuthenticatedSession>,
     Extension(request_id): Extension<RequestId>,
-    Json(request): Json<RestoreSubmitRequest>,
+    body: axum::body::Bytes,
 ) -> Response {
     if let Some(response) = mutation_guard(&headers, &principal, state.auth(), &request_id, true) {
         return response;
     }
+    let request: RestoreSubmitRequest =
+        match crate::http::admin::parse_json_body(&body, &request_id.0) {
+            Ok(request) => request,
+            Err(response) => return *response,
+        };
     let identity =
         match crate::restore::load_identity(state.db().pool(), &request.artifact_id).await {
             Ok(Some(identity)) => identity,
@@ -2670,6 +2718,10 @@ mod tests {
         serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap()
     }
 
+    fn json_body(value: &impl Serialize) -> axum::body::Bytes {
+        axum::body::Bytes::from(serde_json::to_vec(value).unwrap())
+    }
+
     /// Compose the impact preview the Admin page confirms (issue #210).
     async fn preview_retention(state: &AppState, families: Option<Vec<String>>) -> Value {
         let response = retention_preview(
@@ -2677,7 +2729,7 @@ mod tests {
             mutation_headers(),
             Extension(session()),
             Extension(request_id()),
-            Json(RetentionPreviewRequest { families }),
+            json_body(&RetentionPreviewRequest { families }),
         )
         .await;
         let status = response.status();
@@ -2713,7 +2765,7 @@ mod tests {
             mutation_headers(),
             Extension(session()),
             Extension(request_id()),
-            Json(RetentionRunRequest {
+            json_body(&RetentionRunRequest {
                 preview_id: preview_id.to_owned(),
                 request_id: command_id.to_owned(),
             }),
@@ -2838,7 +2890,7 @@ mod tests {
                 mutation_headers(),
                 Extension(session()),
                 Extension(request_id()),
-                Json(RetentionPreviewRequest {
+                json_body(&RetentionPreviewRequest {
                     families: Some(families),
                 }),
             )
@@ -2871,7 +2923,7 @@ mod tests {
             mutation_headers(),
             Extension(session()),
             Extension(request_id()),
-            Json(RetentionRunRequest {
+            json_body(&RetentionRunRequest {
                 preview_id: "rp-missing".to_owned(),
                 request_id: command_request_id(),
             }),
@@ -3190,7 +3242,7 @@ mod tests {
             mutation_headers(),
             Extension(session()),
             Extension(request_id()),
-            Json(RetentionPolicyUpdateRequest {
+            json_body(&RetentionPolicyUpdateRequest {
                 retention_days: 14,
                 expected_policy_version: stale,
             }),
@@ -3239,7 +3291,7 @@ mod tests {
             mutation_headers(),
             Extension(session()),
             Extension(request_id()),
-            Json(RetentionPolicyUpdateRequest {
+            json_body(&RetentionPolicyUpdateRequest {
                 retention_days: 14,
                 expected_policy_version: current_version.clone(),
             }),
@@ -3263,7 +3315,7 @@ mod tests {
             Extension(request_id()),
             // Bounds are validated before the version check, so a stale version
             // can never turn a rejected value into an accepted one.
-            Json(RetentionPolicyUpdateRequest {
+            json_body(&RetentionPolicyUpdateRequest {
                 retention_days: 999,
                 expected_policy_version: current_version,
             }),
@@ -3293,7 +3345,7 @@ mod tests {
             mutation_headers(),
             Extension(session()),
             Extension(request_id()),
-            Json(HistoryWindowUpdateRequest {
+            json_body(&HistoryWindowUpdateRequest {
                 window_days: 14,
                 confirmed: true,
             }),
@@ -3324,7 +3376,7 @@ mod tests {
             mutation_headers(),
             Extension(session()),
             Extension(request_id()),
-            Json(HistoryWindowUpdateRequest {
+            json_body(&HistoryWindowUpdateRequest {
                 window_days: 31,
                 confirmed: true,
             }),
@@ -3337,7 +3389,7 @@ mod tests {
             mutation_headers(),
             Extension(session()),
             Extension(request_id()),
-            Json(HistoryWindowUpdateRequest {
+            json_body(&HistoryWindowUpdateRequest {
                 window_days: 15,
                 confirmed: false,
             }),
@@ -3358,7 +3410,7 @@ mod tests {
             mutation_headers(),
             Extension(session()),
             Extension(request_id()),
-            Json(RetentionImpactRequest {
+            json_body(&RetentionImpactRequest {
                 family: "raw_block_summary".to_owned(),
                 retention_days: 30,
             }),
@@ -4474,7 +4526,7 @@ mod tests {
             mutation_headers(),
             Extension(session()),
             Extension(request_id()),
-            Json(RestoreValidateRequest {
+            json_body(&RestoreValidateRequest {
                 artifact_id: artifact_id.clone(),
             }),
         )
@@ -4497,7 +4549,7 @@ mod tests {
             mutation_headers(),
             Extension(session()),
             Extension(request_id()),
-            Json(RestoreValidateRequest {
+            json_body(&RestoreValidateRequest {
                 artifact_id: "unknown".to_owned(),
             }),
         )
@@ -4512,7 +4564,7 @@ mod tests {
             mutation_headers(),
             Extension(session()),
             Extension(request_id()),
-            Json(RestoreSubmitRequest {
+            json_body(&RestoreSubmitRequest {
                 artifact_id: artifact_id.clone(),
                 confirmation: "wrong-name.db".to_owned(),
             }),
@@ -4528,7 +4580,7 @@ mod tests {
             mutation_headers(),
             Extension(session()),
             Extension(request_id()),
-            Json(RestoreSubmitRequest {
+            json_body(&RestoreSubmitRequest {
                 artifact_id: artifact_id.clone(),
                 confirmation: filename.clone(),
             }),
@@ -4588,7 +4640,7 @@ mod tests {
             mutation_headers(),
             Extension(session()),
             Extension(request_id()),
-            Json(RestoreValidateRequest {
+            json_body(&RestoreValidateRequest {
                 artifact_id: artifact_id.clone(),
             }),
         )
@@ -4739,7 +4791,7 @@ mod tests {
                         mutation_headers(),
                         Extension(session()),
                         Extension(request_id()),
-                        Json(RetentionPolicyUpdateRequest {
+                        json_body(&RetentionPolicyUpdateRequest {
                             retention_days: days_a,
                             expected_policy_version: ver,
                         }),
@@ -4759,7 +4811,7 @@ mod tests {
                         mutation_headers(),
                         Extension(session()),
                         Extension(request_id()),
-                        Json(RetentionPolicyUpdateRequest {
+                        json_body(&RetentionPolicyUpdateRequest {
                             retention_days: days_b,
                             expected_policy_version: ver,
                         }),

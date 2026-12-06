@@ -23,7 +23,7 @@ use utoipa::ToSchema;
 
 use crate::auth::{
     IdentityError, SiteAccessMode, authorization_generation, count_enabled_owners, format_rfc3339,
-    hash_password, now_utc, revoke_user_sessions, site_access_mode, validate_password,
+    hash_password_async, now_utc, revoke_user_sessions, site_access_mode, validate_password,
     validate_username,
 };
 use crate::http::admin::{mutation_error, mutation_guard_ok, storage_failure};
@@ -274,7 +274,7 @@ pub(crate) async fn create_person(
             &["role"],
         );
     }
-    let password_hash = match hash_password(body.password.as_bytes()) {
+    let password_hash = match hash_password_async(body.password.as_bytes().to_vec()).await {
         Ok(hash) => hash,
         Err(error) => {
             tracing::error!(error = %error, "password hashing failed");
@@ -690,7 +690,7 @@ pub(crate) async fn reset_person_password(
     if let Err(reason) = validate_password(&body.password) {
         return field_error(&request_id.0, "invalid_password", reason, &["password"]);
     }
-    let password_hash = match hash_password(body.password.as_bytes()) {
+    let password_hash = match hash_password_async(body.password.as_bytes().to_vec()).await {
         Ok(hash) => hash,
         Err(error) => {
             tracing::error!(error = %error, "password hashing failed");

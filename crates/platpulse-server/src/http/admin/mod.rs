@@ -113,14 +113,14 @@ pub(crate) fn mutation_guard_ok(
     state: &AppState,
     session: &AuthenticatedSession,
 ) -> bool {
-    let content_type_valid = headers
-        .get(header::CONTENT_TYPE)
+    let content_type_valid = crate::auth::single_header(headers, header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.split(';').next())
         .is_some_and(|media_type| media_type.trim().eq_ignore_ascii_case("application/json"));
-    let origin_valid = state.auth().origin_matches(headers.get(header::ORIGIN));
-    let csrf_valid = headers
-        .get("x-csrf-token")
+    let origin_valid = state
+        .auth()
+        .origin_matches(crate::auth::single_header(headers, header::ORIGIN));
+    let csrf_valid = crate::auth::single_header(headers, "x-csrf-token")
         .and_then(|value| value.to_str().ok())
         .is_some_and(|token| bool::from(token.as_bytes().ct_eq(session.0.csrf_token.as_bytes())));
     content_type_valid && origin_valid && csrf_valid
@@ -194,14 +194,12 @@ pub(crate) fn mutation_guard(
     require_json_body: bool,
 ) -> Option<Response> {
     let content_type_valid = !require_json_body
-        || headers
-            .get(header::CONTENT_TYPE)
+        || crate::auth::single_header(headers, header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.split(';').next())
             .is_some_and(|media_type| media_type.trim().eq_ignore_ascii_case("application/json"));
-    let origin_valid = auth.origin_matches(headers.get(header::ORIGIN));
-    let csrf_valid = headers
-        .get("x-csrf-token")
+    let origin_valid = auth.origin_matches(crate::auth::single_header(headers, header::ORIGIN));
+    let csrf_valid = crate::auth::single_header(headers, "x-csrf-token")
         .and_then(|value| value.to_str().ok())
         .is_some_and(|token| bool::from(token.as_bytes().ct_eq(principal.0.csrf_token.as_bytes())));
     if !content_type_valid || !origin_valid || !csrf_valid {
@@ -213,6 +211,22 @@ pub(crate) fn mutation_guard(
         ));
     }
     None
+}
+
+/// Deserialize a JSON request body after `mutation_guard` has validated the
+/// browser trust boundary.
+pub(crate) fn parse_json_body<T: serde::de::DeserializeOwned>(
+    body: &[u8],
+    request_id: &str,
+) -> Result<T, Box<Response>> {
+    serde_json::from_slice(body).map_err(|_| {
+        Box::new(mutation_error(
+            request_id,
+            StatusCode::BAD_REQUEST,
+            "invalid_json",
+            "request body is invalid",
+        ))
+    })
 }
 
 pub fn router() -> Router<AppState> {

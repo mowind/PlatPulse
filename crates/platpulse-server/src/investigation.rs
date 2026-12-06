@@ -1560,7 +1560,7 @@ fn series_key_columns(schema: &HistorySchema) -> &'static str {
 }
 
 /// The statics one grain's rows are measured into.
-#[derive(Debug, FromRow)]
+#[derive(Debug, Default, FromRow)]
 struct TierStats {
     point_count: i64,
     sample_count: i64,
@@ -1568,6 +1568,57 @@ struct TierStats {
     last_observed_at: Option<String>,
     cadence_seconds: Option<i64>,
     longest_gap_seconds: Option<i64>,
+}
+
+fn pick_extreme_instant(
+    left: Option<String>,
+    right: Option<String>,
+    pick_max: bool,
+) -> Option<String> {
+    match (left, right) {
+        (Some(a), Some(b)) => {
+            let take_b = match (canonical_instant(&a), canonical_instant(&b)) {
+                (Some(ta), Some(tb)) => {
+                    if pick_max {
+                        tb > ta
+                    } else {
+                        tb < ta
+                    }
+                }
+                _ => {
+                    if pick_max {
+                        b > a
+                    } else {
+                        b < a
+                    }
+                }
+            };
+            Some(if take_b { b } else { a })
+        }
+        (a, b) => a.or(b),
+    }
+}
+
+impl TierStats {
+    fn merge(&mut self, other: TierStats) {
+        self.point_count += other.point_count;
+        self.sample_count += other.sample_count;
+        self.first_observed_at = pick_extreme_instant(
+            self.first_observed_at.take(),
+            other.first_observed_at,
+            false,
+        );
+        self.last_observed_at =
+            pick_extreme_instant(self.last_observed_at.take(), other.last_observed_at, true);
+        self.cadence_seconds = match (self.cadence_seconds, other.cadence_seconds) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        self.longest_gap_seconds = match (self.longest_gap_seconds, other.longest_gap_seconds) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+    }
 }
 
 /// The widest interval one grain holds, with the two observations that bound it.
@@ -1844,13 +1895,25 @@ fn grid_expected_points(
     ledger: &[LedgerRow],
     span: (OffsetDateTime, OffsetDateTime),
     grain_seconds: i64,
+    earliest_owned_at: Option<OffsetDateTime>,
 ) -> i64 {
     let (from, to) = span;
     ledger
         .iter()
         .filter_map(|row| canonical_instant(&row.first_observed_at))
-        .map(|first| aligned_count(from.max(first), to, grain_seconds))
+        .map(|first| {
+            let effective_first = earliest_owned_at.map_or(first, |bound| first.max(bound));
+            aligned_count(from.max(effective_first), to, grain_seconds)
+        })
         .sum()
+}
+
+/// Optional transfer-time ownership boundary restricting which stretches of
+/// a shared Agent's Host metrics may be attributed to this Node.
+#[derive(Clone, Copy)]
+struct MetricOwnershipScope<'a> {
+    allowed_spans: &'a [(OffsetDateTime, OffsetDateTime)],
+    earliest_owned_at: Option<OffsetDateTime>,
 }
 
 /// What a metric tier is measured over.
@@ -1864,6 +1927,7 @@ struct TierRequest {
 }
 
 /// Measure one metric source: the Node's own series, or the Agent's Host ones.
+#[allow(clippy::too_many_arguments)]
 async fn metric_source(
     ctx: &SourceContext<'_>,
     schema: &HistorySchema,
@@ -1872,8 +1936,8 @@ async fn metric_source(
     // The series names the collector writes, so a pause is only attributed to
     // the source whose own samples were refused.
     pause_series: &[&str],
-    answer_label: &str,
-    answer_path: String,
+    ownership: Option<MetricOwnershipScope<'_>>,
+    answer_paths: Vec<InvestigationAnswerPathResponse>,
 ) -> Result<InvestigationSourceResponse, sqlx::Error> {
     let scope_key = if schema.has_dimension {
         ctx.agent_id
@@ -1881,7 +1945,25 @@ async fn metric_source(
         ctx.node_id
     };
     let (ledger_rows, ledger_truncated) = load_metric_ledger(ctx.pool, schema, scope_key).await?;
-    let ledger = Ledger::reduce(&ledger_rows);
+    let mut ledger = Ledger::reduce(&ledger_rows);
+    if let Some(scope) = ownership {
+        match scope.earliest_owned_at {
+            None => {
+                ledger.first_observed_at = None;
+                ledger.last_observed_at = None;
+                ledger.last_received_at = None;
+            }
+            Some(bound) => {
+                if ledger.last_observed_at.is_none_or(|last| last < bound) {
+                    ledger.first_observed_at = None;
+                    ledger.last_observed_at = None;
+                    ledger.last_received_at = None;
+                } else if ledger.first_observed_at.is_some_and(|first| first < bound) {
+                    ledger.first_observed_at = Some(bound);
+                }
+            }
+        }
+    }
     let retention_days = ctx.policies.days(FAMILY_FIVE_MINUTE_AGGREGATE);
     let retained = retained_from(ctx.now, ledger.released_before, retention_days);
     let collector_keys = collectors.keys();
@@ -1901,8 +1983,15 @@ async fn metric_source(
         .pauses
         .iter()
         .filter(|pause| {
-            pause.scope == if schema.has_dimension { "host" } else { "node" }
-                && pause_series.contains(&pause.series.as_str())
+            let scope_matches = pause.scope == if schema.has_dimension { "host" } else { "node" }
+                && pause_series.contains(&pause.series.as_str());
+            let span_matches = ownership.is_none_or(|scope| {
+                scope
+                    .allowed_spans
+                    .iter()
+                    .any(|(from, to)| pause.covers(*from, *to))
+            });
+            scope_matches && span_matches
         })
         .cloned()
         .collect();
@@ -1912,7 +2001,7 @@ async fn metric_source(
             "this source holds more than {LEDGER_ROW_LIMIT} series; the counts below cover the first {LEDGER_ROW_LIMIT} of them"
         ));
     }
-    builder = builder.answer(answer_label, answer_path, None);
+    builder.answer_paths.extend(answer_paths);
 
     let tiers = vec![
         TierRequest {
@@ -1947,50 +2036,94 @@ async fn metric_source(
             ));
             continue;
         }
-        let span = (tier.oldest, tier.newest);
-        let stats = match tier.grain_seconds {
-            Some(grain_seconds) => {
-                sqlx::query_as::<_, TierStats>(&metric_stats_sql(schema, Some(grain_seconds)))
-                    .bind(scope_key)
-                    .bind(grain_seconds)
-                    .bind(format_rfc3339(span.0))
-                    .bind(format_rfc3339(span.1))
-                    .fetch_one(ctx.pool)
-                    .await?
-            }
-            None => {
-                sqlx::query_as::<_, TierStats>(&metric_stats_sql(schema, None))
-                    .bind(scope_key)
-                    .bind(format_rfc3339(span.0))
-                    .bind(format_rfc3339(span.1))
-                    .fetch_one(ctx.pool)
-                    .await?
-            }
+        let full_span = (tier.oldest, tier.newest);
+        let query_spans: Vec<(OffsetDateTime, OffsetDateTime)> = match ownership {
+            Some(scope) => scope
+                .allowed_spans
+                .iter()
+                .filter_map(|(from, to)| {
+                    let start = tier.oldest.max(*from);
+                    let end = tier.newest.min(*to);
+                    (start <= end).then_some((start, end))
+                })
+                .collect(),
+            None => vec![full_span],
         };
+        if query_spans.is_empty() {
+            builder = builder.grain(tier_grain(
+                tier.grain,
+                tier.grain_seconds,
+                full_span,
+                TierStats::default(),
+                tier.grain_seconds.map(|_| 0),
+                tier.grain_seconds.unwrap_or(FALLBACK_GAP_SECONDS),
+                None,
+            ));
+            continue;
+        }
+
+        let mut stats = TierStats::default();
+        for span in &query_spans {
+            let span_stats = match tier.grain_seconds {
+                Some(grain_seconds) => {
+                    sqlx::query_as::<_, TierStats>(&metric_stats_sql(schema, Some(grain_seconds)))
+                        .bind(scope_key)
+                        .bind(grain_seconds)
+                        .bind(format_rfc3339(span.0))
+                        .bind(format_rfc3339(span.1))
+                        .fetch_one(ctx.pool)
+                        .await?
+                }
+                None => {
+                    sqlx::query_as::<_, TierStats>(&metric_stats_sql(schema, None))
+                        .bind(scope_key)
+                        .bind(format_rfc3339(span.0))
+                        .bind(format_rfc3339(span.1))
+                        .fetch_one(ctx.pool)
+                        .await?
+                }
+            };
+            stats.merge(span_stats);
+        }
         let cadence = stats
             .cadence_seconds
             .or(tier.grain_seconds)
             .unwrap_or(FALLBACK_GAP_SECONDS);
         let threshold = gap_threshold_seconds(cadence);
-        let expected_points = tier
-            .grain_seconds
-            .map(|grain_seconds| grid_expected_points(&ledger_rows, span, grain_seconds));
+        let earliest_owned_at = ownership.and_then(|scope| scope.earliest_owned_at);
+        let expected_points = tier.grain_seconds.map(|grain_seconds| {
+            query_spans
+                .iter()
+                .map(|span| {
+                    grid_expected_points(&ledger_rows, *span, grain_seconds, earliest_owned_at)
+                })
+                .sum()
+        });
         let worst = if stats.longest_gap_seconds.unwrap_or(0) > threshold {
             let wording = if tier.grain_seconds.is_some() {
                 "the longest interruption is listed; the buckets this tier does not hold are counted in missing_points"
             } else {
                 "the longest interruption is listed; the tier's statistics carry any shorter ones"
             };
-            fetch_worst_gap(ctx.pool, schema, scope_key, tier.grain_seconds, span)
-                .await?
-                .and_then(|row| metric_hole(&row).map(|hole| (hole, wording)))
+            let mut worst_row: Option<WorstGapRow> = None;
+            for span in &query_spans {
+                if let Some(candidate) =
+                    fetch_worst_gap(ctx.pool, schema, scope_key, tier.grain_seconds, *span).await?
+                    && worst_row
+                        .as_ref()
+                        .is_none_or(|current| candidate.seconds > current.seconds)
+                {
+                    worst_row = Some(candidate);
+                }
+            }
+            worst_row.and_then(|row| metric_hole(&row).map(|hole| (hole, wording)))
         } else {
             None
         };
         builder = builder.grain(tier_grain(
             tier.grain,
             tier.grain_seconds,
-            span,
+            full_span,
             stats,
             expected_points,
             threshold,
@@ -3541,6 +3674,77 @@ pub async fn investigate_node(
     let intervals = load_intervals(pool, &node.node_id).await?;
     let relations = RecordedRelations::derive(intervals.clone(), window.from, window.to);
 
+    let has_agent_transfer = intervals.iter().any(|interval| {
+        interval.relation_kind == RELATION_AGENT
+            && (interval.related_key != node.agent_id
+                || interval.origin == crate::relationships::ORIGIN_TRANSFER)
+    });
+    let agent_view = relations.view(RELATION_AGENT);
+    let own_agent_spans: Vec<(OffsetDateTime, OffsetDateTime)> = agent_view
+        .spans
+        .iter()
+        .filter(|span| span.related_key == node.agent_id)
+        .map(|span| (span.from, span.to))
+        .collect();
+    let earliest_owned_at = intervals
+        .iter()
+        .filter(|interval| {
+            interval.relation_kind == RELATION_AGENT && interval.related_key == node.agent_id
+        })
+        .filter_map(|interval| interval.valid_from_at())
+        .min();
+    let host_ownership = has_agent_transfer.then_some(MetricOwnershipScope {
+        allowed_spans: &own_agent_spans,
+        earliest_owned_at,
+    });
+    let host_answer_paths = if has_agent_transfer {
+        let mut paths = Vec::new();
+        for (from, to) in &own_agent_spans {
+            paths.push(InvestigationAnswerPathResponse {
+                label: "Host metric history".to_owned(),
+                path: format!(
+                    "/api/admin/v1/agents/{}/metric-history?from={}&to={}",
+                    node.agent_id,
+                    format_rfc3339(*from),
+                    format_rfc3339(*to)
+                ),
+                note: Some(
+                    "only the stretch the Server recorded this Agent for is asked, not the whole window"
+                        .to_owned(),
+                ),
+            });
+        }
+        if paths.is_empty() {
+            for span in &agent_view.spans {
+                paths.push(InvestigationAnswerPathResponse {
+                    label: format!("Host metric history on related agent {}", span.related_key),
+                    path: format!(
+                        "/api/admin/v1/agents/{}/metric-history?from={}&to={}",
+                        span.related_key,
+                        format_rfc3339(span.from),
+                        format_rfc3339(span.to)
+                    ),
+                    note: Some(
+                        "only the stretch the Server recorded this Agent for is asked, not the whole window"
+                            .to_owned(),
+                    ),
+                });
+            }
+        }
+        paths
+    } else {
+        vec![InvestigationAnswerPathResponse {
+            label: "Host metric history".to_owned(),
+            path: format!(
+                "/api/admin/v1/agents/{}/metric-history?from={}&to={}",
+                node.agent_id,
+                window.from_rfc3339(),
+                window.to_rfc3339()
+            ),
+            note: None,
+        }]
+    };
+
     let mut sources = Vec::with_capacity(SOURCE_ORDER.len());
     sources.push(relationships_source(&ctx, &relations, &intervals));
     sources.push(
@@ -3561,13 +3765,17 @@ pub async fn investigate_node(
                 ComponentKey::DataDirectoryCapacityBytes,
             ]),
             &NODE_METRIC_SERIES,
-            "Node metric history",
-            format!(
-                "/api/admin/v1/nodes/{}/metric-history?from={}&to={}",
-                node.node_id,
-                window.from_rfc3339(),
-                window.to_rfc3339()
-            ),
+            None,
+            vec![InvestigationAnswerPathResponse {
+                label: "Node metric history".to_owned(),
+                path: format!(
+                    "/api/admin/v1/nodes/{}/metric-history?from={}&to={}",
+                    node.node_id,
+                    window.from_rfc3339(),
+                    window.to_rfc3339()
+                ),
+                note: None,
+            }],
         )
         .await?,
     );
@@ -3598,13 +3806,8 @@ pub async fn investigate_node(
                 ComponentKey::Spool,
             ]),
             &HOST_METRIC_SERIES,
-            "Host metric history",
-            format!(
-                "/api/admin/v1/agents/{}/metric-history?from={}&to={}",
-                node.agent_id,
-                window.from_rfc3339(),
-                window.to_rfc3339()
-            ),
+            host_ownership,
+            host_answer_paths,
         )
         .await?,
     );

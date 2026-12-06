@@ -732,18 +732,22 @@ fn outcome_index(outcome: &str) -> usize {
         .unwrap_or(3)
 }
 
-#[derive(Clone)]
-struct MetricsState {
-    state: AppState,
-    require_trusted_proxy: bool,
-}
-
 /// Build the isolated management application. It has one route and no SPA or
 /// API fallback, so accidental exposure through a browser route is impossible.
+#[cfg(test)]
 pub(crate) fn build_app(state: &AppState, require_trusted_proxy: bool) -> Router {
+    build_app_with_native_tls(state, require_trusted_proxy, false)
+}
+
+pub(crate) fn build_app_with_native_tls(
+    state: &AppState,
+    require_trusted_proxy: bool,
+    native_tls: bool,
+) -> Router {
     let metrics_state = MetricsState {
         state: state.clone(),
         require_trusted_proxy,
+        native_tls,
     };
     Router::new()
         .route("/metrics", get(metrics_handler))
@@ -755,15 +759,23 @@ pub(crate) fn build_app(state: &AppState, require_trusted_proxy: bool) -> Router
         .with_state(metrics_state)
 }
 
+#[derive(Clone)]
+struct MetricsState {
+    state: AppState,
+    require_trusted_proxy: bool,
+    native_tls: bool,
+}
+
 async fn metrics_proxy_guard(
     State(state): State<MetricsState>,
     request: Request,
     next: Next,
 ) -> Response {
-    let request_is_allowed = match crate::http::evaluate_proxy_request(
+    let request_is_allowed = match crate::http::evaluate_proxy_request_with_transport(
         &state.state.proxy_policy,
         crate::http::request_peer_ip(&request),
         request.headers(),
+        state.native_tls,
     ) {
         Ok(true) => true,
         Ok(false) => !state.require_trusted_proxy,

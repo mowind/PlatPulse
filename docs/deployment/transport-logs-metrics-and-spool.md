@@ -31,10 +31,14 @@ trusted_proxy_scheme = "https"
 ```
 
 Forwarded headers are accepted only from a peer in one of the configured CIDRs
-and only when the configured scheme is `https`. Conflicting or spoofed
-forwarded headers are rejected. A non-loopback production plaintext listener
-without either native TLS or this trusted-proxy policy is refused at startup.
-Development mode is separate and remains loopback-only HTTP with its
+and only when the configured scheme is `https`. Conflicting, duplicate, or
+spoofed forwarded headers are rejected. When `trusted_proxy_cidrs` is
+configured without native TLS, direct non-loopback plaintext requests from
+untrusted peers are refused rather than trusted, and client IPs for login rate
+limiting are extracted from `Forwarded` or `X-Forwarded-For` when the direct
+peer matches `trusted_proxy_cidrs`. A non-loopback production plaintext
+listener without either native TLS or this trusted-proxy policy is refused at
+startup. Development mode is separate and remains loopback-only HTTP with its
 development cookie policy; it cannot be combined with native TLS.
 
 ## Diagnostic logs
@@ -98,7 +102,7 @@ zero.
 | `platpulse_readiness` | gauge | `component` | Per-component readiness (`1` ready, `0` not ready). |
 | `platpulse_ready` | gauge | none | Whether every required readiness component is ready. |
 | `platpulse_liveness` | gauge | none | `1` while this process serves the metrics surface. |
-| `platpulse_critical_worker_heartbeat_age_seconds` | gauge | none | Critical-worker heartbeat age; absent until first observed. |
+| `platpulse_critical_worker_heartbeat_age_seconds` | gauge | none | Stalest critical-worker heartbeat age; absent until first observed. |
 | `platpulse_realtime_connections` | gauge | `surface` | Active Public/Admin realtime streams. |
 | `platpulse_realtime_buffered_events` | gauge | `surface` | Events held in each bounded realtime buffer. |
 | `platpulse_operations` | gauge | `status` | Durable Operation rows by fixed status; absent if unavailable. |
@@ -124,6 +128,8 @@ zero.
 - `/` and React Router paths such as `/admin` receive `index.html`;
 - `/assets/<hashed-file>` receives immutable caching headers;
 - `index.html` is served with `Cache-Control: no-cache`;
+- `/api/admin/v1`, `/api/public/v1`, and `/api/agent/v1` API routes default to
+  `Cache-Control: no-store`;
 - unmatched `/api/*` paths remain JSON error responses and never fall through
 to the SPA;
 - REST, SSE, cookies, and the SPA use the same origin.
