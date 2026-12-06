@@ -1377,3 +1377,92 @@ async fn coverage_compaction_handles_i64_max_height_without_overflow() {
 
     compact(pool, now, window_start, &mut 0).await.unwrap();
 }
+
+#[tokio::test]
+async fn admit_batches_identity_window_deletes_once_per_node_per_report() {
+    let history = History::new().await;
+    let base = block_base();
+    let future_retention = "2099-01-01T00:00:00Z";
+    let expired_retention = "2020-01-01T00:00:00Z";
+
+    // Pre-populate a full 2,048-height window (1..=2048) plus 1 expired row (height 0).
+    let mut tx = crate::database::begin(history.pool()).await.unwrap();
+    sqlx::query("INSERT INTO block_identity_window (node_id, height, block_hash, retained_until, observed_at) VALUES ($1, 0, $2, $3, $4)")
+        .bind(&history.node_id)
+        .bind(format!("0x{:064x}", 999_999))
+        .bind(expired_retention)
+        .bind(at(base, 0))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    for height in 1..=2_048_i64 {
+        sqlx::query("INSERT INTO block_identity_window (node_id, height, block_hash, retained_until, observed_at) VALUES ($1, $2, $3, $4, $5)")
+            .bind(&history.node_id)
+            .bind(height)
+            .bind(format!("0x{:064x}", height + 1))
+            .bind(future_retention)
+            .bind(at(base, 1))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+    }
+    tx.commit().await.unwrap();
+
+    // Admit 20 new blocks (2049..=2068) in one Report: expiry prune runs once
+    // and window trim runs once for the Node (2 DELETEs total, not 40).
+    let batch: Vec<Sample> = (2_049_u64..=2_068)
+        .map(|h| (h, h * 1_000, at(base, 2), 1, Subscription))
+        .collect();
+    let admission = history.admit(&blocks(&batch)).await;
+    assert!(
+        admission
+            .samples
+            .iter()
+            .all(|outcome| *outcome == BlockOutcome::Accepted)
+    );
+    assert_eq!(admission.identity_window_deletes, 2);
+
+    let (count, min_height, max_height): (i64, i64, i64) = sqlx::query_as(
+        "SELECT COUNT(*), CAST(MIN(height) AS BIGINT), CAST(MAX(height) AS BIGINT) FROM block_identity_window WHERE node_id=$1",
+    )
+    .bind(&history.node_id)
+    .fetch_one(history.pool())
+    .await
+    .unwrap();
+    assert_eq!((count, min_height, max_height), (2_048, 21, 2_068));
+
+    // When the window is already under MAX_WINDOW_HEIGHTS (e.g. after pruning
+    // 100 expired rows), refreshing/inserting without exceeding 2,048 performs
+    // only the single expiry prune (no trim DELETE).
+    sqlx::query(
+        "UPDATE block_identity_window SET retained_until = $1 WHERE node_id = $2 AND height <= 120",
+    )
+    .bind(expired_retention)
+    .bind(&history.node_id)
+    .execute(history.pool())
+    .await
+    .unwrap();
+    let small = history
+        .admit(&blocks(&[(2_069, 2_069_000, at(base, 3), 1, Subscription)]))
+        .await;
+    assert_eq!(small.samples, vec![BlockOutcome::Accepted]);
+    assert_eq!(small.identity_window_deletes, 1);
+
+    // An expired height (height 0) must not trigger false divergence, while an
+    // active conflicting hash (height 1500) must still trigger ChainDivergence.
+    let mut diverged = blocks(&[
+        (0, 1_000, at(base, 4), 1, GapBackfill),
+        (1_500, 1_500_000, at(base, 5), 1, GapBackfill),
+    ]);
+    diverged.block_summaries[1].block_hash =
+        "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+            .parse()
+            .unwrap();
+    history.open_gap(0, 0).await;
+    history.open_gap(1_500, 1_500).await;
+    let check = history.admit(&diverged).await;
+    assert_eq!(
+        check.samples,
+        vec![BlockOutcome::Accepted, BlockOutcome::ChainDivergence]
+    );
+}

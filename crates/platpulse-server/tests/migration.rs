@@ -29,7 +29,10 @@ use platpulse_server::cutover::{
 use platpulse_server::database::{ServerDatabaseConfig, initialize};
 use platpulse_server::enrollment::{create_enrollment_token, enroll};
 use platpulse_server::http::{AppState, build_app};
-use platpulse_server::migration::{convert_baseline, convert_checkpoint, verify_conversion};
+use platpulse_server::migration::{
+    ConversionManifest, MIGRATION_MANIFEST, MigrationError, convert_baseline, convert_checkpoint,
+    verify_conversion,
+};
 use platpulse_server::network::create_network;
 use platpulse_server::secrets::{create_pepper_file, load_pepper_file};
 use sha2::{Digest, Sha256};
@@ -1298,4 +1301,82 @@ async fn the_cli_cutover_entry_points_wire_through() {
     assert!(status.status.success());
     let text = String::from_utf8_lossy(&status.stdout);
     assert!(text.contains("v2 active"), "{text}");
+}
+
+#[tokio::test]
+async fn verify_conversion_rejects_unsafe_manifest_directory_names() {
+    let deployment = make_deployment(true, true).await;
+    convert_checkpoint(&deployment.checkpoint, &deployment.converted)
+        .await
+        .unwrap();
+
+    let manifest_path = deployment.converted.join(MIGRATION_MANIFEST);
+    let original: ConversionManifest =
+        serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+    let converted_name = deployment
+        .converted
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+
+    let server_candidates = [
+        format!("../{converted_name}/server"),
+        deployment.converted.join("server").display().to_string(),
+        "./server".to_owned(),
+        String::new(),
+        ".".to_owned(),
+        "..".to_owned(),
+    ];
+    for unsafe_dir in server_candidates {
+        let mut tampered = original.clone();
+        tampered.server_directory = unsafe_dir.clone();
+        fs::write(
+            &manifest_path,
+            serde_json::to_vec_pretty(&tampered).unwrap(),
+        )
+        .unwrap();
+        let error = verify_conversion(&deployment.checkpoint, &deployment.converted)
+            .await
+            .unwrap_err();
+        match error {
+            MigrationError::Invalid(message) => {
+                assert!(
+                    message.contains("unsafe conversion entry name"),
+                    "unexpected message for server_directory `{unsafe_dir}`: {message}"
+                );
+            }
+            other => panic!("expected Invalid for server_directory `{unsafe_dir}`, got {other}"),
+        }
+    }
+
+    let agent_candidates = [
+        format!("../{converted_name}/agent"),
+        deployment.converted.join("agent").display().to_string(),
+        "./agent".to_owned(),
+        String::new(),
+        ".".to_owned(),
+        "..".to_owned(),
+    ];
+    for unsafe_dir in agent_candidates {
+        let mut tampered = original.clone();
+        tampered.agent_directory = unsafe_dir.clone();
+        fs::write(
+            &manifest_path,
+            serde_json::to_vec_pretty(&tampered).unwrap(),
+        )
+        .unwrap();
+        let error = verify_conversion(&deployment.checkpoint, &deployment.converted)
+            .await
+            .unwrap_err();
+        match error {
+            MigrationError::Invalid(message) => {
+                assert!(
+                    message.contains("unsafe conversion entry name"),
+                    "unexpected message for agent_directory `{unsafe_dir}`: {message}"
+                );
+            }
+            other => panic!("expected Invalid for agent_directory `{unsafe_dir}`, got {other}"),
+        }
+    }
 }

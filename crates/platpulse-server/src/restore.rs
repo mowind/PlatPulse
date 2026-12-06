@@ -582,13 +582,15 @@ pub async fn apply(
     }
 
     // Safety copy of the current database (consistent snapshot through
-    // VACUUM INTO; never a copy of live -wal/-shm). Every execution
+    // VACUUM INTO; never a copy of live -wal/-shm). Keep it unsanitized until
+    // rollback finishes or restore completes, so rolling back never writes
+    // redacted/stripped data back into the live database. Every execution
     // failure below preserves the current database and records a
     // recoverable typed Operation failure.
     let safety_copy = safety_copy_path(&config.db_path);
     let temp_safety = temp_path_for(&safety_copy);
     let _ = std::fs::remove_file(&temp_safety);
-    if let Err(error) = vacuum_into(current.pool(), &temp_safety, true).await {
+    if let Err(error) = vacuum_into(current.pool(), &temp_safety, false).await {
         let (code, message) = failure_parts(&error);
         record_failure(
             current.pool(),
@@ -1470,5 +1472,130 @@ mod tests {
             .unwrap();
         assert_eq!(networks, 1);
         rolled_back.close().await;
+    }
+
+    #[tokio::test]
+    async fn rollback_preserves_unsanitized_live_data_and_sanitizes_safety_copy() {
+        let dir = tempdir().unwrap();
+        let (config, artifact_id, _sha256) = seed_backup(&dir).await;
+
+        // Populate the live database with data that sanitize_snapshot strips or
+        // rewrites: geo cache rows, an IP-form rpc_endpoint, and a peer IP.
+        let live = crate::database::ServerDatabase::open_existing(
+            crate::database::ServerDatabaseConfig::new(&config.db_path),
+        )
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO agents (agent_id, agent_epoch, created_at, updated_at) VALUES ('live-agent', 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        )
+        .execute(live.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO networks (network_key, display_name, genesis_hash, chain_id, p2p_network_id, address_hrp, created_at, updated_at) VALUES ('live-network', 'Live', '0xgenesis', 1, 1, 'lat', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        )
+        .execute(live.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO nodes (node_id, agent_id, network_key, rpc_endpoint, lifecycle, visibility, inventory_revision, first_seen_at, updated_at) VALUES ('live-node', 'live-agent', 'live-network', 'http://203.0.113.10:6789', 'active', 'private', 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        )
+        .execute(live.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO current_node_peers (node_id, peer_id, remote_ip, direction, trusted, static_peer, consensus_peer, updated_at) VALUES ('live-node', 'peer-1', '203.0.113.20', 'inbound', 0, 0, 0, '2026-01-01T00:00:00Z')",
+        )
+        .execute(live.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO geo_location_cache (provider, canonical_ip, country_code, state, created_at, last_attempt_at, last_success_at, last_referenced_at, expires_at) VALUES ('local_mmdb', '203.0.113.10', 'US', 'current', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2027-01-01T00:00:00Z')",
+        )
+        .execute(live.pool())
+        .await
+        .unwrap();
+
+        // Corrupt the backup artifact's _sqlx_migrations checksum and re-record
+        // its SHA-256 and byte length so check_artifact() passes while
+        // ServerDatabase::open_existing() fails and triggers rollback.
+        let artifact_path = config
+            .backup_dir
+            .as_ref()
+            .unwrap()
+            .join("platpulse-artifact-1.db");
+        {
+            let artifact_options = sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(&artifact_path)
+                .create_if_missing(false);
+            let artifact_pool = sqlx::SqlitePool::connect_with(artifact_options)
+                .await
+                .unwrap();
+            sqlx::query("UPDATE _sqlx_migrations SET checksum = X'deadbeef' WHERE version = 1")
+                .execute(&artifact_pool)
+                .await
+                .unwrap();
+            artifact_pool.close().await;
+        }
+        let bytes = std::fs::metadata(&artifact_path).unwrap().len() as i64;
+        let sha256 = file_sha256(&artifact_path).await.unwrap();
+        sqlx::query("UPDATE backup_artifacts SET bytes = $1, sha256 = $2 WHERE artifact_id = $3")
+            .bind(bytes)
+            .bind(&sha256)
+            .bind(&artifact_id)
+            .execute(live.pool())
+            .await
+            .unwrap();
+        live.close().await;
+
+        let error = apply(&config, &artifact_id, Confirmation::Explicit)
+            .await
+            .unwrap_err();
+        assert!(
+            !error.to_string().is_empty(),
+            "startup migration mismatch must fail apply and roll back"
+        );
+
+        let rolled_back = crate::database::ServerDatabase::open_existing(
+            crate::database::ServerDatabaseConfig::new(&config.db_path),
+        )
+        .await
+        .unwrap();
+        let geo_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM geo_location_cache WHERE canonical_ip = '203.0.113.10'",
+        )
+        .fetch_one(rolled_back.pool())
+        .await
+        .unwrap();
+        let rpc_endpoint: String =
+            sqlx::query_scalar("SELECT rpc_endpoint FROM nodes WHERE node_id = 'live-node'")
+                .fetch_one(rolled_back.pool())
+                .await
+                .unwrap();
+        let remote_ip: Option<String> = sqlx::query_scalar(
+            "SELECT remote_ip FROM current_node_peers WHERE node_id = 'live-node' AND peer_id = 'peer-1'",
+        )
+        .fetch_one(rolled_back.pool())
+        .await
+        .unwrap();
+        assert_eq!(geo_count, 1);
+        assert_eq!(rpc_endpoint, "http://203.0.113.10:6789");
+        assert_eq!(remote_ip.as_deref(), Some("203.0.113.20"));
+        rolled_back.close().await;
+
+        // The leftover safety copy on disk is sanitized once after rollback.
+        let safety_copy = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|entry| entry.ok().map(|e| e.path()))
+            .find(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("server.db.restore-safety-"))
+            })
+            .expect("safety copy remains on disk after rollback");
+        crate::backup::validate_snapshot_privacy(&safety_copy)
+            .await
+            .unwrap();
     }
 }

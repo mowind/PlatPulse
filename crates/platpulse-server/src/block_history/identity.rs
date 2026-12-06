@@ -201,27 +201,49 @@ fn fresh_network_identity<I: ReportInventory>(
         .filter(|identity| identity.address_hrp.is_some())
 }
 
-/// Record the identity evidence one Block Summary adds to its Node's window,
-/// and the divergence observation a contradicted stamp produces.
+const MAX_WINDOW_HEIGHTS: i64 = 2_048;
+
+/// Result of recording one Block Summary's identity evidence into its Node's
+/// retained window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IdentityObservation {
+    Diverged,
+    Inserted,
+    Refreshed,
+}
+
+/// Remove expired rows from one Node's block identity window.
+///
+/// Identity evidence has its own retention independent of raw Block Summary
+/// retention, and pruning runs once per Node per Report before judging samples.
+pub(crate) async fn prune_expired_block_identity(
+    tx: &mut Transaction<'_, Any>,
+    node_id: &str,
+    received_at: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "DELETE FROM block_identity_window WHERE node_id=$1 AND retained_until IS NOT NULL AND retained_until < $2",
+    )
+    .bind(node_id)
+    .bind(received_at)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// Record one Block Summary's identity evidence into its Node's window without
+/// running expiry pruning or window-cap trimming.
 ///
 /// `observed_at` is the skew-corrected observation instant of the sample
 /// ([ReportStamp::history_at], ADR 0014), never the receipt instant: this history
 /// remembers when the Node's chain said something, not when its Report arrived.
-pub(crate) async fn observe_block_identity(
+pub(crate) async fn observe_block_identity_sample(
     tx: &mut Transaction<'_, Any>,
     sample: &platpulse_core::block::BlockSummary,
     observed_at: Rfc3339,
     received_at: &str,
-) -> Result<bool, sqlx::Error> {
-    const MAX_WINDOW_HEIGHTS: i64 = 2_048;
+) -> Result<IdentityObservation, sqlx::Error> {
     let node_id = sample.node_id.to_string();
-    // Identity evidence has its own retention and bounded height count. It is
-    // deliberately independent from raw Block Summary retention.
-    sqlx::query("DELETE FROM block_identity_window WHERE node_id=$1 AND retained_until IS NOT NULL AND retained_until < $2")
-        .bind(&node_id)
-        .bind(received_at)
-        .execute(&mut **tx)
-        .await?;
     let existing = sqlx::query_as::<_, (String, Option<String>)>(
         "SELECT block_hash, retained_until FROM block_identity_window WHERE node_id=$1 AND height=$2",
     )
@@ -244,7 +266,7 @@ pub(crate) async fn observe_block_identity(
                 .bind(sample.block_number as i64)
                 .execute(&mut **tx)
                 .await?;
-            return Ok(true);
+            return Ok(IdentityObservation::Diverged);
         }
         sqlx::query("UPDATE block_identity_window SET observed_at=$1, retained_until=$2 WHERE node_id=$3 AND height=$4")
             .bind(observed_at.to_string())
@@ -253,7 +275,7 @@ pub(crate) async fn observe_block_identity(
             .bind(sample.block_number as i64)
             .execute(&mut **tx)
             .await?;
-        return Ok(false);
+        return Ok(IdentityObservation::Refreshed);
     }
     sqlx::query("INSERT INTO block_identity_window (node_id, height, block_hash, retained_until, observed_at) VALUES ($1, $2, $3, $4, $5)")
         .bind(&node_id)
@@ -263,13 +285,49 @@ pub(crate) async fn observe_block_identity(
         .bind(observed_at.to_string())
         .execute(&mut **tx)
         .await?;
-    sqlx::query("DELETE FROM block_identity_window WHERE node_id=$1 AND height NOT IN (SELECT height FROM block_identity_window WHERE node_id=$2 ORDER BY height DESC LIMIT $3)")
-        .bind(&node_id)
-        .bind(&node_id)
-        .bind(MAX_WINDOW_HEIGHTS)
+    Ok(IdentityObservation::Inserted)
+}
+
+/// Trim a Node's block identity window back to [`MAX_WINDOW_HEIGHTS`] if it
+/// grew past the bound. Returns `true` when rows were trimmed.
+pub(crate) async fn trim_block_identity_window(
+    tx: &mut Transaction<'_, Any>,
+    node_id: &str,
+) -> Result<bool, sqlx::Error> {
+    let cutoff: Option<i64> = sqlx::query_scalar(
+        "SELECT height FROM block_identity_window WHERE node_id=$1 ORDER BY height DESC LIMIT 1 OFFSET $2",
+    )
+    .bind(node_id)
+    .bind(MAX_WINDOW_HEIGHTS)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some(cutoff_height) = cutoff else {
+        return Ok(false);
+    };
+    sqlx::query("DELETE FROM block_identity_window WHERE node_id=$1 AND height <= $2")
+        .bind(node_id)
+        .bind(cutoff_height)
         .execute(&mut **tx)
         .await?;
-    Ok(false)
+    Ok(true)
+}
+
+/// Record the identity evidence one Block Summary adds to its Node's window,
+/// pruning expired rows and trimming the window in one call.
+#[cfg(test)]
+pub(crate) async fn observe_block_identity(
+    tx: &mut Transaction<'_, Any>,
+    sample: &platpulse_core::block::BlockSummary,
+    observed_at: Rfc3339,
+    received_at: &str,
+) -> Result<bool, sqlx::Error> {
+    let node_id = sample.node_id.to_string();
+    prune_expired_block_identity(tx, &node_id, received_at).await?;
+    let observation = observe_block_identity_sample(tx, sample, observed_at, received_at).await?;
+    if observation == IdentityObservation::Inserted {
+        trim_block_identity_window(tx, &node_id).await?;
+    }
+    Ok(observation == IdentityObservation::Diverged)
 }
 
 #[cfg(test)]

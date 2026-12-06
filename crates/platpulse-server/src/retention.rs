@@ -34,7 +34,16 @@ use crate::http::AppState;
 /// Phase 1 raw Block Summary retention baseline from design §6.3.
 pub const RAW_BLOCK_SUMMARY_RETENTION_DAYS: i64 = 7;
 /// Maximum number of raw rows removed by one cleanup invocation.
-pub const RAW_BLOCK_SUMMARY_CLEANUP_BATCH: i64 = 128;
+pub const RAW_BLOCK_SUMMARY_CLEANUP_BATCH: i64 = 4096;
+const _: () = assert!(
+    RAW_BLOCK_SUMMARY_CLEANUP_BATCH
+        >= platpulse_core::protocol::MAX_NODE_OBSERVATIONS as i64 * SWEEP_INTERVAL.as_secs() as i64,
+    "one raw block cleanup batch must cover one sweep interval at 1 block/s across MAX_NODE_OBSERVATIONS"
+);
+const _: () = assert!(
+    RAW_BLOCK_SUMMARY_CLEANUP_BATCH >= platpulse_core::protocol::MAX_BLOCK_SUMMARIES as i64,
+    "one raw block cleanup batch must cover one maximal Report"
+);
 /// Phase 3 provides five-minute and hourly Peer aggregate history; the
 /// legacy block-history aggregate families remain unsupported.
 pub const RAW_BLOCK_HISTORY_AGGREGATES_SUPPORTED: bool = false;
@@ -188,7 +197,7 @@ const TARGET_BLOCK_SUMMARIES: &[CleanupTarget] = &[CleanupTarget {
     table: "block_summaries",
     kind: CleanupKind::Delete,
     count_sql: "SELECT COUNT(*) FROM block_summaries WHERE accepted_at < $1",
-    delete_sql: "DELETE FROM block_summaries WHERE (node_id, block_number) IN (SELECT node_id, block_number FROM block_summaries WHERE accepted_at < $1 ORDER BY accepted_at, node_id, block_number LIMIT 128)",
+    delete_sql: "DELETE FROM block_summaries WHERE (node_id, block_number) IN (SELECT node_id, block_number FROM block_summaries WHERE accepted_at < $1 ORDER BY accepted_at, node_id, block_number LIMIT 4096)",
 }];
 
 /// Rows one Node-metric cleanup batch may release.
@@ -963,6 +972,19 @@ pub async fn cleanup_expired_metric_aggregates(
 /// more than one sweep.
 pub const SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
 
+/// Shorter pause between sweep passes while raw block summary cleanup hits its
+/// full batch limit, releasing [`SWEEP_GATE`] between passes so Reports are
+/// never starved while draining a backlog.
+pub const SWEEP_DRAIN_PAUSE: std::time::Duration = std::time::Duration::from_secs(1);
+
+fn next_sweep_delay(removed: u64) -> std::time::Duration {
+    if removed >= RAW_BLOCK_SUMMARY_CLEANUP_BATCH as u64 {
+        SWEEP_DRAIN_PAUSE
+    } else {
+        SWEEP_INTERVAL
+    }
+}
+
 /// Gate that keeps the retention sweep out of every Report receipt in flight.
 ///
 /// Moving the sweep off the receipt path was not enough on its own: a sweep
@@ -987,7 +1009,6 @@ pub(crate) async fn hold_sweep_off() -> tokio::sync::RwLockReadGuard<'static, ()
 /// on the next tick, so one failing family cannot stop another from bounding
 /// its tier.
 pub async fn run_worker(state: AppState) {
-    let mut tick = tokio::time::interval(SWEEP_INTERVAL);
     // Where the History Gap settlement safety net resumes (issue #282). It
     // lives only in memory: after a restart the walk simply starts over.
     let mut gap_cursor = 0;
@@ -995,14 +1016,15 @@ pub async fn run_worker(state: AppState) {
         if state.is_shutting_down() {
             break;
         }
-        tokio::select! {
-            _ = state.shutdown_signal() => break,
-            _ = tick.tick() => {}
-        }
+        let removed = sweep(&state, &mut gap_cursor).await;
         if state.is_shutting_down() {
             break;
         }
-        sweep(&state, &mut gap_cursor).await;
+        let delay = next_sweep_delay(removed);
+        tokio::select! {
+            _ = state.shutdown_signal() => break,
+            _ = tokio::time::sleep(delay) => {}
+        }
     }
 }
 
@@ -2669,15 +2691,17 @@ mod tests {
         sqlx::query("INSERT INTO nodes (node_id, agent_id, network_key, rpc_endpoint, lifecycle, visibility, inventory_revision, first_seen_at, updated_at) VALUES ('retention-node', 'retention-agent', 'retention-network', 'ws://127.0.0.1:1', 'active', 'private', 1, $1, $2)")
             .bind(&fresh).bind(&fresh).execute(pool).await.unwrap();
         let insert = "INSERT INTO block_summaries (node_id, block_number, block_hash, parent_hash, network_genesis_hash, network_chain_id, network_p2p_network_id, network_address_hrp, block_timestamp_ms, observed_at, transaction_count, source, coinbase, seal_signer_match, protocol_proposer_kind, attribution_reason, accepted_at) VALUES ('retention-node', $1, '0xhash', '0xparent', '0xgenesis', 1, 1, 'lat', 1, $2, 2, 'subscription', '0x0000000000000000000000000000000000000000', 'unknown', 'unknown', 'test', $3);";
+        let mut tx = crate::database::begin(pool).await.unwrap();
         for height in 0..(RAW_BLOCK_SUMMARY_CLEANUP_BATCH + 5) {
             sqlx::query(insert)
                 .bind(height)
                 .bind(&old)
                 .bind(&old)
-                .execute(pool)
+                .execute(&mut *tx)
                 .await
                 .unwrap();
         }
+        tx.commit().await.unwrap();
         sqlx::query(insert)
             .bind(9_999_i64)
             .bind(&fresh)
@@ -4668,6 +4692,56 @@ mod tests {
             catalog_family(FAMILY_ONE_MINUTE_AGGREGATE)
                 .unwrap()
                 .default_days
+        );
+    }
+
+    #[tokio::test]
+    async fn raw_block_summary_cleanup_batch_covers_sweep_interval_for_max_nodes() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let database = crate::test_support::test_database_in(dir.path()).await;
+        let pool = database.pool();
+        let now = time::OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+        let old =
+            crate::auth::format_rfc3339(raw_block_summary_cutoff(now) - time::Duration::hours(1));
+        let fresh = crate::auth::format_rfc3339(now - time::Duration::hours(1));
+        sqlx::query("INSERT INTO agents (agent_id, agent_epoch, created_at, updated_at) VALUES ('drain-agent', 1, $1, $2)")
+            .bind(&fresh).bind(&fresh).execute(pool).await.unwrap();
+        sqlx::query("INSERT INTO networks (network_key, display_name, genesis_hash, chain_id, p2p_network_id, address_hrp, created_at, updated_at) VALUES ('drain-network', 'Drain', '0xgenesis', 1, 1, 'lat', $1, $2)")
+            .bind(&fresh).bind(&fresh).execute(pool).await.unwrap();
+        sqlx::query("INSERT INTO nodes (node_id, agent_id, network_key, rpc_endpoint, lifecycle, visibility, inventory_revision, first_seen_at, updated_at) VALUES ('drain-node', 'drain-agent', 'drain-network', 'ws://127.0.0.1:1', 'active', 'private', 1, $1, $2)")
+            .bind(&fresh).bind(&fresh).execute(pool).await.unwrap();
+
+        let insert = "INSERT INTO block_summaries (node_id, block_number, block_hash, parent_hash, network_genesis_hash, network_chain_id, network_p2p_network_id, network_address_hrp, block_timestamp_ms, observed_at, transaction_count, source, coinbase, seal_signer_match, protocol_proposer_kind, attribution_reason, accepted_at) VALUES ('drain-node', $1, '0xhash', '0xparent', '0xgenesis', 1, 1, 'lat', 1, $2, 2, 'subscription', '0x0000000000000000000000000000000000000000', 'unknown', 'unknown', 'test', $3);";
+        let mut tx = crate::database::begin(pool).await.unwrap();
+        for height in 0..500_i64 {
+            sqlx::query(insert)
+                .bind(height)
+                .bind(&old)
+                .bind(&old)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+        }
+        tx.commit().await.unwrap();
+
+        assert_eq!(cleanup_raw_block_summaries(pool, now).await.unwrap(), 500);
+    }
+
+    #[test]
+    fn sweep_worker_drains_backlog_with_shorter_pause_until_below_batch() {
+        assert!(SWEEP_DRAIN_PAUSE < SWEEP_INTERVAL);
+        assert_eq!(next_sweep_delay(0), SWEEP_INTERVAL);
+        assert_eq!(
+            next_sweep_delay(RAW_BLOCK_SUMMARY_CLEANUP_BATCH as u64 - 1),
+            SWEEP_INTERVAL
+        );
+        assert_eq!(
+            next_sweep_delay(RAW_BLOCK_SUMMARY_CLEANUP_BATCH as u64),
+            SWEEP_DRAIN_PAUSE
+        );
+        assert_eq!(
+            next_sweep_delay(RAW_BLOCK_SUMMARY_CLEANUP_BATCH as u64 + 100),
+            SWEEP_DRAIN_PAUSE
         );
     }
 }

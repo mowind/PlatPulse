@@ -183,8 +183,8 @@ pub struct HistorySchema {
 /// #214).
 pub const NODE_HISTORY: HistorySchema = HistorySchema {
     raw_table: "node_metric_samples",
-    release_sql: "DELETE FROM node_metric_samples WHERE (node_id, metric, source_observed_at) IN (SELECT node_id, metric, source_observed_at FROM node_metric_samples WHERE observed_at < $1 ORDER BY observed_at, node_id, metric LIMIT 4096)",
-    release_stamp_sql: "WITH expired AS MATERIALIZED (SELECT node_id, metric FROM node_metric_samples WHERE observed_at < $1 ORDER BY observed_at, node_id, metric LIMIT 4096) UPDATE node_metric_series_state SET released_before = $2 FROM expired WHERE node_metric_series_state.node_id = expired.node_id AND node_metric_series_state.metric = expired.metric AND node_metric_series_state.released_before < $3",
+    release_sql: "DELETE FROM node_metric_samples WHERE (node_id, metric, source_observed_at) IN (SELECT node_id, metric, source_observed_at FROM node_metric_samples WHERE observed_at < $1 ORDER BY observed_at, node_id, metric, source_observed_at LIMIT 4096)",
+    release_stamp_sql: "WITH expired AS MATERIALIZED (SELECT node_id, metric FROM node_metric_samples WHERE observed_at < $1 ORDER BY observed_at, node_id, metric, source_observed_at LIMIT 4096) UPDATE node_metric_series_state SET released_before = $2 FROM expired WHERE node_metric_series_state.node_id = expired.node_id AND node_metric_series_state.metric = expired.metric AND node_metric_series_state.released_before < $3",
     aggregate_table: "node_metric_aggregates",
     ledger_table: "node_metric_series_state",
     scope_column: "node_id",
@@ -196,8 +196,8 @@ pub const NODE_HISTORY: HistorySchema = HistorySchema {
 /// Agent, dimensioned by mount path for the storage series (issue #215).
 pub const HOST_HISTORY: HistorySchema = HistorySchema {
     raw_table: "host_metric_samples",
-    release_sql: "DELETE FROM host_metric_samples WHERE (agent_id, metric, dimension, source_observed_at) IN (SELECT agent_id, metric, dimension, source_observed_at FROM host_metric_samples WHERE observed_at < $1 ORDER BY observed_at, agent_id, metric LIMIT 512)",
-    release_stamp_sql: "WITH expired AS MATERIALIZED (SELECT agent_id, metric, dimension FROM host_metric_samples WHERE observed_at < $1 ORDER BY observed_at, agent_id, metric LIMIT 512) UPDATE host_metric_series_state SET released_before = $2 FROM expired WHERE host_metric_series_state.agent_id = expired.agent_id AND host_metric_series_state.metric = expired.metric AND host_metric_series_state.dimension = expired.dimension AND host_metric_series_state.released_before < $3",
+    release_sql: "DELETE FROM host_metric_samples WHERE (agent_id, metric, dimension, source_observed_at) IN (SELECT agent_id, metric, dimension, source_observed_at FROM host_metric_samples WHERE observed_at < $1 ORDER BY observed_at, agent_id, metric, dimension, source_observed_at LIMIT 512)",
+    release_stamp_sql: "WITH expired AS MATERIALIZED (SELECT agent_id, metric, dimension FROM host_metric_samples WHERE observed_at < $1 ORDER BY observed_at, agent_id, metric, dimension, source_observed_at LIMIT 512) UPDATE host_metric_series_state SET released_before = $2 FROM expired WHERE host_metric_series_state.agent_id = expired.agent_id AND host_metric_series_state.metric = expired.metric AND host_metric_series_state.dimension = expired.dimension AND host_metric_series_state.released_before < $3",
     aggregate_table: "host_metric_aggregates",
     ledger_table: "host_metric_series_state",
     scope_column: "agent_id",
@@ -5909,5 +5909,240 @@ mod tests {
         .await
         .unwrap();
         tx.commit().await.unwrap();
+    }
+
+    #[cfg_attr(
+        storage_postgres,
+        ignore = "EXPLAIN QUERY PLAN syntax is SQLite-specific"
+    )]
+    #[tokio::test]
+    async fn raw_metric_series_and_release_queries_use_covering_indexes() {
+        if !crate::test_support::skip_unless_sqlite("EXPLAIN QUERY PLAN syntax is SQLite-specific")
+        {
+            return;
+        }
+        let (_dir, pool) = coverage_store().await;
+
+        let explain = |sql: String| {
+            let pool = pool.clone();
+            async move {
+                let rows: Vec<(i64, i64, i64, String)> =
+                    sqlx::query_as(&format!("EXPLAIN QUERY PLAN {sql}"))
+                        .fetch_all(&pool)
+                        .await
+                        .unwrap();
+                rows.into_iter()
+                    .map(|(_, _, _, detail)| detail)
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            }
+        };
+
+        for (label, sql, expected_index, table) in [
+            (
+                "node RANGE_SAMPLE_SQL",
+                NODE_HISTORY.sql(RANGE_SAMPLE_SQL),
+                "node_metric_samples_series_observed_at_idx",
+                "node_metric_samples",
+            ),
+            (
+                "host RANGE_SAMPLE_SQL",
+                HOST_HISTORY.sql(RANGE_SAMPLE_SQL),
+                "host_metric_samples_series_observed_at_idx",
+                "host_metric_samples",
+            ),
+            (
+                "node SERIES_CADENCE_SQL",
+                NODE_HISTORY.sql(SERIES_CADENCE_SQL),
+                "node_metric_samples_series_observed_at_idx",
+                "node_metric_samples",
+            ),
+            (
+                "host SERIES_CADENCE_SQL",
+                HOST_HISTORY.sql(SERIES_CADENCE_SQL),
+                "host_metric_samples_series_observed_at_idx",
+                "host_metric_samples",
+            ),
+            (
+                "node BUCKET_ENVELOPE_SQL",
+                NODE_HISTORY.sql(BUCKET_ENVELOPE_SQL),
+                "node_metric_samples_series_observed_at_idx",
+                "node_metric_samples",
+            ),
+            (
+                "host BUCKET_ENVELOPE_SQL",
+                HOST_HISTORY.sql(BUCKET_ENVELOPE_SQL),
+                "host_metric_samples_series_observed_at_idx",
+                "host_metric_samples",
+            ),
+            (
+                "node NEWEST_RAW_FIRST_SQL",
+                NODE_HISTORY.sql(NEWEST_RAW_FIRST_SQL),
+                "node_metric_samples_series_observed_at_idx",
+                "node_metric_samples",
+            ),
+            (
+                "host NEWEST_RAW_FIRST_SQL",
+                HOST_HISTORY.sql(NEWEST_RAW_FIRST_SQL),
+                "host_metric_samples_series_observed_at_idx",
+                "host_metric_samples",
+            ),
+            (
+                "node BUCKET_NEWEST_SQL",
+                NODE_HISTORY.sql(BUCKET_NEWEST_SQL),
+                "node_metric_samples_series_observed_at_idx",
+                "node_metric_samples",
+            ),
+            (
+                "host BUCKET_NEWEST_SQL",
+                HOST_HISTORY.sql(BUCKET_NEWEST_SQL),
+                "host_metric_samples_series_observed_at_idx",
+                "host_metric_samples",
+            ),
+            (
+                "node release_sql",
+                NODE_HISTORY.release_sql.to_owned(),
+                "node_metric_samples_observed_at_idx",
+                "node_metric_samples",
+            ),
+            (
+                "node release_stamp_sql",
+                NODE_HISTORY.release_stamp_sql.to_owned(),
+                "node_metric_samples_observed_at_idx",
+                "node_metric_samples",
+            ),
+            (
+                "host release_sql",
+                HOST_HISTORY.release_sql.to_owned(),
+                "host_metric_samples_observed_at_idx",
+                "host_metric_samples",
+            ),
+            (
+                "host release_stamp_sql",
+                HOST_HISTORY.release_stamp_sql.to_owned(),
+                "host_metric_samples_observed_at_idx",
+                "host_metric_samples",
+            ),
+        ] {
+            let plan = explain(sql).await;
+            assert!(
+                !plan.contains(&format!("SCAN {table}")),
+                "{label} must not scan {table}: {plan}"
+            );
+            assert!(
+                plan.contains(expected_index),
+                "{label} must use {expected_index}: {plan}"
+            );
+            assert!(
+                !plan.contains("USE TEMP B-TREE FOR ORDER BY"),
+                "{label} must not use TEMP B-TREE for ORDER BY: {plan}"
+            );
+        }
+    }
+
+    #[test]
+    fn release_sql_and_stamp_sql_include_full_primary_key_tie_breakers() {
+        assert!(
+            NODE_HISTORY
+                .release_sql
+                .contains("ORDER BY observed_at, node_id, metric, source_observed_at"),
+            "{}",
+            NODE_HISTORY.release_sql
+        );
+        assert!(
+            NODE_HISTORY
+                .release_stamp_sql
+                .contains("ORDER BY observed_at, node_id, metric, source_observed_at"),
+            "{}",
+            NODE_HISTORY.release_stamp_sql
+        );
+        assert!(
+            HOST_HISTORY
+                .release_sql
+                .contains("ORDER BY observed_at, agent_id, metric, dimension, source_observed_at"),
+            "{}",
+            HOST_HISTORY.release_sql
+        );
+        assert!(
+            HOST_HISTORY
+                .release_stamp_sql
+                .contains("ORDER BY observed_at, agent_id, metric, dimension, source_observed_at"),
+            "{}",
+            HOST_HISTORY.release_stamp_sql
+        );
+    }
+
+    #[tokio::test]
+    async fn host_release_batch_stamps_exact_dimensions_deleted_at_equal_observed_at() {
+        let (_dir, database) = crate::test_support::test_database().await;
+        let pool = database.pool();
+        let now = "2026-08-12T10:00:00Z";
+        let expired = "2026-08-10T09:00:00Z";
+        let cutoff = "2026-08-11T10:00:00Z";
+        sqlx::query("INSERT INTO agents (agent_id, agent_epoch, created_at, updated_at) VALUES ('mh-host-agent', 1, $1, $2)")
+            .bind(now)
+            .bind(now)
+            .execute(pool)
+            .await
+            .unwrap();
+
+        let mut tx = crate::database::begin(pool).await.unwrap();
+        for idx in 0..600 {
+            let dim = format!("/m{idx:03}");
+            sqlx::query(
+                "INSERT INTO host_metric_samples (agent_id, metric, dimension, observed_at, received_at, value, source_observed_at) VALUES ('mh-host-agent', 'disk_used_bytes', $1, $2, $3, 1.0, $4)",
+            )
+            .bind(&dim)
+            .bind(expired)
+            .bind(expired)
+            .bind(expired)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO host_metric_series_state (agent_id, metric, dimension, first_observed_at, last_observed_at, last_received_at, observation_count, updated_at) VALUES ('mh-host-agent', 'disk_used_bytes', $1, $2, $3, $4, 1, $5)",
+            )
+            .bind(&dim)
+            .bind(expired)
+            .bind(expired)
+            .bind(expired)
+            .bind(now)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
+        tx.commit().await.unwrap();
+
+        let mut tx = crate::database::begin(pool).await.unwrap();
+        let deleted = release_batch(&mut tx, &HOST_HISTORY, cutoff).await.unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(deleted, 512);
+
+        let stamped_deleted: Vec<String> = sqlx::query_scalar(
+            "SELECT dimension FROM host_metric_series_state WHERE agent_id = 'mh-host-agent' AND metric = 'disk_used_bytes' AND released_before = $1 ORDER BY dimension",
+        )
+        .bind(cutoff)
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        let expected_deleted: Vec<String> = (0..512).map(|idx| format!("/m{idx:03}")).collect();
+        assert_eq!(stamped_deleted, expected_deleted);
+
+        let remaining_rows: Vec<String> = sqlx::query_scalar(
+            "SELECT dimension FROM host_metric_samples WHERE agent_id = 'mh-host-agent' AND metric = 'disk_used_bytes' ORDER BY dimension",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        let expected_remaining: Vec<String> = (512..600).map(|idx| format!("/m{idx:03}")).collect();
+        assert_eq!(remaining_rows, expected_remaining);
+
+        let unstamped_remaining: Vec<String> = sqlx::query_scalar(
+            "SELECT dimension FROM host_metric_series_state WHERE agent_id = 'mh-host-agent' AND metric = 'disk_used_bytes' AND released_before = '1970-01-01T00:00:00Z' ORDER BY dimension",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        assert_eq!(unstamped_remaining, expected_remaining);
     }
 }

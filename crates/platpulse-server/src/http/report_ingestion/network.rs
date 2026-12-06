@@ -28,21 +28,21 @@ pub(super) async fn update_network_references(
     let mut locked_keys = network_keys.iter().collect::<Vec<_>>();
     locked_keys.sort();
     locked_keys.dedup();
-    for network_key in locked_keys {
+    for network_key in &locked_keys {
         sqlx::query("INSERT INTO network_reference_heads (network_key, block_number, observed_at, confidence, eligible_source_count, contributing_node_id) VALUES ($1, NULL, $2, 'unknown', 0, NULL) ON CONFLICT(network_key) DO UPDATE SET confidence=network_reference_heads.confidence")
-            .bind(network_key)
+            .bind(*network_key)
             .bind(now)
             .execute(&mut **tx)
             .await?;
     }
     let now_instant = crate::auth::parse_rfc3339(now);
-    for network_key in network_keys {
+    for network_key in &locked_keys {
         // A Node whose head was never observed is not a source: its NULL head
         // must not stand in as block 0 (the native SQLite decode once did).
         let heads = sqlx::query_as::<_, (String, i64, Option<String>)>(
             "SELECT n.node_id, c.current_block, h.resync_state FROM nodes n JOIN current_node_chain_observations c ON c.node_id=n.node_id LEFT JOIN block_history_state h ON h.node_id=n.node_id WHERE n.network_key=$1 AND n.lifecycle='active' AND c.current_block IS NOT NULL ORDER BY c.current_block DESC",
         )
-        .bind(network_key)
+        .bind(*network_key)
         .fetch_all(&mut **tx)
         .await?;
         let node_ids = heads
@@ -825,5 +825,73 @@ mod tests {
         let gaps = recorded_gap_reasons(&state, node_id).await;
         assert_eq!(gaps.len(), 1);
         assert_eq!(gaps[0].2, rejection.reason);
+    }
+
+    #[tokio::test]
+    pub(super) async fn update_network_references_recomputes_each_network_once_per_report() {
+        let (_dir, state, _agent_id) = state_with_agent().await;
+        let now = "2026-08-12T09:00:00Z";
+        sqlx::query(
+            "INSERT INTO networks (network_key, display_name, genesis_hash, chain_id, p2p_network_id, address_hrp, created_at, updated_at) VALUES ('net-a', 'Net A', '0x0000000000000000000000000000000000000000000000000000000000000002', 2, 2, 'lat', $1, $2)",
+        )
+        .bind(now)
+        .bind(now)
+        .execute(state.db().pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO network_reference_heads (network_key, block_number, observed_at, confidence, eligible_source_count, contributing_node_id) VALUES ('net-a', NULL, $1, 'unknown', 0, NULL)",
+        )
+        .bind(now)
+        .execute(state.db().pool())
+        .await
+        .unwrap();
+
+        sqlx::query("CREATE TABLE ref_head_update_probe (probe TEXT NOT NULL)")
+            .execute(state.db().pool())
+            .await
+            .unwrap();
+        if cfg!(storage_postgres) {
+            sqlx::query(
+                "CREATE OR REPLACE FUNCTION platpulse_probe_ref_head() RETURNS trigger \
+                 LANGUAGE plpgsql AS $$ BEGIN \
+                 INSERT INTO ref_head_update_probe (probe) VALUES (NEW.network_key); \
+                 RETURN NULL; END $$",
+            )
+            .execute(state.db().pool())
+            .await
+            .unwrap();
+            sqlx::query(
+                "CREATE TRIGGER probe_ref_head AFTER UPDATE ON network_reference_heads \
+                 FOR EACH ROW EXECUTE FUNCTION platpulse_probe_ref_head()",
+            )
+            .execute(state.db().pool())
+            .await
+            .unwrap();
+        } else {
+            sqlx::query(
+                "CREATE TRIGGER probe_ref_head AFTER UPDATE ON network_reference_heads \
+                 BEGIN INSERT INTO ref_head_update_probe (probe) VALUES (NEW.network_key); END",
+            )
+            .execute(state.db().pool())
+            .await
+            .unwrap();
+        }
+
+        let mut tx = crate::database::begin(state.db().pool()).await.unwrap();
+        super::update_network_references(
+            &mut tx,
+            &["net-a".to_owned(), "net-a".to_owned(), "net-a".to_owned()],
+            now,
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+
+        let updates: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ref_head_update_probe")
+            .fetch_one(state.db().pool())
+            .await
+            .unwrap();
+        assert_eq!(updates, 2);
     }
 }

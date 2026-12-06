@@ -303,8 +303,8 @@ pub async fn verify_conversion(
         &checkpoint_manifest_sha256,
     )?;
 
-    let server_directory = converted.join(&manifest.server_directory);
-    let agent_directory = converted.join(&manifest.agent_directory);
+    let server_directory = safe_child(converted, &manifest.server_directory)?;
+    let agent_directory = safe_child(converted, &manifest.agent_directory)?;
     verify_converted_server(&server_directory, &checkpoint_manifest, &conversion).await?;
     verify_converted_agent(&agent_directory, &checkpoint_manifest, &conversion).await?;
     verify_converted_configs(&server_directory, &agent_directory)?;
@@ -335,11 +335,10 @@ async fn load_verified_inputs(
             "the source is not a coordinated upgrade checkpoint".to_owned(),
         ));
     }
-    let agent_manifest: AgentCheckpointManifest = serde_json::from_slice(&std::fs::read(
-        checkpoint
-            .join(&checkpoint_manifest.agent_directory)
-            .join(AGENT_MANIFEST),
-    )?)?;
+    let agent_manifest_path =
+        safe_child(checkpoint, &checkpoint_manifest.agent_directory)?.join(AGENT_MANIFEST);
+    let agent_manifest: AgentCheckpointManifest =
+        serde_json::from_slice(&std::fs::read(agent_manifest_path)?)?;
     let declaration: NodeInventory = serde_json::from_str(&agent_manifest.declaration_json)?;
     let conversion = convert_baseline(
         checkpoint_manifest.server.accepted_inventory_revision,
@@ -390,8 +389,8 @@ async fn convert_inner(
     conversion: &BaselineConversion,
 ) -> Result<ConversionSummary, MigrationError> {
     let created_at = crate::auth::format_rfc3339(crate::auth::now_utc());
-    let source_server = checkpoint.join(&checkpoint_manifest.server_directory);
-    let source_agent = checkpoint.join(&checkpoint_manifest.agent_directory);
+    let source_server = safe_child(checkpoint, &checkpoint_manifest.server_directory)?;
+    let source_agent = safe_child(checkpoint, &checkpoint_manifest.agent_directory)?;
     let target_server = output.join(SERVER_DIRECTORY);
     let target_agent = output.join(AGENT_DIRECTORY);
     create_private_directory(&target_server)?;
@@ -954,13 +953,8 @@ fn copy_artifact(
         .ok_or_else(|| {
             MigrationError::Invalid(format!("the checkpoint is missing its {role} artifact"))
         })?;
-    if !crate::file_security::is_safe_basename(&artifact.file) {
-        return Err(MigrationError::Invalid(format!(
-            "unsafe checkpoint entry name {}",
-            artifact.file
-        )));
-    }
-    copy_file_private(&source_directory.join(&artifact.file), destination)
+    let source_path = safe_child(source_directory, &artifact.file)?;
+    copy_file_private(&source_path, destination)
 }
 
 fn summary_of(
@@ -1080,6 +1074,15 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<(), MigrationError> {
         std::fs::write(path, bytes)?;
     }
     Ok(())
+}
+
+fn safe_child(base: &Path, name: &str) -> Result<PathBuf, MigrationError> {
+    if !crate::file_security::is_safe_basename(name) {
+        return Err(MigrationError::Invalid(format!(
+            "unsafe conversion entry name {name}"
+        )));
+    }
+    Ok(base.join(name))
 }
 
 #[cfg(unix)]
