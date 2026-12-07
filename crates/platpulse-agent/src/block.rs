@@ -380,6 +380,10 @@ impl WebSocketBlockTransport {
             .await
     }
 
+    fn is_empty_backfill(from_height: u64, to_height: u64, bounds: BackfillBounds) -> bool {
+        from_height > to_height || bounds.max_height_span == 0 || bounds.max_block_count == 0
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn gap_backfill_with_provider(
         &self,
@@ -393,7 +397,7 @@ impl WebSocketBlockTransport {
         trigger: BackfillTrigger,
     ) -> BackfillOutcome {
         let mut summaries = Vec::new();
-        if from_height > to_height || bounds.max_height_span == 0 || bounds.max_block_count == 0 {
+        if Self::is_empty_backfill(from_height, to_height, bounds) {
             return BackfillOutcome::default();
         }
         let mut height = from_height;
@@ -495,7 +499,7 @@ impl WebSocketBlockTransport {
         bounds: BackfillBounds,
         trigger: BackfillTrigger,
     ) -> BackfillOutcome {
-        if from_height > to_height || bounds.max_height_span == 0 || bounds.max_block_count == 0 {
+        if Self::is_empty_backfill(from_height, to_height, bounds) {
             return BackfillOutcome::default();
         }
         let provider = match self.connect(endpoint).await {

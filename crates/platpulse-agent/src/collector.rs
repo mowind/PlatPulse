@@ -1557,6 +1557,50 @@ async fn persist_recovery_state(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn run_gap_backfill(
+    transport: &WebSocketBlockTransport,
+    node: &InventoryNode,
+    identity: NetworkIdentity,
+    observed_at: Rfc3339,
+    from_height: u64,
+    to_height: u64,
+    bounds: crate::block::BackfillBounds,
+    trigger: crate::block::BackfillTrigger,
+    live: Option<&crate::block::LiveHeadSubscription>,
+) -> crate::block::BackfillOutcome {
+    match live {
+        Some(live) => {
+            transport
+                .gap_backfill_live(
+                    live,
+                    node.node_id,
+                    identity,
+                    observed_at,
+                    from_height,
+                    to_height,
+                    bounds,
+                    trigger,
+                )
+                .await
+        }
+        None => {
+            transport
+                .gap_backfill(
+                    &node.rpc_endpoint,
+                    node.node_id,
+                    identity,
+                    observed_at,
+                    from_height,
+                    to_height,
+                    bounds,
+                    trigger,
+                )
+                .await
+        }
+    }
+}
+
 async fn recover_node_blocks(
     store: &mut AgentStore,
     transport: &WebSocketBlockTransport,
@@ -1604,36 +1648,18 @@ async fn recover_node_blocks(
         max_time: std::time::Duration::from_millis(config.backfill.max_time_ms),
     };
     if let Some(plan) = plan {
-        let outcome = match live {
-            Some(live) => {
-                transport
-                    .gap_backfill_live(
-                        live,
-                        node.node_id,
-                        identity,
-                        observed_at,
-                        plan.from_height,
-                        plan.to_height,
-                        bounds,
-                        plan.trigger,
-                    )
-                    .await
-            }
-            None => {
-                transport
-                    .gap_backfill(
-                        &node.rpc_endpoint,
-                        node.node_id,
-                        identity,
-                        observed_at,
-                        plan.from_height,
-                        plan.to_height,
-                        bounds,
-                        plan.trigger,
-                    )
-                    .await
-            }
-        };
+        let outcome = run_gap_backfill(
+            transport,
+            node,
+            identity,
+            observed_at,
+            plan.from_height,
+            plan.to_height,
+            bounds,
+            plan.trigger,
+            live,
+        )
+        .await;
         let pending = outcome
             .gaps
             .first()
@@ -1702,36 +1728,18 @@ async fn advance_backfill_backlog(
         max_time: std::time::Duration::from_millis(config.backfill.max_time_ms),
     });
     let observed_at = timestamp();
-    let outcome = match live {
-        Some(live) => {
-            transport
-                .gap_backfill_live(
-                    live,
-                    node.node_id,
-                    identity,
-                    observed_at,
-                    range.from_height,
-                    range.to_height,
-                    bounds,
-                    crate::block::BackfillTrigger::Backlog,
-                )
-                .await
-        }
-        None => {
-            transport
-                .gap_backfill(
-                    &node.rpc_endpoint,
-                    node.node_id,
-                    identity,
-                    observed_at,
-                    range.from_height,
-                    range.to_height,
-                    bounds,
-                    crate::block::BackfillTrigger::Backlog,
-                )
-                .await
-        }
-    };
+    let outcome = run_gap_backfill(
+        transport,
+        node,
+        identity,
+        observed_at,
+        range.from_height,
+        range.to_height,
+        bounds,
+        crate::block::BackfillTrigger::Backlog,
+        live,
+    )
+    .await;
     let next = range.after_step(&outcome);
     let created_at = observed_at.to_string();
     let mut tx = store.write().await?;
@@ -1747,6 +1755,12 @@ async fn advance_backfill_backlog(
 
 const MAX_LIVE_HEAD_RESOLVE_ATTEMPTS: u32 = 3;
 
+struct FailedLiveHead {
+    height: u64,
+    hash: platpulse_core::hex::Hash32,
+    attempts: u32,
+}
+
 async fn persist_dropped_live_head(
     tx: &mut crate::database::WriteTx<'_>,
     node_id: NodeId,
@@ -1756,15 +1770,18 @@ async fn persist_dropped_live_head(
     reason: String,
 ) -> Result<(), sqlx::Error> {
     let observed_at_text = observed_at.to_string();
-    let already_recovered: i64 = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM block_summaries WHERE node_id = ? AND block_number = ? AND block_timestamp_ms BETWEEN 0 AND ?)",
+    let already_accounted: i64 = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM block_summaries WHERE node_id = ? AND block_number = ? AND block_timestamp_ms BETWEEN 0 AND ?) OR EXISTS(SELECT 1 FROM history_gaps WHERE node_id = ? AND from_height <= ? AND to_height >= ? AND kind = 'unrecoverable_backfill')",
     )
     .bind(node_id.to_string())
     .bind(height as i64)
     .bind(platpulse_core::envelope::MAX_BLOCK_TIMESTAMP_MS as i64)
+    .bind(node_id.to_string())
+    .bind(height as i64)
+    .bind(height as i64)
     .fetch_one(&mut **tx)
     .await?;
-    if already_recovered == 0 {
+    if already_accounted == 0 {
         let gap = platpulse_core::gap::HistoryGap {
             node_id,
             kind: platpulse_core::gap::GapKind::UnrecoverableBackfill,
@@ -1871,7 +1888,7 @@ async fn run_node_block_worker_with_reconnect_delay(
     // queue.
     let queue_capacity = transport.max_heads.saturating_mul(3).max(1);
     let mut subscription = HeadSubscription::new(node.node_id, queue_capacity);
-    let mut failed_front_head: Option<(u64, platpulse_core::hex::Hash32, u32)> = None;
+    let mut failed_front_head: Option<FailedLiveHead> = None;
     let mut store = match AgentStore::open_with_write_permit(
         AgentDatabaseConfig::new(&config.state_db),
         write_permit,
@@ -2000,16 +2017,20 @@ async fn run_node_block_worker_with_reconnect_delay(
                             )
                         );
                         let attempts = match &failed_front_head {
-                            Some((height, hash, count))
-                                if *height == header.block_number && *hash == header.block_hash =>
+                            Some(failed)
+                                if failed.height == header.block_number
+                                    && failed.hash == header.block_hash =>
                             {
-                                count.saturating_add(1)
+                                failed.attempts.saturating_add(1)
                             }
                             _ => 1,
                         };
                         if !is_identity_mismatch && attempts < MAX_LIVE_HEAD_RESOLVE_ATTEMPTS {
-                            failed_front_head =
-                                Some((header.block_number, header.block_hash.clone(), attempts));
+                            failed_front_head = Some(FailedLiveHead {
+                                height: header.block_number,
+                                hash: header.block_hash.clone(),
+                                attempts,
+                            });
                             tracing::warn!(
                                 node_id = %node.node_id,
                                 error = %error,

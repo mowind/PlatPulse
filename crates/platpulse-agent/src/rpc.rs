@@ -1293,8 +1293,10 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    fn rpc_probe_isolates_sync_anomaly_and_truncates_multibyte_rpc_strings() {
+    fn collect_from_ipc_mock<F>(responder: F) -> Result<RpcSnapshot, RpcCollectError>
+    where
+        F: Fn(&str) -> Value + Send + 'static,
+    {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::UnixListener;
 
@@ -1310,118 +1312,121 @@ mod tests {
             UnixListener::bind(&sock_path).unwrap()
         };
         let endpoint: RpcEndpoint = format!("ipc://{}", sock_path.display()).parse().unwrap();
-        let snapshot = runtime
-            .block_on(async move {
-                let server_handle = tokio::spawn(async move {
-                    let (mut stream, _) = listener.accept().await.unwrap();
-                    let mut buf = Vec::new();
-                    let mut chunk = [0u8; 4096];
-                    loop {
-                        let n = stream.read(&mut chunk).await.unwrap();
-                        if n == 0 {
-                            break;
-                        }
-                        buf.extend_from_slice(&chunk[..n]);
-                        let mut offset = 0;
-                        let mut de =
-                            serde_json::Deserializer::from_slice(&buf).into_iter::<Value>();
-                        let mut responses = Vec::new();
-                        while let Some(item) = de.next() {
-                            match item {
-                                Ok(req) => {
-                                    offset = de.byte_offset();
-                                    let id = req.get("id").cloned().unwrap_or(Value::Null);
-                                    let method =
-                                        req.get("method").and_then(Value::as_str).unwrap_or("");
-                                    let result = match method {
-                                        "eth_subscribe" => json!("0x1"),
-                                        "web3_clientVersion" => json!("版".repeat(100)),
-                                        "rpc_modules" => {
-                                            let ns1 = format!("{}a", "域".repeat(25));
-                                            let ns2 = format!("{}b", "域".repeat(25));
-                                            json!({ ns1: "1.0", ns2: "1.0", "eth": "1.0" })
-                                        }
-                                        "eth_blockNumber" => json!("0x10"),
-                                        "eth_getBlockByNumber" => json!({
-                                            "number": "0x0",
-                                            "hash": format!("0x{}", "a".repeat(64)),
-                                            "parentHash": format!("0x{}", "0".repeat(64)),
-                                            "timestamp": "0x1",
-                                            "transactions": []
-                                        }),
-                                        "eth_chainId" => json!("0x1"),
-                                        "admin_nodeInfo" => json!({
-                                            "enode": format!(
-                                                "enode://{}@127.0.0.1:16789?meta={}",
-                                                "ab".repeat(64),
-                                                "节".repeat(160)
-                                            ),
-                                            "protocols": {
-                                                "platon": {
-                                                    "network": 210425,
-                                                    "config": { "addressHRP": "链".repeat(8) }
-                                                }
-                                            }
-                                        }),
-                                        "eth_syncing" => json!({
-                                            "currentBlock": "0x200",
-                                            "highestBlock": "0x100",
-                                            "pulledStates": 1,
-                                            "knownStates": 2
-                                        }),
-                                        "debug_consensusStatus" => json!({
-                                            "validator": true,
-                                            "state": {
-                                                "view": {"epoch": 1, "viewNumber": 2},
-                                                "highestQCBlock": {"hash": "0xaa", "number": 10},
-                                                "highestLockBlock": {"hash": "0xbb", "number": 9},
-                                                "highestCommitBlock": {"hash": "0xcc", "number": 8}
-                                            }
-                                        }),
-                                        "admin_peers" => json!([{
-                                            "id": "peer-1",
-                                            "name": "汉".repeat(90),
-                                            "network": {
-                                                "remoteAddress": "127.0.0.1:16789",
-                                                "inbound": false,
-                                                "trusted": false,
-                                                "static": false,
-                                                "consensus": true
-                                            },
-                                            "caps": ["能".repeat(50)]
-                                        }]),
-                                        _ => Value::Null,
-                                    };
-                                    responses.push(json!({
-                                        "jsonrpc": "2.0",
-                                        "id": id,
-                                        "result": result
-                                    }));
-                                }
-                                Err(err) if err.is_eof() => break,
-                                Err(_) => return,
-                            }
-                        }
-                        if offset > 0 {
-                            buf.drain(..offset);
-                        }
-                        for resp in responses {
-                            let mut line = serde_json::to_vec(&resp).unwrap();
-                            line.push(b'\n');
-                            stream.write_all(&line).await.unwrap();
-                        }
-                        stream.flush().await.unwrap();
+        runtime.block_on(async move {
+            let server_handle = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while let Ok(n) = stream.read(&mut chunk).await {
+                    if n == 0 {
+                        break;
                     }
-                });
+                    buf.extend_from_slice(&chunk[..n]);
+                    let mut offset = 0;
+                    let mut de = serde_json::Deserializer::from_slice(&buf).into_iter::<Value>();
+                    let mut responses = Vec::new();
+                    while let Some(item) = de.next() {
+                        match item {
+                            Ok(req) => {
+                                offset = de.byte_offset();
+                                let id = req.get("id").cloned().unwrap_or(Value::Null);
+                                let method =
+                                    req.get("method").and_then(Value::as_str).unwrap_or("");
+                                responses.push(json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": responder(method),
+                                }));
+                            }
+                            Err(err) if err.is_eof() => break,
+                            Err(_) => return,
+                        }
+                    }
+                    if offset > 0 {
+                        buf.drain(..offset);
+                    }
+                    for resp in responses {
+                        let mut line = serde_json::to_vec(&resp).unwrap();
+                        line.push(b'\n');
+                        if stream.write_all(&line).await.is_err() {
+                            return;
+                        }
+                    }
+                    let _ = stream.flush().await;
+                }
+            });
 
-                let collected =
-                    tokio::task::spawn_blocking(move || AlloyRpcAdapter.collect(&endpoint))
-                        .await
-                        .unwrap();
-                server_handle.abort();
-                collected
-            })
-            .unwrap();
+            let collected = tokio::task::spawn_blocking(move || AlloyRpcAdapter.collect(&endpoint))
+                .await
+                .unwrap();
+            server_handle.abort();
+            collected
+        })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rpc_probe_isolates_sync_anomaly_and_truncates_multibyte_rpc_strings() {
+        let snapshot = collect_from_ipc_mock(|method| match method {
+            "eth_subscribe" => json!("0x1"),
+            "web3_clientVersion" => json!("版".repeat(100)),
+            "rpc_modules" => {
+                let ns1 = format!("{}a", "域".repeat(25));
+                let ns2 = format!("{}b", "域".repeat(25));
+                json!({ ns1: "1.0", ns2: "1.0", "eth": "1.0" })
+            }
+            "eth_blockNumber" => json!("0x10"),
+            "eth_getBlockByNumber" => json!({
+                "number": "0x0",
+                "hash": format!("0x{}", "a".repeat(64)),
+                "parentHash": format!("0x{}", "0".repeat(64)),
+                "timestamp": "0x1",
+                "transactions": []
+            }),
+            "eth_chainId" => json!("0x1"),
+            "admin_nodeInfo" => json!({
+                "enode": format!(
+                    "enode://{}@127.0.0.1:16789?meta={}",
+                    "ab".repeat(64),
+                    "节".repeat(160)
+                ),
+                "protocols": {
+                    "platon": {
+                        "network": 210425,
+                        "config": { "addressHRP": "链".repeat(8) }
+                    }
+                }
+            }),
+            "eth_syncing" => json!({
+                "currentBlock": "0x200",
+                "highestBlock": "0x100",
+                "pulledStates": 1,
+                "knownStates": 2
+            }),
+            "debug_consensusStatus" => json!({
+                "validator": true,
+                "state": {
+                    "view": {"epoch": 1, "viewNumber": 2},
+                    "highestQCBlock": {"hash": "0xaa", "number": 10},
+                    "highestLockBlock": {"hash": "0xbb", "number": 9},
+                    "highestCommitBlock": {"hash": "0xcc", "number": 8}
+                }
+            }),
+            "admin_peers" => json!([{
+                "id": "peer-1",
+                "name": "汉".repeat(90),
+                "network": {
+                    "remoteAddress": "127.0.0.1:16789",
+                    "inbound": false,
+                    "trusted": false,
+                    "static": false,
+                    "consensus": true
+                },
+                "caps": ["能".repeat(50)]
+            }]),
+            _ => Value::Null,
+        })
+        .unwrap();
 
         assert!(snapshot.client_version.len() <= MAX_CLIENT_VERSION_BYTES);
         assert!(
@@ -1532,5 +1537,75 @@ mod tests {
             error: None,
         });
         assert_eq!(report.validate(), Ok(()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rpc_probe_bounds_sync_false_head_and_network_identity_ranges() {
+        let over_height = format!("0x{:x}", platpulse_core::protocol::MAX_BLOCK_HEIGHT + 1);
+        let over_i64 = format!("0x{:x}", i64::MAX as u64 + 1);
+
+        let sync_bounded = collect_from_ipc_mock(move |method| match method {
+            "eth_subscribe" => json!("0x1"),
+            "web3_clientVersion" => json!("PlatON/v1.5.1"),
+            "rpc_modules" => json!({"eth": "1.0"}),
+            "eth_blockNumber" => json!(over_height),
+            "eth_getBlockByNumber" => json!({
+                "number": "0x0",
+                "hash": format!("0x{}", "a".repeat(64)),
+                "parentHash": format!("0x{}", "0".repeat(64)),
+                "timestamp": "0x1",
+                "transactions": []
+            }),
+            "eth_chainId" => json!("0x1"),
+            "admin_nodeInfo" => json!({
+                "enode": format!("enode://{}@127.0.0.1:16789", "ab".repeat(64)),
+                "protocols": { "platon": { "network": 210425 } }
+            }),
+            "eth_syncing" => json!(false),
+            "debug_consensusStatus" => json!({}),
+            "admin_peers" => json!([]),
+            _ => Value::Null,
+        })
+        .unwrap();
+        assert!(matches!(sync_bounded.sync, ProbeValue::Error(_)));
+
+        let bad_chain_id = collect_from_ipc_mock(move |method| match method {
+            "eth_subscribe" => json!("0x1"),
+            "web3_clientVersion" => json!("PlatON/v1.5.1"),
+            "rpc_modules" => json!({"eth": "1.0"}),
+            "eth_blockNumber" => json!("0x10"),
+            "eth_getBlockByNumber" => json!({
+                "number": "0x0",
+                "hash": format!("0x{}", "a".repeat(64)),
+                "parentHash": format!("0x{}", "0".repeat(64)),
+                "timestamp": "0x1",
+                "transactions": []
+            }),
+            "eth_chainId" => json!(over_i64),
+            _ => Value::Null,
+        });
+        assert!(bad_chain_id.is_err());
+
+        let bad_p2p_network = collect_from_ipc_mock(|method| match method {
+            "eth_subscribe" => json!("0x1"),
+            "web3_clientVersion" => json!("PlatON/v1.5.1"),
+            "rpc_modules" => json!({"eth": "1.0"}),
+            "eth_blockNumber" => json!("0x10"),
+            "eth_getBlockByNumber" => json!({
+                "number": "0x0",
+                "hash": format!("0x{}", "a".repeat(64)),
+                "parentHash": format!("0x{}", "0".repeat(64)),
+                "timestamp": "0x1",
+                "transactions": []
+            }),
+            "eth_chainId" => json!("0x1"),
+            "admin_nodeInfo" => json!({
+                "enode": format!("enode://{}@127.0.0.1:16789", "ab".repeat(64)),
+                "protocols": { "platon": { "network": u64::MAX } }
+            }),
+            _ => Value::Null,
+        });
+        assert!(bad_p2p_network.is_err());
     }
 }
