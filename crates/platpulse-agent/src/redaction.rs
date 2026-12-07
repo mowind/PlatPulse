@@ -127,7 +127,7 @@ fn redact_url_userinfo(input: &str) -> String {
 }
 
 fn is_word_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || byte == b'_'
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')
 }
 
 fn redact_key_values(input: &str) -> String {
@@ -280,6 +280,21 @@ mod tests {
         assert!(
             !redacted_camel.contains("wss://host/ws"),
             "{redacted_camel}"
+        );
+
+        let hyphenated = r#"{"api-key": "k-secret", "x-auth-token": "t-secret"}"#;
+        let redacted_hyphenated = super::redact_sensitive(hyphenated);
+        assert!(
+            !redacted_hyphenated.contains("k-secret"),
+            "{redacted_hyphenated}"
+        );
+        assert!(
+            !redacted_hyphenated.contains("t-secret"),
+            "{redacted_hyphenated}"
+        );
+        assert!(
+            redacted_hyphenated.contains(r#""api-key": "[REDACTED]""#),
+            "{redacted_hyphenated}"
         );
     }
 }

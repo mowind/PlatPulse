@@ -460,20 +460,20 @@ impl<I: ReportInventory> AgentReport<I> {
                     && valid_from > valid_until
                 {
                     return Err(WireError::ValueOutOfRange {
-                        field: "block_summaries.attribution.node_key.valid_until",
+                        field: "block.attribution.node_key.valid_until",
                     });
                 }
             }
             if let Some(rule) = &block.attribution.seal_recovery_rule {
                 check_len(
-                    "block_summaries.attribution.seal_recovery_rule",
+                    "block.attribution.seal_recovery_rule",
                     rule,
                     MAX_DIAGNOSTIC_TEXT_BYTES,
                 )?;
             }
             if let Some(evidence) = &block.attribution.seal_evidence {
                 check_len(
-                    "block_summaries.attribution.seal_evidence",
+                    "block.attribution.seal_evidence",
                     evidence,
                     MAX_DIAGNOSTIC_TEXT_BYTES,
                 )?;
@@ -1524,7 +1524,7 @@ mod tests {
         assert_eq!(
             report.validate(),
             Err(WireError::FieldTooLong {
-                field: "block_summaries.attribution.seal_recovery_rule",
+                field: "block.attribution.seal_recovery_rule",
                 len: MAX_DIAGNOSTIC_TEXT_BYTES + 1,
                 max: MAX_DIAGNOSTIC_TEXT_BYTES,
             })
@@ -1535,7 +1535,7 @@ mod tests {
         assert_eq!(
             report.validate(),
             Err(WireError::FieldTooLong {
-                field: "block_summaries.attribution.seal_evidence",
+                field: "block.attribution.seal_evidence",
                 len: MAX_DIAGNOSTIC_TEXT_BYTES + 1,
                 max: MAX_DIAGNOSTIC_TEXT_BYTES,
             })
@@ -1603,7 +1603,7 @@ mod tests {
         assert_eq!(
             report.validate(),
             Err(WireError::ValueOutOfRange {
-                field: "block_summaries.attribution.node_key.valid_until"
+                field: "block.attribution.node_key.valid_until"
             })
         );
     }
