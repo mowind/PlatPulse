@@ -119,7 +119,7 @@ pub fn shutdown_gap(
         from_height: range.0,
         to_height: range.1,
         kind: platpulse_core::gap::GapKind::UnrecoverableBackfill,
-        reason: reason.into().chars().take(256).collect(),
+        reason: crate::truncate_utf8_bytes(&reason.into(), 256).to_owned(),
         recorded_at,
     }
 }
@@ -371,6 +371,15 @@ mod tests {
         );
         assert_eq!((gap.from_height, gap.to_height), (11, 19));
         assert_eq!(gap.reason, "deadline exhausted");
+
+        let multibyte = shutdown_gap(
+            node(),
+            (11, 19),
+            "2026-01-01T00:00:00Z".parse().unwrap(),
+            "汉".repeat(120),
+        );
+        assert!(multibyte.reason.len() <= 256);
+        assert_eq!(multibyte.reason.len(), 255);
     }
 
     #[test]

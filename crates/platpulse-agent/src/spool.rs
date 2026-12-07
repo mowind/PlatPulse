@@ -1215,19 +1215,8 @@ fn bounded_server_rejected_reason(reason: &str) -> &str {
     if trimmed.is_empty() {
         "server rejected sample"
     } else {
-        truncate_utf8_bytes(trimmed, 512)
+        crate::truncate_utf8_bytes(trimmed, 512)
     }
-}
-
-pub(crate) fn truncate_utf8_bytes(value: &str, max_bytes: usize) -> &str {
-    if value.len() <= max_bytes {
-        return value;
-    }
-    let mut end = max_bytes;
-    while !value.is_char_boundary(end) {
-        end -= 1;
-    }
-    &value[..end]
 }
 
 fn sample_reference(sample: SampleRef) -> (&'static str, u64, u64) {
