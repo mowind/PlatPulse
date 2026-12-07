@@ -244,18 +244,11 @@ fn pid_from_selector<R: ProcessSelectorRunner + ?Sized>(
     }
 }
 
-#[cfg(unix)]
-fn read_pid_file_raw(path: &Path) -> Result<String, ProcessCollectError> {
-    use std::os::unix::fs::OpenOptionsExt;
-
-    let flags = nix::fcntl::OFlag::O_CLOEXEC
-        | nix::fcntl::OFlag::O_NOFOLLOW
-        | nix::fcntl::OFlag::O_NONBLOCK;
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(flags.bits())
-        .open(path)
-        .map_err(|_| ProcessCollectError::PidFileUnavailable)?;
+fn read_bounded_pid_file(
+    file: std::fs::File,
+    path_hint: Option<&Path>,
+) -> Result<String, ProcessCollectError> {
+    let _ = path_hint;
     let metadata = file
         .metadata()
         .map_err(|_| ProcessCollectError::PidFileUnavailable)?;
@@ -275,26 +268,25 @@ fn read_pid_file_raw(path: &Path) -> Result<String, ProcessCollectError> {
     Ok(content)
 }
 
+#[cfg(unix)]
+fn read_pid_file_raw(path: &Path) -> Result<String, ProcessCollectError> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let flags = nix::fcntl::OFlag::O_CLOEXEC
+        | nix::fcntl::OFlag::O_NOFOLLOW
+        | nix::fcntl::OFlag::O_NONBLOCK;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(flags.bits())
+        .open(path)
+        .map_err(|_| ProcessCollectError::PidFileUnavailable)?;
+    read_bounded_pid_file(file, Some(path))
+}
+
 #[cfg(not(unix))]
 fn read_pid_file_raw(path: &Path) -> Result<String, ProcessCollectError> {
     let file = std::fs::File::open(path).map_err(|_| ProcessCollectError::PidFileUnavailable)?;
-    let metadata = file
-        .metadata()
-        .map_err(|_| ProcessCollectError::PidFileUnavailable)?;
-    if !metadata.file_type().is_file() {
-        return Err(ProcessCollectError::PidFileUnavailable);
-    }
-    let mut content = String::new();
-    file.take(MAX_PID_FILE_BYTES)
-        .read_to_string(&mut content)
-        .map_err(|err| {
-            if err.kind() == std::io::ErrorKind::InvalidData {
-                ProcessCollectError::InvalidPid
-            } else {
-                ProcessCollectError::PidFileUnavailable
-            }
-        })?;
-    Ok(content)
+    read_bounded_pid_file(file, Some(path))
 }
 
 fn sanitize_process_cpu_percent(raw: f32) -> Option<f64> {

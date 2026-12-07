@@ -465,6 +465,8 @@ async fn observe_clock_skew(
     }
 }
 
+const HOST_SAMPLING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 fn sanitize_host_cpu_percent(raw: f32) -> Option<f64> {
     raw.is_finite().then(|| f64::from(raw).clamp(0.0, 100.0))
 }
@@ -487,6 +489,8 @@ pub(crate) struct HostProcessSampler {
     disks: Disks,
     networks: Networks,
     last_network_sample: std::time::Instant,
+    #[cfg(test)]
+    last_sample_slept: bool,
 }
 
 impl HostProcessSampler {
@@ -499,6 +503,8 @@ impl HostProcessSampler {
             disks: Disks::new_with_refreshed_list(),
             networks: Networks::new_with_refreshed_list(),
             last_network_sample: std::time::Instant::now(),
+            #[cfg(test)]
+            last_sample_slept: false,
         }
     }
 
@@ -507,14 +513,21 @@ impl HostProcessSampler {
         at: Rfc3339,
         clock_skew: ComponentObservation<i64>,
     ) -> HostObservation {
-        collect_host_from_parts(
+        let (host, slept) = collect_host_from_parts(
             &mut self.system,
             &mut self.disks,
             &mut self.networks,
             &mut self.last_network_sample,
             at,
             clock_skew,
-        )
+        );
+        #[cfg(test)]
+        {
+            self.last_sample_slept = slept;
+        }
+        #[cfg(not(test))]
+        let _ = slept;
+        host
     }
 
     pub(crate) fn sample_host_and_processes(
@@ -555,14 +568,15 @@ pub fn collect_host(
 ) -> HostObservation {
     let mut last_network_sample = std::time::Instant::now();
     let mut networks = Networks::new_with_refreshed_list();
-    collect_host_from_parts(
+    let (host, _) = collect_host_from_parts(
         system,
         disks,
         &mut networks,
         &mut last_network_sample,
         at,
         clock_skew,
-    )
+    );
+    host
 }
 
 fn collect_host_from_parts(
@@ -572,11 +586,22 @@ fn collect_host_from_parts(
     last_network_sample: &mut std::time::Instant,
     at: Rfc3339,
     clock_skew: ComponentObservation<i64>,
-) -> HostObservation {
+) -> (HostObservation, bool) {
     let started = std::time::Instant::now();
+    let min_interval = std::time::Duration::from_millis(100);
+    let mut slept = false;
+    if let Some(remaining) = min_interval.checked_sub(last_network_sample.elapsed())
+        && !remaining.is_zero()
+    {
+        std::thread::sleep(remaining);
+        slept = true;
+    }
     system.refresh_cpu_usage();
     system.refresh_memory();
     disks.refresh();
+    networks.refresh();
+    let elapsed = last_network_sample.elapsed().as_secs_f64().max(0.001);
+    *last_network_sample = std::time::Instant::now();
     let cpu_percent = match sanitize_host_cpu_percent(system.global_cpu_info().cpu_usage()) {
         Some(cpu) => ok(cpu, at),
         None => error(at, "host_cpu_invalid", "host CPU usage is not finite"),
@@ -586,13 +611,6 @@ fn collect_host_from_parts(
         Some(load) => ok(load, at),
         None => error(at, "host_load_invalid", "host load average is invalid"),
     };
-    let min_interval = std::time::Duration::from_millis(100);
-    if let Some(remaining) = min_interval.checked_sub(last_network_sample.elapsed()) {
-        std::thread::sleep(remaining);
-    }
-    networks.refresh();
-    let elapsed = last_network_sample.elapsed().as_secs_f64().max(0.001);
-    *last_network_sample = std::time::Instant::now();
     let (received, transmitted) = networks.values().fold((0_u64, 0_u64), |(rx, tx), network| {
         (
             rx.saturating_add(network.received()),
@@ -607,64 +625,67 @@ fn collect_host_from_parts(
         },
         at,
     );
-    HostObservation {
-        cpu_percent,
-        memory: ok(
-            MemoryCurrent {
-                total_bytes: system.total_memory(),
-                used_bytes: system.used_memory(),
-            },
-            at,
-        ),
-        load,
-        disk: ok(
-            DiskCurrent {
-                mounts: dedup_mounts(disks.list().iter().map(|disk| {
-                    let total = disk.total_space();
-                    let available = disk.available_space();
-                    platpulse_core::MountUsage {
-                        mount_path: disk.mount_point().to_string_lossy().into_owned(),
-                        total_bytes: total,
-                        used_bytes: total.saturating_sub(available),
-                    }
-                })),
-            },
-            at,
-        ),
-        network_throughput,
-        monotonic_elapsed_ms: Some(started.elapsed().as_millis() as u64),
-        clock_skew,
-        spool: ok(
-            SpoolDiagnostics {
-                queued_bytes: 0,
-                queued_reports: 0,
-                oldest_queued_age_ms: 0,
-                dropped_reports: 0,
-                dropped_samples: 0,
-                in_flight: None,
-                last_delivery_error: None,
-                last_delivery_at: None,
-                capacity_bytes: Some(MAX_SPOOL_BYTES),
-                max_age_seconds: Some(MAX_SPOOL_AGE_SECONDS),
-                dropped_sequence_range: None,
-                dropped_time_range: None,
-                dropped_height_range: None,
-                pending_history_gaps: Some(0),
-                report_too_large: Some(false),
-                store_fatal: Some(false),
-                store_error: None,
-                shutdown_state: None,
-                shutdown_started_at: None,
-                shutdown_deadline_at: None,
-                shutdown_finished_at: None,
-                shutdown_unresolved_range: None,
-                shutdown_last_error: None,
-                shutdown_forced: None,
-                shutdown_report_id: None,
-            },
-            at,
-        ),
-    }
+    (
+        HostObservation {
+            cpu_percent,
+            memory: ok(
+                MemoryCurrent {
+                    total_bytes: system.total_memory(),
+                    used_bytes: system.used_memory(),
+                },
+                at,
+            ),
+            load,
+            disk: ok(
+                DiskCurrent {
+                    mounts: dedup_mounts(disks.list().iter().map(|disk| {
+                        let total = disk.total_space();
+                        let available = disk.available_space();
+                        platpulse_core::MountUsage {
+                            mount_path: disk.mount_point().to_string_lossy().into_owned(),
+                            total_bytes: total,
+                            used_bytes: total.saturating_sub(available),
+                        }
+                    })),
+                },
+                at,
+            ),
+            network_throughput,
+            monotonic_elapsed_ms: Some(started.elapsed().as_millis() as u64),
+            clock_skew,
+            spool: ok(
+                SpoolDiagnostics {
+                    queued_bytes: 0,
+                    queued_reports: 0,
+                    oldest_queued_age_ms: 0,
+                    dropped_reports: 0,
+                    dropped_samples: 0,
+                    in_flight: None,
+                    last_delivery_error: None,
+                    last_delivery_at: None,
+                    capacity_bytes: Some(MAX_SPOOL_BYTES),
+                    max_age_seconds: Some(MAX_SPOOL_AGE_SECONDS),
+                    dropped_sequence_range: None,
+                    dropped_time_range: None,
+                    dropped_height_range: None,
+                    pending_history_gaps: Some(0),
+                    report_too_large: Some(false),
+                    store_fatal: Some(false),
+                    store_error: None,
+                    shutdown_state: None,
+                    shutdown_started_at: None,
+                    shutdown_deadline_at: None,
+                    shutdown_finished_at: None,
+                    shutdown_unresolved_range: None,
+                    shutdown_last_error: None,
+                    shutdown_forced: None,
+                    shutdown_report_id: None,
+                },
+                at,
+            ),
+        },
+        slept,
+    )
 }
 
 fn dedup_mounts(
@@ -1159,6 +1180,43 @@ pub(crate) fn closing_directory_observations(
         .collect()
 }
 
+pub(crate) struct ReportIdentity {
+    pub(crate) agent_id: AgentId,
+    pub(crate) agent_epoch: u64,
+    pub(crate) boot_id: BootId,
+    pub(crate) sequence: u64,
+}
+
+pub(crate) struct SampledObservations<'a> {
+    pub(crate) host: HostObservation,
+    pub(crate) processes:
+        HashMap<NodeId, ComponentObservation<platpulse_core::observation::ProcessCurrent>>,
+    pub(crate) attempted: Rfc3339,
+    pub(crate) data_directories:
+        &'a HashMap<NodeId, crate::data_directory::DataDirectoryObservations>,
+}
+
+pub(crate) async fn collect_host_and_processes_blocking(
+    inventory: NodeInventory,
+    at: Rfc3339,
+    clock_skew: ComponentObservation<i64>,
+) -> Result<
+    (
+        HostObservation,
+        HashMap<NodeId, ComponentObservation<platpulse_core::observation::ProcessCurrent>>,
+    ),
+    CollectionError,
+> {
+    let join = tokio::task::spawn_blocking(move || {
+        let mut sampler = HostProcessSampler::new();
+        sampler.sample_host_and_processes(&inventory, at, clock_skew)
+    });
+    tokio::time::timeout(HOST_SAMPLING_TIMEOUT, join)
+        .await
+        .map_err(|_| CollectionError::Identity("host sampling timed out".to_owned()))?
+        .map_err(|error| CollectionError::Identity(format!("host sampling task failed: {error}")))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn collect_report_with_data_directories<A: RpcAdapter>(
     config: &AgentConfig,
@@ -1176,36 +1234,36 @@ pub(crate) fn collect_report_with_data_directories<A: RpcAdapter>(
     let (host, processes) = sampler.sample_host_and_processes(&inventory, at, clock_skew);
     assemble_report_with_samples(
         config,
+        ReportIdentity {
+            agent_id,
+            agent_epoch,
+            boot_id,
+            sequence,
+        },
+        inventory,
+        adapter,
+        SampledObservations {
+            host,
+            processes,
+            attempted: at,
+            data_directories,
+        },
+    )
+}
+
+pub(crate) fn assemble_report_with_samples<A: RpcAdapter>(
+    config: &AgentConfig,
+    identity: ReportIdentity,
+    inventory: NodeInventory,
+    adapter: &A,
+    mut samples: SampledObservations<'_>,
+) -> Result<AgentReport, CollectionError> {
+    let ReportIdentity {
         agent_id,
         agent_epoch,
         boot_id,
         sequence,
-        inventory,
-        adapter,
-        host,
-        processes,
-        at,
-        data_directories,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn assemble_report_with_samples<A: RpcAdapter>(
-    config: &AgentConfig,
-    agent_id: AgentId,
-    agent_epoch: u64,
-    boot_id: BootId,
-    sequence: u64,
-    inventory: NodeInventory,
-    adapter: &A,
-    host: HostObservation,
-    mut processes: HashMap<
-        NodeId,
-        ComponentObservation<platpulse_core::observation::ProcessCurrent>,
-    >,
-    attempted: Rfc3339,
-    data_directories: &HashMap<NodeId, crate::data_directory::DataDirectoryObservations>,
-) -> Result<AgentReport, CollectionError> {
+    } = identity;
     if inventory.nodes.is_empty() {
         let report = AgentReport {
             protocol_version: platpulse_core::PROTOCOL_VERSION,
@@ -1223,7 +1281,7 @@ fn assemble_report_with_samples<A: RpcAdapter>(
                 AgentCapability::PeerSnapshot,
             ],
             inventory,
-            host,
+            host: samples.host,
             nodes: vec![],
             block_summaries: vec![],
             history_gaps: vec![],
@@ -1237,19 +1295,22 @@ fn assemble_report_with_samples<A: RpcAdapter>(
         .nodes
         .iter()
         .map(|node| {
-            let process = processes
+            let process = samples
+                .processes
                 .remove(&node.node_id)
                 .unwrap_or_else(crate::process::disabled);
             collect_node(
                 process,
                 node,
-                data_directories
+                samples
+                    .data_directories
                     .get(&node.node_id)
                     .map(|observations| observations.size_bytes.clone()),
-                data_directories
+                samples
+                    .data_directories
                     .get(&node.node_id)
                     .map(|observations| observations.capacity_bytes.clone()),
-                attempted,
+                samples.attempted,
                 adapter,
             )
         })
@@ -1293,7 +1354,7 @@ fn assemble_report_with_samples<A: RpcAdapter>(
         agent_version: crate::VERSION.to_owned(),
         agent_capabilities: capabilities,
         inventory,
-        host,
+        host: samples.host,
         nodes,
         block_summaries: vec![],
         history_gaps: vec![],
@@ -1448,7 +1509,7 @@ pub(crate) async fn collect_and_persist_precollected_in_store_with_sampler(
     snapshots: HashMap<String, Result<RpcSnapshot, String>>,
     data_directories: HashMap<NodeId, crate::data_directory::DataDirectoryObservations>,
     store: &mut AgentStore,
-    sampler: Option<std::sync::Arc<std::sync::Mutex<HostProcessSampler>>>,
+    sampler: Option<std::sync::Arc<std::sync::Mutex<Option<HostProcessSampler>>>>,
 ) -> Result<String, CollectionError> {
     collect_and_persist_in_store_with_data_directories(
         config,
@@ -1475,7 +1536,7 @@ async fn collect_and_persist_in_store_with_data_directories<A: RpcAdapter>(
         HashMap<NodeId, crate::data_directory::DataDirectoryObservations>,
     >,
     store: &mut AgentStore,
-    sampler: Option<std::sync::Arc<std::sync::Mutex<HostProcessSampler>>>,
+    sampler: Option<std::sync::Arc<std::sync::Mutex<Option<HostProcessSampler>>>>,
 ) -> Result<String, CollectionError> {
     crate::reporting::ensure_spool_not_fatal(store).await?;
     let state = crate::boot::read(store.connection())
@@ -1501,7 +1562,7 @@ async fn collect_and_persist_in_store_with_data_directories<A: RpcAdapter>(
     let data_dir_paths = validated.data_directories.clone();
     let previous_for_sample = previous.clone();
     let precollected_for_sample = precollected_data_directories;
-    let (data_directories, (host, processes)) = tokio::task::spawn_blocking(move || {
+    let join = tokio::task::spawn_blocking(move || {
         let data_directories = match precollected_for_sample {
             Some(current) => reconcile_precollected_directory_observations(
                 current,
@@ -1520,7 +1581,8 @@ async fn collect_and_persist_in_store_with_data_directories<A: RpcAdapter>(
                 let mut guard = shared
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                guard.sample_host_and_processes(&inventory_for_sample, sample_at, clock_skew)
+                let sampler = guard.get_or_insert_with(HostProcessSampler::new);
+                sampler.sample_host_and_processes(&inventory_for_sample, sample_at, clock_skew)
             }
             None => {
                 let mut ephemeral = HostProcessSampler::new();
@@ -1528,21 +1590,29 @@ async fn collect_and_persist_in_store_with_data_directories<A: RpcAdapter>(
             }
         };
         (data_directories, sampled)
-    })
-    .await
-    .map_err(|error| CollectionError::Identity(format!("host sampling task failed: {error}")))?;
+    });
+    let (data_directories, (host, processes)) = tokio::time::timeout(HOST_SAMPLING_TIMEOUT, join)
+        .await
+        .map_err(|_| CollectionError::Identity("host sampling timed out".to_owned()))?
+        .map_err(|error| {
+            CollectionError::Identity(format!("host sampling task failed: {error}"))
+        })?;
     let mut report = assemble_report_with_samples(
         config,
-        state.agent_id,
-        state.agent_epoch,
-        next.boot_id,
-        next.report_sequence,
+        ReportIdentity {
+            agent_id: state.agent_id,
+            agent_epoch: state.agent_epoch,
+            boot_id: next.boot_id,
+            sequence: next.report_sequence,
+        },
         validated.inventory,
         adapter,
-        host,
-        processes,
-        sample_at,
-        &data_directories,
+        SampledObservations {
+            host,
+            processes,
+            attempted: sample_at,
+            data_directories: &data_directories,
+        },
     )?;
     if let Some(previous) = previous.as_ref() {
         report.keep_last_good(previous);
@@ -6781,18 +6851,17 @@ mod tests {
         let first = sampler.sample_host(at, skew.clone());
         assert_eq!(first.cpu_percent.status, ComponentStatus::Ok);
         assert_eq!(first.network_throughput.status, ComponentStatus::Ok);
+        assert!(sampler.last_sample_slept);
 
         // Wait >100ms once so the next sample simulates a normal periodic tick;
-        // sample_host must NOT sleep another 100ms.
+        // sample_host must NOT sleep again.
         std::thread::sleep(std::time::Duration::from_millis(110));
-        let started = std::time::Instant::now();
         let second = sampler.sample_host(at, skew);
         assert_eq!(second.cpu_percent.status, ComponentStatus::Ok);
         assert_eq!(second.network_throughput.status, ComponentStatus::Ok);
         assert!(
-            started.elapsed() < std::time::Duration::from_millis(80),
-            "subsequent periodic sample should not sleep 100ms; took {:?}",
-            started.elapsed()
+            !sampler.last_sample_slept,
+            "subsequent periodic sample should not sleep 100ms"
         );
     }
 }

@@ -843,9 +843,8 @@ async fn run_report_collection_loop(
     .await
     .map_err(|error| AgentCliError::Collection(error.to_string()))?;
     let mut tick = periodic_interval(Duration::from_secs(config.collection_interval_seconds));
-    let sampler = Arc::new(std::sync::Mutex::new(
-        crate::collector::HostProcessSampler::new(),
-    ));
+    let sampler: Arc<std::sync::Mutex<Option<crate::collector::HostProcessSampler>>> =
+        Arc::new(std::sync::Mutex::new(None));
     let mut inventory_conflict = RepeatingMessage::new();
     // A deferred collection repeats every tick until its cause clears, so it is
     // summarized like the other repeating conditions (issue #250).
@@ -1792,5 +1791,47 @@ mod tests {
             matches!(result, Err(AgentCliError::Collection(ref msg)) if msg.contains("corrupt spool")),
             "expected fail-closed Collection error, got {result:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn collection_loop_cancels_while_clock_skew_is_stalled() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = test_config(dir.path());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        config.server_url = format!("http://{addr}");
+        enroll_state(&config).await;
+
+        let accepted = Arc::new(tokio::sync::Notify::new());
+        let accepted_server = Arc::clone(&accepted);
+        let server_cancel = CancellationToken::new();
+        let server_cancel_task = server_cancel.clone();
+        let server = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.unwrap();
+            accepted_server.notify_one();
+            server_cancel_task.cancelled().await;
+        });
+
+        let cancel = CancellationToken::new();
+        let loop_handle = tokio::spawn(run_report_collection_loop(
+            config,
+            Vec::new(),
+            Vec::new(),
+            cancel.clone(),
+            crate::database::AgentStoreWritePermit::new(),
+        ));
+
+        accepted.notified().await;
+        cancel.cancel();
+
+        let result = tokio::time::timeout(Duration::from_millis(500), loop_handle)
+            .await
+            .expect("collection loop should abort stalled clock_skew immediately on cancel")
+            .unwrap();
+        assert!(result.is_ok(), "expected clean cancel, got {result:?}");
+
+        server_cancel.cancel();
+        server.await.unwrap();
     }
 }

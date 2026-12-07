@@ -3327,6 +3327,77 @@ mod delivery_tests {
         assert!(transport.bodies.lock().unwrap().is_empty());
     }
 
+    #[tokio::test]
+    async fn send_oldest_returns_store_fatal_immediately_on_receipt_conflict() {
+        let mut store = test_store().await;
+        let v1_report: AgentReport = serde_json::from_slice(&report_body(9)).unwrap();
+        let v2_report = into_v2_report(&v1_report);
+        let id = v2_report.report_id.to_string();
+        let v2_body = serde_json::to_vec(&v2_report).unwrap();
+        persist_immutable_report(&mut store, &v2_body)
+            .await
+            .unwrap();
+
+        // Seed an accepted revision 1 with fingerprint 0xaa..aa, then have the
+        // Server receipt claim revision 1 with a conflicting fingerprint 0xbb..bb.
+        let mut tx = store.write().await.unwrap();
+        crate::inventory_declaration::record_inventory_acceptance(
+            &mut tx,
+            1,
+            &format!("0x{}", "a".repeat(64)),
+            "0195f2a1-0001-4001-8001-000000000001",
+            "2026-08-12T08:59:00Z",
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+
+        let nodes = v2_report
+            .inventory
+            .nodes
+            .iter()
+            .map(|node| {
+                serde_json::json!({
+                    "node_id": node.node_id,
+                    "current": "accepted",
+                    "accepted_component_revisions": [],
+                    "rejections": []
+                })
+            })
+            .collect::<Vec<_>>();
+        let conflicting_receipt = serde_json::to_vec(&serde_json::json!({
+            "receipt": {
+                "report_id": id,
+                "disposition": "accepted",
+                "report_body_sha256": format!("0x{}", hex::encode(Sha256::digest(&v2_body))),
+                "server_version": "0.3.0",
+                "supported_protocol_majors": [1, 2],
+                "server_time": "2026-08-12T09:00:00Z",
+                "inventory": {
+                    "disposition": "accepted",
+                    "acceptance": {
+                        "revision": 1,
+                        "fingerprint": format!("0x{}", "b".repeat(64))
+                    }
+                },
+                "rejections": [],
+                "nodes": nodes,
+                "samples": []
+            }
+        }))
+        .unwrap();
+        let transport = FakeTransport {
+            bodies: Arc::new(Mutex::new(Vec::new())),
+            responses: Arc::new(Mutex::new(vec![Ok(conflicting_receipt)])),
+        };
+
+        assert!(matches!(
+            crate::spool::send_oldest_unbounded(&mut store, &transport).await,
+            Err(ReportStoreError::StoreFatal(_))
+        ));
+        assert_eq!(store_fatal_flag(&mut store).await, 1);
+    }
+
     /// Issue #269 acceptance: with thousands of Reports and ~100 MiB queued, one
     /// delivery reads a constant number of Report bodies — the one it claims,
     /// the one it re-checks, and the one it applies. The assertion is a read
