@@ -8,9 +8,10 @@
 
 use std::fmt;
 
+use crate::component::ComponentKey;
 use crate::envelope::BootTransition;
 use crate::identity::NodeId;
-use crate::receipt::{ReceiptDisposition, RejectionCode, SampleDispositionKind};
+use crate::receipt::{ReceiptDisposition, RejectionCode, SampleDispositionKind, SampleRef};
 
 /// A structural violation of the AgentReport v1 wire contract.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -147,6 +148,15 @@ pub enum WireError {
         len: usize,
         max: usize,
     },
+    /// A receipt repeats the same Node ID in `nodes`.
+    DuplicateReceiptNode { node_id: NodeId },
+    /// A receipt repeats the same component key in one Node's accepted revisions.
+    DuplicateReceiptComponent {
+        node_id: NodeId,
+        component: ComponentKey,
+    },
+    /// A receipt repeats the same Node/sample disposition entry.
+    DuplicateReceiptSample { node_id: NodeId, sample: SampleRef },
     /// A bounded collection exceeds its contract entry limit.
     TooManyEntries {
         field: &'static str,
@@ -348,6 +358,16 @@ impl fmt::Display for WireError {
             ),
             Self::FieldTooLong { field, len, max } => {
                 write!(f, "field {field} is {len} chars, contract limit is {max}")
+            }
+            Self::DuplicateReceiptNode { node_id } => {
+                write!(f, "receipt repeats node entry for {node_id}")
+            }
+            Self::DuplicateReceiptComponent { node_id, component } => write!(
+                f,
+                "receipt for {node_id} repeats accepted component {component:?}"
+            ),
+            Self::DuplicateReceiptSample { node_id, sample } => {
+                write!(f, "receipt for {node_id} repeats sample {sample:?}")
             }
             Self::TooManyEntries { field, len, max } => {
                 write!(

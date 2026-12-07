@@ -17,7 +17,7 @@ use crate::gap::HistoryGap;
 use crate::identity::{AgentId, BootId, NodeId, ReportId};
 use crate::inventory::{NodeInventory, ReportInventory};
 use crate::observation::{HostObservation, NodeChainObservation, NodeObservation, PeerSnapshot};
-use crate::protocol::{check_block_height, check_i64_range};
+use crate::protocol::{MAX_DIAGNOSTIC_TEXT_BYTES, check_block_height, check_i64_range, check_len};
 use crate::time::{Rfc3339, check_timestamp};
 
 /// Envelope field name of the Block Summary chain timestamp; the single
@@ -456,6 +456,27 @@ impl<I: ReportInventory> AgentReport<I> {
                 if let Some(valid_until) = key.valid_until {
                     check_timestamp("block.attribution.node_key.valid_until", valid_until)?;
                 }
+                if let (Some(valid_from), Some(valid_until)) = (key.valid_from, key.valid_until)
+                    && valid_from > valid_until
+                {
+                    return Err(WireError::ValueOutOfRange {
+                        field: "block.attribution.node_key.valid_until",
+                    });
+                }
+            }
+            if let Some(rule) = &block.attribution.seal_recovery_rule {
+                check_len(
+                    "block.attribution.seal_recovery_rule",
+                    rule,
+                    MAX_DIAGNOSTIC_TEXT_BYTES,
+                )?;
+            }
+            if let Some(evidence) = &block.attribution.seal_evidence {
+                check_len(
+                    "block.attribution.seal_evidence",
+                    evidence,
+                    MAX_DIAGNOSTIC_TEXT_BYTES,
+                )?;
             }
             if let Some(hrp) = &block.network_identity.address_hrp {
                 check_len("block.network_identity.address_hrp", hrp, 16)?;
@@ -652,6 +673,23 @@ fn validate_host_components(host: &HostObservation) -> Result<(), WireError> {
         if let Some((from, to)) = spool.shutdown_unresolved_range {
             check_i64_pair("host.spool.shutdown_unresolved_range", from, to)?;
         }
+        if let Some(error) = &spool.last_delivery_error {
+            check_len(
+                "host.spool.last_delivery_error",
+                error,
+                MAX_DIAGNOSTIC_TEXT_BYTES,
+            )?;
+        }
+        if let Some(error) = &spool.store_error {
+            check_len("host.spool.store_error", error, MAX_DIAGNOSTIC_TEXT_BYTES)?;
+        }
+        if let Some(error) = &spool.shutdown_last_error {
+            check_len(
+                "host.spool.shutdown_last_error",
+                error,
+                MAX_DIAGNOSTIC_TEXT_BYTES,
+            )?;
+        }
     }
     Ok(())
 }
@@ -786,16 +824,6 @@ fn check_i64_pair(field: &'static str, from: u64, to: u64) -> Result<(), WireErr
     check_i64_range(field, to)?;
     if from > to {
         return Err(WireError::ValueOutOfRange { field });
-    }
-    Ok(())
-}
-fn check_len(field: &'static str, value: &str, max: usize) -> Result<(), WireError> {
-    if value.len() > max {
-        return Err(WireError::FieldTooLong {
-            field,
-            len: value.len(),
-            max,
-        });
     }
     Ok(())
 }
@@ -1465,6 +1493,117 @@ mod tests {
             report.validate(),
             Err(WireError::ValueOutOfRange {
                 field: "history_gap.recorded_at"
+            })
+        );
+    }
+
+    #[test]
+    fn enforces_max_diagnostic_text_bytes_and_node_key_window() {
+        use crate::protocol::MAX_DIAGNOSTIC_TEXT_BYTES;
+
+        let canonical: AgentReport = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/report_v1_canonical.json"
+        )))
+        .unwrap();
+
+        let at_limit = "x".repeat(MAX_DIAGNOSTIC_TEXT_BYTES);
+        let over_limit = "x".repeat(MAX_DIAGNOSTIC_TEXT_BYTES + 1);
+
+        let mut ok_report = canonical.clone();
+        ok_report.block_summaries[0].attribution.seal_recovery_rule = Some(at_limit.clone());
+        ok_report.block_summaries[0].attribution.seal_evidence = Some(at_limit.clone());
+        let ok_spool = ok_report.host.spool.latest.as_mut().unwrap();
+        ok_spool.last_delivery_error = Some(at_limit.clone());
+        ok_spool.store_error = Some(at_limit.clone());
+        ok_spool.shutdown_last_error = Some(at_limit);
+        assert_eq!(ok_report.validate(), Ok(()));
+
+        let mut report = canonical.clone();
+        report.block_summaries[0].attribution.seal_recovery_rule = Some(over_limit.clone());
+        assert_eq!(
+            report.validate(),
+            Err(WireError::FieldTooLong {
+                field: "block.attribution.seal_recovery_rule",
+                len: MAX_DIAGNOSTIC_TEXT_BYTES + 1,
+                max: MAX_DIAGNOSTIC_TEXT_BYTES,
+            })
+        );
+
+        let mut report = canonical.clone();
+        report.block_summaries[0].attribution.seal_evidence = Some(over_limit.clone());
+        assert_eq!(
+            report.validate(),
+            Err(WireError::FieldTooLong {
+                field: "block.attribution.seal_evidence",
+                len: MAX_DIAGNOSTIC_TEXT_BYTES + 1,
+                max: MAX_DIAGNOSTIC_TEXT_BYTES,
+            })
+        );
+
+        let mut report = canonical.clone();
+        report
+            .host
+            .spool
+            .latest
+            .as_mut()
+            .unwrap()
+            .last_delivery_error = Some(over_limit.clone());
+        assert_eq!(
+            report.validate(),
+            Err(WireError::FieldTooLong {
+                field: "host.spool.last_delivery_error",
+                len: MAX_DIAGNOSTIC_TEXT_BYTES + 1,
+                max: MAX_DIAGNOSTIC_TEXT_BYTES,
+            })
+        );
+
+        let mut report = canonical.clone();
+        report.host.spool.latest.as_mut().unwrap().store_error = Some(over_limit.clone());
+        assert_eq!(
+            report.validate(),
+            Err(WireError::FieldTooLong {
+                field: "host.spool.store_error",
+                len: MAX_DIAGNOSTIC_TEXT_BYTES + 1,
+                max: MAX_DIAGNOSTIC_TEXT_BYTES,
+            })
+        );
+
+        let mut report = canonical.clone();
+        report
+            .host
+            .spool
+            .latest
+            .as_mut()
+            .unwrap()
+            .shutdown_last_error = Some(over_limit);
+        assert_eq!(
+            report.validate(),
+            Err(WireError::FieldTooLong {
+                field: "host.spool.shutdown_last_error",
+                len: MAX_DIAGNOSTIC_TEXT_BYTES + 1,
+                max: MAX_DIAGNOSTIC_TEXT_BYTES,
+            })
+        );
+
+        let mut report = canonical;
+        let key = report.block_summaries[0]
+            .attribution
+            .node_key
+            .get_or_insert_with(|| crate::block::NodeKeyEvidence {
+                fingerprint: "0x0000000000000000000000000000000000000000"
+                    .parse()
+                    .unwrap(),
+                valid_from: None,
+                valid_until: None,
+                history_complete: true,
+            });
+        key.valid_from = Some("2026-08-12T10:10:00Z".parse().unwrap());
+        key.valid_until = Some("2026-08-12T10:00:00Z".parse().unwrap());
+        assert_eq!(
+            report.validate(),
+            Err(WireError::ValueOutOfRange {
+                field: "block.attribution.node_key.valid_until"
             })
         );
     }
