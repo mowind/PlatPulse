@@ -465,6 +465,85 @@ async fn observe_clock_skew(
     }
 }
 
+fn sanitize_host_cpu_percent(raw: f32) -> Option<f64> {
+    raw.is_finite().then(|| f64::from(raw).clamp(0.0, 100.0))
+}
+
+fn sanitize_host_load(one: f64, five: f64, fifteen: f64) -> Option<LoadCurrent> {
+    [one, five, fifteen]
+        .into_iter()
+        .all(|value| value.is_finite() && value >= 0.0)
+        .then_some(LoadCurrent {
+            load1: one,
+            load5: five,
+            load15: fifteen,
+        })
+}
+
+/// Persistent host and node-process sampler so `sysinfo` keeps cross-tick
+/// CPU and network deltas without rebuilding `System::new_all()` each round.
+pub(crate) struct HostProcessSampler {
+    system: System,
+    disks: Disks,
+    networks: Networks,
+    last_network_sample: std::time::Instant,
+}
+
+impl HostProcessSampler {
+    pub(crate) fn new() -> Self {
+        let refresh = sysinfo::RefreshKind::new()
+            .with_cpu(sysinfo::CpuRefreshKind::new().with_cpu_usage())
+            .with_memory(sysinfo::MemoryRefreshKind::everything());
+        Self {
+            system: System::new_with_specifics(refresh),
+            disks: Disks::new_with_refreshed_list(),
+            networks: Networks::new_with_refreshed_list(),
+            last_network_sample: std::time::Instant::now(),
+        }
+    }
+
+    pub(crate) fn sample_host(
+        &mut self,
+        at: Rfc3339,
+        clock_skew: ComponentObservation<i64>,
+    ) -> HostObservation {
+        collect_host_from_parts(
+            &mut self.system,
+            &mut self.disks,
+            &mut self.networks,
+            &mut self.last_network_sample,
+            at,
+            clock_skew,
+        )
+    }
+
+    pub(crate) fn sample_host_and_processes(
+        &mut self,
+        inventory: &NodeInventory,
+        at: Rfc3339,
+        clock_skew: ComponentObservation<i64>,
+    ) -> (
+        HostObservation,
+        HashMap<NodeId, ComponentObservation<platpulse_core::observation::ProcessCurrent>>,
+    ) {
+        let host = self.sample_host(at, clock_skew);
+        let processes = inventory
+            .nodes
+            .iter()
+            .map(|node| {
+                let obs = crate::process::collect(
+                    &crate::process::SystemSelectorRunner,
+                    &mut self.system,
+                    node.process.as_ref(),
+                    at,
+                );
+                (node.node_id, obs)
+            })
+            .collect();
+        (host, processes)
+    }
+}
+
 /// Collect Host metrics once for this Agent. Disk/network structures are
 /// intentionally bounded; empty disk is an authoritative snapshot, and
 /// network throughput is measured over a short local sampling interval.
@@ -474,17 +553,46 @@ pub fn collect_host(
     at: Rfc3339,
     clock_skew: ComponentObservation<i64>,
 ) -> HostObservation {
+    let mut last_network_sample = std::time::Instant::now();
+    let mut networks = Networks::new_with_refreshed_list();
+    collect_host_from_parts(
+        system,
+        disks,
+        &mut networks,
+        &mut last_network_sample,
+        at,
+        clock_skew,
+    )
+}
+
+fn collect_host_from_parts(
+    system: &mut System,
+    disks: &mut Disks,
+    networks: &mut Networks,
+    last_network_sample: &mut std::time::Instant,
+    at: Rfc3339,
+    clock_skew: ComponentObservation<i64>,
+) -> HostObservation {
     let started = std::time::Instant::now();
     system.refresh_cpu_usage();
     system.refresh_memory();
     disks.refresh();
-    let cpu = system.global_cpu_info().cpu_usage().clamp(0.0, 100.0) as f64;
-    let load = System::load_average();
-    let network_started = std::time::Instant::now();
-    let mut networks = Networks::new_with_refreshed_list();
-    std::thread::sleep(std::time::Duration::from_millis(100));
+    let cpu_percent = match sanitize_host_cpu_percent(system.global_cpu_info().cpu_usage()) {
+        Some(cpu) => ok(cpu, at),
+        None => error(at, "host_cpu_invalid", "host CPU usage is not finite"),
+    };
+    let raw_load = System::load_average();
+    let load = match sanitize_host_load(raw_load.one, raw_load.five, raw_load.fifteen) {
+        Some(load) => ok(load, at),
+        None => error(at, "host_load_invalid", "host load average is invalid"),
+    };
+    let min_interval = std::time::Duration::from_millis(100);
+    if let Some(remaining) = min_interval.checked_sub(last_network_sample.elapsed()) {
+        std::thread::sleep(remaining);
+    }
     networks.refresh();
-    let elapsed = network_started.elapsed().as_secs_f64().max(0.001);
+    let elapsed = last_network_sample.elapsed().as_secs_f64().max(0.001);
+    *last_network_sample = std::time::Instant::now();
     let (received, transmitted) = networks.values().fold((0_u64, 0_u64), |(rx, tx), network| {
         (
             rx.saturating_add(network.received()),
@@ -500,7 +608,7 @@ pub fn collect_host(
         at,
     );
     HostObservation {
-        cpu_percent: ok(cpu, at),
+        cpu_percent,
         memory: ok(
             MemoryCurrent {
                 total_bytes: system.total_memory(),
@@ -508,14 +616,7 @@ pub fn collect_host(
             },
             at,
         ),
-        load: ok(
-            LoadCurrent {
-                load1: load.one,
-                load5: load.five,
-                load15: load.fifteen,
-            },
-            at,
-        ),
+        load,
         disk: ok(
             DiskCurrent {
                 mounts: dedup_mounts(disks.list().iter().map(|disk| {
@@ -779,7 +880,7 @@ fn probe_component<T>(probe: ProbeValue<T>, at: Rfc3339) -> ComponentObservation
 }
 
 fn collect_node<A: RpcAdapter>(
-    system: &mut System,
+    process: ComponentObservation<platpulse_core::observation::ProcessCurrent>,
     node: &platpulse_core::inventory::InventoryNode,
     data_directory_size_bytes: Option<ComponentObservation<u64>>,
     data_directory_capacity_bytes: Option<ComponentObservation<u64>>,
@@ -787,12 +888,6 @@ fn collect_node<A: RpcAdapter>(
     adapter: &A,
 ) -> NodeObservation {
     let started = std::time::Instant::now();
-    let process = crate::process::collect(
-        &crate::process::SystemSelectorRunner,
-        system,
-        node.process.as_ref(),
-        attempted,
-    );
     let (rpc, network_identity, static_metadata, sync, consensus, peers) =
         match adapter.collect(&node.rpc_endpoint) {
             Ok(snapshot) => (
@@ -1076,11 +1171,42 @@ pub(crate) fn collect_report_with_data_directories<A: RpcAdapter>(
     clock_skew: ComponentObservation<i64>,
     data_directories: &HashMap<NodeId, crate::data_directory::DataDirectoryObservations>,
 ) -> Result<AgentReport, CollectionError> {
+    let mut sampler = HostProcessSampler::new();
+    let at = timestamp();
+    let (host, processes) = sampler.sample_host_and_processes(&inventory, at, clock_skew);
+    assemble_report_with_samples(
+        config,
+        agent_id,
+        agent_epoch,
+        boot_id,
+        sequence,
+        inventory,
+        adapter,
+        host,
+        processes,
+        at,
+        data_directories,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assemble_report_with_samples<A: RpcAdapter>(
+    config: &AgentConfig,
+    agent_id: AgentId,
+    agent_epoch: u64,
+    boot_id: BootId,
+    sequence: u64,
+    inventory: NodeInventory,
+    adapter: &A,
+    host: HostObservation,
+    mut processes: HashMap<
+        NodeId,
+        ComponentObservation<platpulse_core::observation::ProcessCurrent>,
+    >,
+    attempted: Rfc3339,
+    data_directories: &HashMap<NodeId, crate::data_directory::DataDirectoryObservations>,
+) -> Result<AgentReport, CollectionError> {
     if inventory.nodes.is_empty() {
-        let at = timestamp();
-        let mut system = System::new_all();
-        let mut disks = Disks::new_with_refreshed_list();
-        let host = collect_host(&mut system, &mut disks, at, clock_skew);
         let report = AgentReport {
             protocol_version: platpulse_core::PROTOCOL_VERSION,
             agent_id,
@@ -1107,16 +1233,15 @@ pub(crate) fn collect_report_with_data_directories<A: RpcAdapter>(
             .map_err(|error| CollectionError::Identity(error.to_string()))?;
         return Ok(report);
     }
-    let attempted = timestamp();
-    let mut system = System::new_all();
-    let mut disks = Disks::new_with_refreshed_list();
-    let host = collect_host(&mut system, &mut disks, attempted, clock_skew);
     let nodes = inventory
         .nodes
         .iter()
         .map(|node| {
+            let process = processes
+                .remove(&node.node_id)
+                .unwrap_or_else(crate::process::disabled);
             collect_node(
-                &mut system,
+                process,
                 node,
                 data_directories
                     .get(&node.node_id)
@@ -1318,17 +1443,19 @@ pub(crate) async fn collect_and_persist_with_permit<A: RpcAdapter>(
     result
 }
 
-pub(crate) async fn collect_and_persist_precollected_in_store(
+pub(crate) async fn collect_and_persist_precollected_in_store_with_sampler(
     config: &AgentConfig,
     snapshots: HashMap<String, Result<RpcSnapshot, String>>,
     data_directories: HashMap<NodeId, crate::data_directory::DataDirectoryObservations>,
     store: &mut AgentStore,
+    sampler: Option<std::sync::Arc<std::sync::Mutex<HostProcessSampler>>>,
 ) -> Result<String, CollectionError> {
     collect_and_persist_in_store_with_data_directories(
         config,
         &PrecollectedRpcAdapter { snapshots },
         Some(data_directories),
         store,
+        sampler,
     )
     .await
 }
@@ -1338,7 +1465,7 @@ pub(crate) async fn collect_and_persist_in_store<A: RpcAdapter>(
     adapter: &A,
     store: &mut AgentStore,
 ) -> Result<String, CollectionError> {
-    collect_and_persist_in_store_with_data_directories(config, adapter, None, store).await
+    collect_and_persist_in_store_with_data_directories(config, adapter, None, store, None).await
 }
 
 async fn collect_and_persist_in_store_with_data_directories<A: RpcAdapter>(
@@ -1348,6 +1475,7 @@ async fn collect_and_persist_in_store_with_data_directories<A: RpcAdapter>(
         HashMap<NodeId, crate::data_directory::DataDirectoryObservations>,
     >,
     store: &mut AgentStore,
+    sampler: Option<std::sync::Arc<std::sync::Mutex<HostProcessSampler>>>,
 ) -> Result<String, CollectionError> {
     crate::reporting::ensure_spool_not_fatal(store).await?;
     let state = crate::boot::read(store.connection())
@@ -1368,20 +1496,42 @@ async fn collect_and_persist_in_store_with_data_directories<A: RpcAdapter>(
     let previous = load_last_report(store).await?;
     let clock_at = timestamp();
     let clock_skew = observe_clock_skew(config, clock_at).await;
-    let data_directories = match precollected_data_directories {
-        Some(current) => reconcile_precollected_directory_observations(
-            current,
-            &validated.inventory,
-            previous.as_ref(),
-        ),
-        None => collect_directory_observations(
-            &validated.data_directories,
-            &validated.inventory,
-            previous.as_ref(),
-            clock_at,
-        ),
-    };
-    let mut report = collect_report_with_data_directories(
+    let sample_at = timestamp();
+    let inventory_for_sample = validated.inventory.clone();
+    let data_dir_paths = validated.data_directories.clone();
+    let previous_for_sample = previous.clone();
+    let precollected_for_sample = precollected_data_directories;
+    let (data_directories, (host, processes)) = tokio::task::spawn_blocking(move || {
+        let data_directories = match precollected_for_sample {
+            Some(current) => reconcile_precollected_directory_observations(
+                current,
+                &inventory_for_sample,
+                previous_for_sample.as_ref(),
+            ),
+            None => collect_directory_observations(
+                &data_dir_paths,
+                &inventory_for_sample,
+                previous_for_sample.as_ref(),
+                clock_at,
+            ),
+        };
+        let sampled = match sampler {
+            Some(shared) => {
+                let mut guard = shared
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.sample_host_and_processes(&inventory_for_sample, sample_at, clock_skew)
+            }
+            None => {
+                let mut ephemeral = HostProcessSampler::new();
+                ephemeral.sample_host_and_processes(&inventory_for_sample, sample_at, clock_skew)
+            }
+        };
+        (data_directories, sampled)
+    })
+    .await
+    .map_err(|error| CollectionError::Identity(format!("host sampling task failed: {error}")))?;
+    let mut report = assemble_report_with_samples(
         config,
         state.agent_id,
         state.agent_epoch,
@@ -1389,7 +1539,9 @@ async fn collect_and_persist_in_store_with_data_directories<A: RpcAdapter>(
         next.report_sequence,
         validated.inventory,
         adapter,
-        clock_skew,
+        host,
+        processes,
+        sample_at,
         &data_directories,
     )?;
     if let Some(previous) = previous.as_ref() {
@@ -3045,9 +3197,8 @@ mod tests {
 
     #[test]
     fn node_error_does_not_overwrite_other_nodes() {
-        let mut system = System::new_all();
         let node = collect_node(
-            &mut system,
+            crate::process::disabled(),
             &platpulse_core::inventory::InventoryNode {
                 node_id: "0195f2a1-0014-4014-8014-000000000014".parse().unwrap(),
                 display_name: None,
@@ -6605,5 +6756,43 @@ mod tests {
             assert_eq!(accept_count.load(Ordering::SeqCst), 1);
             store.close().await.unwrap();
         }
+    }
+
+    #[test]
+    fn sanitize_host_cpu_and_load_reject_non_finite_and_negative() {
+        assert_eq!(sanitize_host_cpu_percent(f32::NAN), None);
+        assert_eq!(sanitize_host_cpu_percent(f32::INFINITY), None);
+        assert_eq!(sanitize_host_cpu_percent(f32::NEG_INFINITY), None);
+        assert_eq!(sanitize_host_cpu_percent(-5.0), Some(0.0));
+        assert_eq!(sanitize_host_cpu_percent(142.0), Some(100.0));
+        assert_eq!(sanitize_host_cpu_percent(37.5), Some(37.5));
+
+        assert!(sanitize_host_load(f64::NAN, 0.1, 0.1).is_none());
+        assert!(sanitize_host_load(0.1, -0.1, 0.1).is_none());
+        assert!(sanitize_host_load(0.1, 0.2, f64::INFINITY).is_none());
+        assert!(sanitize_host_load(0.1, 0.2, 0.3).is_some());
+    }
+
+    #[test]
+    fn host_process_sampler_reuses_persistent_state_without_repeating_100ms_sleep() {
+        let mut sampler = HostProcessSampler::new();
+        let at = "2026-08-12T10:00:00Z".parse().unwrap();
+        let skew = clock_skew_error(at, "no skew");
+        let first = sampler.sample_host(at, skew.clone());
+        assert_eq!(first.cpu_percent.status, ComponentStatus::Ok);
+        assert_eq!(first.network_throughput.status, ComponentStatus::Ok);
+
+        // Wait >100ms once so the next sample simulates a normal periodic tick;
+        // sample_host must NOT sleep another 100ms.
+        std::thread::sleep(std::time::Duration::from_millis(110));
+        let started = std::time::Instant::now();
+        let second = sampler.sample_host(at, skew);
+        assert_eq!(second.cpu_percent.status, ComponentStatus::Ok);
+        assert_eq!(second.network_throughput.status, ComponentStatus::Ok);
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(80),
+            "subsequent periodic sample should not sleep 100ms; took {:?}",
+            started.elapsed()
+        );
     }
 }

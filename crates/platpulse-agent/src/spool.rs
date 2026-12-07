@@ -1037,7 +1037,7 @@ pub(crate) async fn send_oldest<T: ReportTransport + ?Sized>(
     let rejection = (receipt_disposition == ReceiptDisposition::Rejected)
         .then(|| rejection_summary(&envelope_receipt));
     let applied_at = now_rfc3339();
-    let applied = if major == platpulse_core::protocol::PROTOCOL_VERSION_V2 {
+    let apply_result = if major == platpulse_core::protocol::PROTOCOL_VERSION_V2 {
         apply_receipt_typed::<InventoryDeclaration>(
             store,
             &report.report_id,
@@ -1047,7 +1047,7 @@ pub(crate) async fn send_oldest<T: ReportTransport + ?Sized>(
             acceptance,
             &applied_at,
         )
-        .await?
+        .await
     } else {
         apply_receipt_typed::<NodeInventory>(
             store,
@@ -1058,7 +1058,14 @@ pub(crate) async fn send_oldest<T: ReportTransport + ?Sized>(
             acceptance,
             &applied_at,
         )
-        .await?
+        .await
+    };
+    let applied = match apply_result {
+        Ok(applied) => applied,
+        Err(error) => {
+            crate::reporting::ensure_spool_not_fatal(store).await?;
+            return Err(error.into());
+        }
     };
     if applied.superseded_closing {
         return Ok(Sent::Quarantined {

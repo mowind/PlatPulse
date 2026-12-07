@@ -8,7 +8,7 @@
 
 use std::path::{Path, PathBuf};
 
-use platpulse_core::{AgentReport, BootTransition};
+use platpulse_core::BootTransition;
 use thiserror::Error;
 use time::OffsetDateTime;
 
@@ -130,7 +130,7 @@ async fn scan_stale_closing_reports(
     .await?;
     let mut stale = Vec::new();
     for (report_id, agent_epoch, boot_id, body) in rows {
-        let report: AgentReport = serde_json::from_slice(&body)
+        let report = crate::reporting::decode_report_snapshot(&body)
             .map_err(|error| RecoverError::InvalidReport(format!("{report_id}: {error}")))?;
         if report.boot_transition == BootTransition::Closing
             && !current.owns_closing(report.agent_epoch, report.boot_id, report.report_sequence)
@@ -148,6 +148,7 @@ async fn scan_stale_closing_reports(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use platpulse_core::AgentReport;
     use sha2::Digest;
     use sqlx::Connection;
     use tempfile::tempdir;
@@ -347,6 +348,111 @@ mod tests {
         assert_eq!(
             sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM reports WHERE report_id=?")
                 .bind(same_boot_stale_id)
+                .fetch_one(reopened.connection())
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM reports WHERE report_id=?")
+                .bind(current_id)
+                .fetch_one(reopened.connection())
+                .await
+                .unwrap(),
+            1
+        );
+        reopened.close().await.unwrap();
+    }
+
+    fn write_v2_config(dir: &Path) -> PathBuf {
+        let config_path = dir.join("agent.toml");
+        let db_path = dir.join("agent.db");
+        std::fs::write(
+            &config_path,
+            format!(
+                "server_url=\"https://example.com\"\ncredential_file=\"{}/credential\"\nstate_db=\"{}\"\nnodes=[{{node_id=\"0195f2a1-0014-4014-8014-000000000014\",network_key=\"platon-mainnet\",rpc_endpoint=\"ws://127.0.0.1:6790\"}}]\n",
+                dir.display(),
+                db_path.display()
+            ),
+        )
+        .unwrap();
+        config_path
+    }
+
+    fn closing_v2_report(boot: &str, sequence: u64, report_id: &str) -> (Vec<u8>, String, String) {
+        let mut report: AgentReport = serde_json::from_slice(include_bytes!(
+            "../../platpulse-core/tests/fixtures/report_v1_minimal.json"
+        ))
+        .unwrap();
+        report.agent_epoch = 1;
+        report.boot_id = boot.parse().unwrap();
+        report.report_sequence = sequence;
+        report.report_id = report_id.parse().unwrap();
+        report.boot_transition = BootTransition::Closing;
+        report.previous_boot_id = None;
+        let v2 = crate::reporting::into_v2_report(&report);
+        v2.validate().unwrap();
+        let generated_at = v2.generated_at.to_string();
+        let body = serde_json::to_vec(&v2).unwrap();
+        let hash = format!("0x{}", hex::encode(sha2::Sha256::digest(&body)));
+        (body, hash, generated_at)
+    }
+
+    #[tokio::test]
+    async fn recover_backs_up_and_quarantines_stale_closing_reports_in_v2_store() {
+        let dir = tempdir().unwrap();
+        let config = AgentConfig::resolve(&write_v2_config(dir.path())).unwrap();
+
+        let current_boot = "0195f2a1-0060-4060-8060-000000000060";
+        let stale_boot = "0195f2a1-0050-4050-8050-000000000050";
+        let stale_id = "0195f2a1-0051-4051-8051-000000000051";
+        let current_id = "0195f2a1-0061-4061-8061-000000000061";
+        let (stale_body, stale_hash, stale_at) = closing_v2_report(stale_boot, 3, stale_id);
+        let (current_body, current_hash, current_at) =
+            closing_v2_report(current_boot, 6, current_id);
+
+        let mut store = open(&config).await;
+        sqlx::query("INSERT INTO agent_state (singleton, agent_id, agent_epoch, boot_id, report_sequence, inventory_revision, boot_state, updated_at) VALUES (1, ?, 1, ?, 6, 0, 'active', ?)")
+            .bind("0195f2a1-0011-4011-8011-000000000011")
+            .bind(current_boot)
+            .bind("2026-08-12T08:00:00Z")
+            .execute(store.connection())
+            .await
+            .unwrap();
+        insert_report(
+            &mut store,
+            stale_id,
+            stale_boot,
+            3,
+            &stale_body,
+            &stale_hash,
+            &stale_at,
+        )
+        .await;
+        insert_report(
+            &mut store,
+            current_id,
+            current_boot,
+            6,
+            &current_body,
+            &current_hash,
+            &current_at,
+        )
+        .await;
+        store.close().await.unwrap();
+
+        let outcome = recover_store_with_permit(&config, true, AgentStoreWritePermit::new())
+            .await
+            .unwrap();
+        assert!(outcome.backup_path.exists());
+        assert_eq!(outcome.stale.len(), 1);
+        assert_eq!(outcome.stale[0].report_id, stale_id);
+        assert_eq!(outcome.dropped, 1);
+
+        let mut reopened = open(&config).await;
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM reports WHERE report_id=?")
+                .bind(stale_id)
                 .fetch_one(reopened.connection())
                 .await
                 .unwrap(),

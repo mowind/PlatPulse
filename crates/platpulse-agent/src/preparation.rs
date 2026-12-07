@@ -599,10 +599,12 @@ async fn fetch_baseline(
             status.as_u16()
         )));
     }
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|error| PreparationError::ServerUnavailable(error.to_string()))?;
+    let bytes = crate::http_client::read_bounded_body(
+        response,
+        crate::http_client::MAX_AGENT_RESPONSE_BYTES,
+    )
+    .await
+    .map_err(|error| PreparationError::ServerUnavailable(error.to_string()))?;
     serde_json::from_slice(&bytes).map_err(|error| {
         PreparationError::ServerUnavailable(format!("baseline response is invalid: {error}"))
     })

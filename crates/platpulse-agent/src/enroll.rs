@@ -98,9 +98,11 @@ fn rejection_message(code: &str) -> String {
 /// Check the Agent Store for an existing identity. A fresh Agent has no
 /// identity row; an enrolled one must never be silently re-enrolled.
 async fn existing_agent_id(store: &mut AgentStore) -> Result<Option<String>, sqlx::Error> {
-    sqlx::query_scalar("SELECT agent_id FROM agent_state WHERE singleton = 1")
-        .fetch_optional(store.connection())
-        .await
+    let row: Option<Option<String>> =
+        sqlx::query_scalar("SELECT agent_id FROM agent_state WHERE singleton = 1")
+            .fetch_optional(store.connection())
+            .await?;
+    Ok(row.flatten().filter(|id| !id.is_empty()))
 }
 
 /// Persist the enrolled identity in the Agent Store. The singleton row is
@@ -174,17 +176,29 @@ pub(crate) async fn enroll_agent_with_permit(
     {
         return Err(EnrollError::AlreadyEnrolled(agent_id));
     }
+    crate::credential::preflight_credential_file(&config.credential_file)?;
 
     let client = crate::http_client::shared_client()?;
     let response = client
         .post(format!("{}/api/agent/v1/enroll", config.server_url))
+        .timeout(crate::http_client::AGENT_HTTP_TIMEOUT)
         .bearer_auth(token)
         .send()
         .await
         .map_err(EnrollError::Transport)?;
 
     let status = response.status();
-    let bytes = response.bytes().await.map_err(EnrollError::Transport)?;
+    let bytes = crate::http_client::read_bounded_body(
+        response,
+        crate::http_client::MAX_AGENT_RESPONSE_BYTES,
+    )
+    .await
+    .map_err(|error| match error {
+        crate::http_client::BoundedBodyError::Read(source) => EnrollError::Transport(source),
+        crate::http_client::BoundedBodyError::TooLarge { .. } => EnrollError::ServerRejected(
+            "the server returned an oversized enrollment response".to_owned(),
+        ),
+    })?;
     if status != StatusCode::OK {
         let code = serde_json::from_slice::<ErrorEnvelope>(&bytes)
             .ok()
@@ -416,5 +430,56 @@ mod tests {
         let value = time_now_rfc3339();
         assert!(value.ends_with('Z'), "{value}");
         assert_eq!(value.len(), 20, "YYYY-MM-DDTHH:MM:SSZ");
+    }
+
+    #[tokio::test]
+    async fn unwritable_or_existing_credential_file_fails_without_consuming_token() {
+        let dir = tempdir().unwrap();
+        let server = boot_server(dir.path()).await;
+
+        let existing = agent_config(&dir.path().join("existing"), &server);
+        std::fs::create_dir_all(existing.config_path.parent().unwrap()).unwrap();
+        std::fs::write(&existing.credential_file, "already-here").unwrap();
+        let err = enroll_agent(&existing, &server.token).await.unwrap_err();
+        assert!(matches!(err, EnrollError::CredentialWrite(_)), "{err}");
+        assert_eq!(server_agent_count(&server).await, 0);
+
+        let mut missing_parent = agent_config(&dir.path().join("missing-parent"), &server);
+        std::fs::create_dir_all(missing_parent.config_path.parent().unwrap()).unwrap();
+        missing_parent.credential_file = dir.path().join("no-such-dir/credential");
+        let err = enroll_agent(&missing_parent, &server.token)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, EnrollError::CredentialWrite(_)), "{err}");
+        assert_eq!(server_agent_count(&server).await, 0);
+
+        // Same one-time token is still valid and completes enrollment on a writable path.
+        let valid = agent_config(&dir.path().join("valid"), &server);
+        std::fs::create_dir_all(valid.config_path.parent().unwrap()).unwrap();
+        let enrolled = enroll_agent(&valid, &server.token).await.unwrap();
+        assert!(!enrolled.agent_id.is_empty());
+        assert_eq!(server_agent_count(&server).await, 1);
+    }
+
+    #[tokio::test]
+    async fn enrollment_succeeds_when_singleton_agent_id_is_null() {
+        let dir = tempdir().unwrap();
+        let server = boot_server(dir.path()).await;
+        let config = agent_config(dir.path(), &server);
+
+        let mut store = AgentStore::open(AgentDatabaseConfig::new(&config.state_db))
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO agent_state (singleton, agent_id, agent_epoch, boot_id, report_sequence, inventory_revision, updated_at) VALUES (1, NULL, 0, NULL, 0, 0, '2026-08-12T10:00:00Z')",
+        )
+        .execute(store.connection())
+        .await
+        .unwrap();
+        store.close().await.unwrap();
+
+        let enrolled = enroll_agent(&config, &server.token).await.unwrap();
+        assert!(!enrolled.agent_id.is_empty());
+        assert_eq!(server_agent_count(&server).await, 1);
     }
 }

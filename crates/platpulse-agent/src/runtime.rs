@@ -18,9 +18,7 @@ use tracing::Instrument as _;
 
 use crate::block::WebSocketBlockTransport;
 use crate::cli::AgentCliError;
-use crate::collector::{
-    BlockWorkerExit, RpcSnapshot, collect_and_persist_precollected_in_store, run_node_block_worker,
-};
+use crate::collector::{BlockWorkerExit, RpcSnapshot, run_node_block_worker};
 use crate::config::{AgentConfig, ValidatedAgentConfig};
 use crate::reporting::ReportTransport;
 
@@ -703,9 +701,13 @@ async fn run_rpc_snapshot_worker(
         };
         let mut tick = periodic_interval(period);
         loop {
+            tokio::select! {
+                _ = cancel.cancelled() => return,
+                _ = tick.tick() => {}
+            }
             let result = tokio::select! {
                 _ = cancel.cancelled() => return,
-                _ = tick.tick() => probe.collect().await,
+                result = probe.collect() => result,
             };
             let reconnect = result.is_err();
             snapshots.send_replace(Some(result.map_err(|error| error.to_string())));
@@ -841,6 +843,9 @@ async fn run_report_collection_loop(
     .await
     .map_err(|error| AgentCliError::Collection(error.to_string()))?;
     let mut tick = periodic_interval(Duration::from_secs(config.collection_interval_seconds));
+    let sampler = Arc::new(std::sync::Mutex::new(
+        crate::collector::HostProcessSampler::new(),
+    ));
     let mut inventory_conflict = RepeatingMessage::new();
     // A deferred collection repeats every tick until its cause clears, so it is
     // summarized like the other repeating conditions (issue #250).
@@ -865,13 +870,16 @@ async fn run_report_collection_loop(
                     .iter_mut()
                     .map(|(node_id, receiver)| (*node_id, receiver.borrow_and_update().clone()))
                     .collect::<HashMap<_, _>>();
-                let collection = collect_and_persist_precollected_in_store(
-                    &config,
-                    current,
-                    current_data_directories,
-                    &mut store,
-                )
-                .await;
+                let collection = tokio::select! {
+                    _ = cancel.cancelled() => break Ok(()),
+                    res = crate::collector::collect_and_persist_precollected_in_store_with_sampler(
+                        &config,
+                        current,
+                        current_data_directories,
+                        &mut store,
+                        Some(Arc::clone(&sampler)),
+                    ) => res,
+                };
                 if let Err(error) = collection {
                     // A refused Inventory declaration is an operator error that
                     // repeats every tick until agent.toml is fixed
@@ -930,12 +938,12 @@ async fn run_delivery_loop(
     // The delivery tick is 1s: an unreachable Server must not write a line
     // per second (issue #250).
     let mut deferrals = RepeatingMessage::new();
-    loop {
+    let result = loop {
         tokio::select! {
-            _ = cancel.cancelled() => break,
+            _ = cancel.cancelled() => break Ok(()),
             _ = tick.tick() => {
                 if cancel.is_cancelled() {
-                    break;
+                    break Ok(());
                 }
                 // One pass per tick, but the pass itself is unbounded: it
                 // keeps sending while the spool still holds a queued Report, so
@@ -980,6 +988,11 @@ async fn run_delivery_loop(
                     deferrals.clear();
                 }
                 if let crate::reporting::DeliveryStop::Failed(error) = pass.stop {
+                    if let crate::reporting::ReportStoreError::StoreFatal(reason) = error {
+                        break Err(AgentCliError::Collection(format!(
+                            "Agent Store entered fail-closed state: {reason}"
+                        )));
+                    }
                     let line = format!("Agent report delivery deferred: {error}");
                     if let Some(printed) = deferrals.observe(&line, Instant::now()) {
                         tracing::warn!("{printed}");
@@ -987,11 +1000,12 @@ async fn run_delivery_loop(
                 }
             }
         }
-    }
-    store
+    };
+    let close_result = store
         .close()
         .await
-        .map_err(|error| AgentCliError::Collection(error.to_string()))
+        .map_err(|error| AgentCliError::Collection(error.to_string()));
+    result.and(close_result)
 }
 
 /// Per-Node workers run inside this span, so every line they log is scoped to
@@ -1632,5 +1646,151 @@ mod tests {
             ]
         );
         reopened.close().await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rpc_snapshot_worker_cancels_during_stalled_probe_collect() {
+        use tokio::io::AsyncReadExt;
+        use tokio::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("stalled-probe.ipc");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let endpoint: platpulse_core::network::RpcEndpoint =
+            format!("ipc://{}", sock_path.display()).parse().unwrap();
+
+        let request_seen = Arc::new(tokio::sync::Notify::new());
+        let request_seen_server = Arc::clone(&request_seen);
+        let server_cancel = CancellationToken::new();
+        let server_cancel_task = server_cancel.clone();
+        let server = tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 1024];
+            let mut in_probe = false;
+            while let Ok(n) = stream.read(&mut chunk).await {
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                let mut offset = 0;
+                let mut de =
+                    serde_json::Deserializer::from_slice(&buf).into_iter::<serde_json::Value>();
+                let mut responses = Vec::new();
+                while let Some(item) = de.next() {
+                    match item {
+                        Ok(req) => {
+                            offset = de.byte_offset();
+                            let method = req.get("method").and_then(serde_json::Value::as_str);
+                            if method == Some("eth_subscribe") {
+                                let id = req.get("id").cloned().unwrap_or(serde_json::Value::Null);
+                                responses.push(serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "error": { "code": -32601, "message": "unsupported" },
+                                }));
+                            } else {
+                                in_probe = true;
+                            }
+                        }
+                        Err(err) if err.is_eof() => break,
+                        Err(_) => return,
+                    }
+                }
+                if offset > 0 {
+                    buf.drain(..offset);
+                }
+                for resp in responses {
+                    let mut line = serde_json::to_vec(&resp).unwrap();
+                    line.push(b'\n');
+                    stream.write_all(&line).await.unwrap();
+                }
+                if in_probe {
+                    request_seen_server.notify_one();
+                    break;
+                }
+            }
+            server_cancel_task.cancelled().await;
+            drop(stream);
+        });
+
+        let (tx, _rx) = tokio::sync::watch::channel(None);
+        let cancel = CancellationToken::new();
+        let worker = tokio::spawn(run_rpc_snapshot_worker(
+            endpoint,
+            Duration::from_secs(10),
+            tx,
+            cancel.clone(),
+        ));
+
+        request_seen.notified().await;
+        cancel.cancel();
+
+        tokio::time::timeout(Duration::from_millis(500), worker)
+            .await
+            .expect("rpc worker should abort stalled probe.collect() immediately on cancel")
+            .unwrap();
+
+        server_cancel.cancel();
+        server.await.unwrap();
+    }
+
+    struct UnusedTransport;
+
+    impl ReportTransport for UnusedTransport {
+        fn send<'a>(
+            &'a self,
+            _body: &'a [u8],
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<Vec<u8>, crate::reporting::ReportStoreError>,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async { unreachable!("delivery must fail closed before sending") })
+        }
+    }
+
+    #[tokio::test]
+    async fn delivery_loop_fails_closed_immediately_on_store_fatal() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = test_config(dir.path());
+        enroll_state(&config).await;
+
+        let mut store = crate::database::AgentStore::open(
+            crate::database::AgentDatabaseConfig::new(&config.state_db),
+        )
+        .await
+        .unwrap();
+        let tx = store.write().await.unwrap();
+        crate::reporting::commit_store_fatal(tx, "2026-08-12T10:00:00Z", "corrupt spool")
+            .await
+            .unwrap();
+        store.close().await.unwrap();
+
+        let cancel = CancellationToken::new();
+        let transport: Arc<dyn ReportTransport> = Arc::new(UnusedTransport);
+        let result = tokio::time::timeout(
+            Duration::from_millis(500),
+            run_delivery_loop(
+                config,
+                cancel,
+                crate::database::AgentStoreWritePermit::new(),
+                Duration::from_secs(1),
+                transport,
+            ),
+        )
+        .await
+        .expect("run_delivery_loop must exit immediately on StoreFatal instead of looping");
+
+        assert!(
+            matches!(result, Err(AgentCliError::Collection(ref msg)) if msg.contains("corrupt spool")),
+            "expected fail-closed Collection error, got {result:?}"
+        );
     }
 }

@@ -101,10 +101,17 @@ pub async fn exchange_server_time(
     if response.status() != StatusCode::OK {
         return Err(TimeExchangeError::Http(response.status()));
     }
-    let payload: ServerTimeResponse = response
-        .json()
-        .await
-        .map_err(|_| TimeExchangeError::InvalidResponse)?;
+    let bytes = crate::http_client::read_bounded_body(
+        response,
+        crate::http_client::MAX_AGENT_RESPONSE_BYTES,
+    )
+    .await
+    .map_err(|error| match error {
+        crate::http_client::BoundedBodyError::Read(source) => TimeExchangeError::Transport(source),
+        crate::http_client::BoundedBodyError::TooLarge { .. } => TimeExchangeError::InvalidResponse,
+    })?;
+    let payload: ServerTimeResponse =
+        serde_json::from_slice(&bytes).map_err(|_| TimeExchangeError::InvalidResponse)?;
     let server_time = time::OffsetDateTime::parse(
         &payload.server_time,
         &time::format_description::well_known::Rfc3339,

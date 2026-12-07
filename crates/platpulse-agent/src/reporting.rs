@@ -100,10 +100,10 @@ pub struct HttpReportTransport {
 impl HttpReportTransport {
     pub fn from_config(config: &AgentConfig) -> Result<Self, ReportStoreError> {
         Ok(Self {
-            client: reqwest::Client::builder()
-                .user_agent(format!("platpulse-agent/{}", crate::VERSION))
-                .build()
-                .map_err(|error| ReportStoreError::Delivery(error.to_string()))?,
+            client: crate::http_client::build_agent_http_client(
+                crate::http_client::AGENT_HTTP_TIMEOUT,
+            )
+            .map_err(|error| ReportStoreError::Delivery(error.to_string()))?,
             url: format!(
                 "{}{}",
                 config.server_url,
@@ -143,17 +143,19 @@ impl ReportTransport for HttpReportTransport {
                 .await
                 .map_err(|error| ReportStoreError::Delivery(error.to_string()))?;
             let status = response.status();
-            let bytes = response
-                .bytes()
-                .await
-                .map_err(|error| ReportStoreError::Delivery(error.to_string()))?;
+            let bytes = crate::http_client::read_bounded_body(
+                response,
+                crate::http_client::MAX_AGENT_RESPONSE_BYTES,
+            )
+            .await
+            .map_err(|error| ReportStoreError::Delivery(error.to_string()))?;
             if !status.is_success() {
                 return Err(ReportStoreError::Delivery(format!(
                     "server returned HTTP {}",
                     status.as_u16()
                 )));
             }
-            Ok(bytes.to_vec())
+            Ok(bytes)
         })
     }
 }
@@ -226,6 +228,15 @@ pub(crate) fn into_v1_snapshot(report: AgentReport<InventoryDeclaration>) -> Age
         nodes: report.nodes,
         block_summaries: report.block_summaries,
         history_gaps: report.history_gaps,
+    }
+}
+
+/// Decode a stored v1 or v2 report body into the transient local v1 snapshot.
+pub(crate) fn decode_report_snapshot(body: &[u8]) -> Result<AgentReport, serde_json::Error> {
+    if report_protocol_major(body) == platpulse_core::protocol::PROTOCOL_VERSION_V2 {
+        serde_json::from_slice::<AgentReport<InventoryDeclaration>>(body).map(into_v1_snapshot)
+    } else {
+        serde_json::from_slice::<AgentReport>(body)
     }
 }
 
