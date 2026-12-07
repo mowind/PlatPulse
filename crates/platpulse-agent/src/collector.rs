@@ -761,7 +761,11 @@ fn error<T>(at: Rfc3339, code: &str, message: &str) -> ComponentObservation<T> {
         latest: None,
         error: Some(BoundedError {
             code: code.to_owned(),
-            message: message.to_owned(),
+            message: crate::truncate_utf8_bytes(
+                message,
+                platpulse_core::protocol::MAX_ERROR_MESSAGE_BYTES,
+            )
+            .to_owned(),
         }),
     }
 }
@@ -1479,6 +1483,7 @@ struct NodeRecoveryRequest<'a> {
     boot_id: BootId,
     observed_at: Rfc3339,
     reconnect_needed: bool,
+    live: Option<&'a crate::block::LiveHeadSubscription>,
 }
 
 async fn persist_recovery_state(
@@ -1552,6 +1557,50 @@ async fn persist_recovery_state(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn run_gap_backfill(
+    transport: &WebSocketBlockTransport,
+    node: &InventoryNode,
+    identity: NetworkIdentity,
+    observed_at: Rfc3339,
+    from_height: u64,
+    to_height: u64,
+    bounds: crate::block::BackfillBounds,
+    trigger: crate::block::BackfillTrigger,
+    live: Option<&crate::block::LiveHeadSubscription>,
+) -> crate::block::BackfillOutcome {
+    match live {
+        Some(live) => {
+            transport
+                .gap_backfill_live(
+                    live,
+                    node.node_id,
+                    identity,
+                    observed_at,
+                    from_height,
+                    to_height,
+                    bounds,
+                    trigger,
+                )
+                .await
+        }
+        None => {
+            transport
+                .gap_backfill(
+                    &node.rpc_endpoint,
+                    node.node_id,
+                    identity,
+                    observed_at,
+                    from_height,
+                    to_height,
+                    bounds,
+                    trigger,
+                )
+                .await
+        }
+    }
+}
+
 async fn recover_node_blocks(
     store: &mut AgentStore,
     transport: &WebSocketBlockTransport,
@@ -1564,6 +1613,7 @@ async fn recover_node_blocks(
         boot_id,
         observed_at,
         reconnect_needed,
+        live,
     } = request;
     let prior_recovery = sqlx::query_as::<_, NodeRecoveryState>(
         "SELECT boot_id, last_head, pending_from, pending_to, pending_trigger, pending_reason FROM node_recovery_state WHERE node_id=?",
@@ -1571,7 +1621,11 @@ async fn recover_node_blocks(
     .bind(node.node_id.to_string())
     .fetch_optional(store.connection())
     .await?;
-    let Ok(head) = transport.current_head_async(&node.rpc_endpoint).await else {
+    let head_result = match live {
+        Some(live) => transport.current_head_live(live).await,
+        None => transport.current_head_async(&node.rpc_endpoint).await,
+    };
+    let Ok(head) = head_result else {
         return Ok(false);
     };
     let boot_text = boot_id.to_string();
@@ -1594,18 +1648,18 @@ async fn recover_node_blocks(
         max_time: std::time::Duration::from_millis(config.backfill.max_time_ms),
     };
     if let Some(plan) = plan {
-        let outcome = transport
-            .gap_backfill(
-                &node.rpc_endpoint,
-                node.node_id,
-                identity,
-                observed_at,
-                plan.from_height,
-                plan.to_height,
-                bounds,
-                plan.trigger,
-            )
-            .await;
+        let outcome = run_gap_backfill(
+            transport,
+            node,
+            identity,
+            observed_at,
+            plan.from_height,
+            plan.to_height,
+            bounds,
+            plan.trigger,
+            live,
+        )
+        .await;
         let pending = outcome
             .gaps
             .first()
@@ -1662,6 +1716,7 @@ async fn advance_backfill_backlog(
     config: &AgentConfig,
     node: &InventoryNode,
     identity: NetworkIdentity,
+    live: Option<&crate::block::LiveHeadSubscription>,
 ) -> Result<bool, CollectionError> {
     let Some(range) = crate::block::next_backfill_backlog(store.connection(), node.node_id).await?
     else {
@@ -1673,18 +1728,18 @@ async fn advance_backfill_backlog(
         max_time: std::time::Duration::from_millis(config.backfill.max_time_ms),
     });
     let observed_at = timestamp();
-    let outcome = transport
-        .gap_backfill(
-            &node.rpc_endpoint,
-            node.node_id,
-            identity,
-            observed_at,
-            range.from_height,
-            range.to_height,
-            bounds,
-            crate::block::BackfillTrigger::Backlog,
-        )
-        .await;
+    let outcome = run_gap_backfill(
+        transport,
+        node,
+        identity,
+        observed_at,
+        range.from_height,
+        range.to_height,
+        bounds,
+        crate::block::BackfillTrigger::Backlog,
+        live,
+    )
+    .await;
     let next = range.after_step(&outcome);
     let created_at = observed_at.to_string();
     let mut tx = store.write().await?;
@@ -1698,6 +1753,106 @@ async fn advance_backfill_backlog(
     Ok(true)
 }
 
+const MAX_LIVE_HEAD_RESOLVE_ATTEMPTS: u32 = 3;
+
+struct FailedLiveHead {
+    height: u64,
+    hash: platpulse_core::hex::Hash32,
+    attempts: u32,
+}
+
+async fn persist_dropped_live_head(
+    tx: &mut crate::database::WriteTx<'_>,
+    node_id: NodeId,
+    boot_id: BootId,
+    height: u64,
+    observed_at: Rfc3339,
+    reason: String,
+) -> Result<(), sqlx::Error> {
+    let observed_at_text = observed_at.to_string();
+    let already_accounted: i64 = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM block_summaries WHERE node_id = ? AND block_number = ? AND block_timestamp_ms BETWEEN 0 AND ?) OR EXISTS(SELECT 1 FROM history_gaps WHERE node_id = ? AND from_height <= ? AND to_height >= ? AND kind = 'unrecoverable_backfill')",
+    )
+    .bind(node_id.to_string())
+    .bind(height as i64)
+    .bind(platpulse_core::envelope::MAX_BLOCK_TIMESTAMP_MS as i64)
+    .bind(node_id.to_string())
+    .bind(height as i64)
+    .bind(height as i64)
+    .fetch_one(&mut **tx)
+    .await?;
+    if already_accounted == 0 {
+        let gap = platpulse_core::gap::HistoryGap {
+            node_id,
+            kind: platpulse_core::gap::GapKind::UnrecoverableBackfill,
+            from_height: height,
+            to_height: height,
+            reason: crate::truncate_utf8_bytes(&reason, 512).to_owned(),
+            recorded_at: observed_at,
+        };
+        crate::block::insert_history_gap(tx, &gap).await?;
+    }
+    let current_last_head = sqlx::query_scalar::<_, Option<i64>>(
+        "SELECT last_head FROM node_recovery_state WHERE node_id = ?",
+    )
+    .bind(node_id.to_string())
+    .fetch_optional(&mut **tx)
+    .await?
+    .flatten()
+    .map(|value| value.max(0) as u64);
+    let next_last_head = match current_last_head {
+        None => Some(height),
+        Some(prev) if height <= prev.saturating_add(1) => Some(prev.max(height)),
+        Some(prev) => Some(prev),
+    };
+    sqlx::query(
+        "INSERT INTO node_recovery_state (node_id, boot_id, last_head, pending_from, pending_to, pending_trigger, pending_reason, updated_at) VALUES (?, ?, ?, NULL, NULL, NULL, NULL, ?) ON CONFLICT(node_id) DO UPDATE SET boot_id=excluded.boot_id,last_head=excluded.last_head,pending_from=NULL,pending_to=NULL,pending_trigger=NULL,pending_reason=NULL,updated_at=excluded.updated_at",
+    )
+    .bind(node_id.to_string())
+    .bind(boot_id.to_string())
+    .bind(next_last_head.map(|value| value as i64))
+    .bind(&observed_at_text)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+async fn persist_resolved_live_head(
+    tx: &mut crate::database::WriteTx<'_>,
+    node_id: NodeId,
+    boot_id: BootId,
+    summary: &BlockSummary,
+    jump_outcome: Option<&crate::block::BackfillOutcome>,
+    observed_at_text: &str,
+) -> Result<(), CollectionError> {
+    if let Some(outcome) = jump_outcome {
+        for backfill_summary in &outcome.summaries {
+            store_block_summary_result(
+                crate::block::insert_block_summary(tx, backfill_summary, observed_at_text).await,
+            )?;
+        }
+        for gap in &outcome.gaps {
+            crate::block::insert_history_gap(tx, gap).await?;
+        }
+        if let Some(range) = outcome.remainder {
+            crate::block::queue_backfill_backlog(tx, node_id, range, observed_at_text).await?;
+        }
+    }
+    store_block_summary_result(
+        crate::block::insert_block_summary(tx, summary, observed_at_text).await,
+    )?;
+    sqlx::query(
+        "INSERT INTO node_recovery_state (node_id, boot_id, last_head, pending_from, pending_to, pending_trigger, pending_reason, updated_at) VALUES (?, ?, ?, NULL, NULL, NULL, NULL, ?) ON CONFLICT(node_id) DO UPDATE SET boot_id=excluded.boot_id,last_head=CASE WHEN node_recovery_state.last_head IS NULL OR excluded.last_head > node_recovery_state.last_head THEN excluded.last_head ELSE node_recovery_state.last_head END,pending_from=NULL,pending_to=NULL,pending_trigger=NULL,pending_reason=NULL,updated_at=excluded.updated_at",
+    )
+    .bind(node_id.to_string())
+    .bind(boot_id.to_string())
+    .bind(summary.block_number as i64)
+    .bind(observed_at_text)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 /// Keep one Node's `newHeads` subscription open independently of report
 /// assembly. Resolved Block Summaries are persisted immediately; the next
 /// immutable report claims whatever summaries are pending at assembly time.
@@ -1708,12 +1863,32 @@ pub(crate) async fn run_node_block_worker(
     cancel: CancellationToken,
     write_permit: AgentStoreWritePermit,
 ) -> BlockWorkerExit {
+    run_node_block_worker_with_reconnect_delay(
+        config,
+        node,
+        transport,
+        cancel,
+        write_permit,
+        std::time::Duration::from_secs(1),
+    )
+    .await
+}
+
+async fn run_node_block_worker_with_reconnect_delay(
+    config: AgentConfig,
+    node: InventoryNode,
+    transport: WebSocketBlockTransport,
+    cancel: CancellationToken,
+    write_permit: AgentStoreWritePermit,
+    reconnect_delay: std::time::Duration,
+) -> BlockWorkerExit {
     // The live Alloy channel can contain `max_heads` notifications while the
     // worker's queue already contains up to twice that amount. Reserve space
     // for both before cancellation drains the channel into the shutdown-owned
     // queue.
     let queue_capacity = transport.max_heads.saturating_mul(3).max(1);
     let mut subscription = HeadSubscription::new(node.node_id, queue_capacity);
+    let mut failed_front_head: Option<FailedLiveHead> = None;
     let mut store = match AgentStore::open_with_write_permit(
         AgentDatabaseConfig::new(&config.state_db),
         write_permit,
@@ -1781,7 +1956,7 @@ pub(crate) async fn run_node_block_worker(
                     _ = cancel.cancelled() => {
                         return BlockWorkerExit { subscription, error: None };
                     }
-                    _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
+                    _ = tokio::time::sleep(reconnect_delay) => {}
                 }
                 continue;
             }
@@ -1796,6 +1971,7 @@ pub(crate) async fn run_node_block_worker(
                 boot_id,
                 observed_at: timestamp(),
                 reconnect_needed: true,
+                live: Some(&live),
             },
         )
         .await
@@ -1829,22 +2005,136 @@ pub(crate) async fn run_node_block_worker(
                         observed_at,
                     ) => result,
                 } {
-                    Ok(summary) => summary,
-                    Err(_) => break 'connected,
+                    Ok(summary) => {
+                        failed_front_head = None;
+                        summary
+                    }
+                    Err(error) => {
+                        let is_identity_mismatch = matches!(
+                            error,
+                            crate::block::TransportError::Resolve(
+                                crate::block::ResolveError::IdentityMismatch
+                            )
+                        );
+                        let attempts = match &failed_front_head {
+                            Some(failed)
+                                if failed.height == header.block_number
+                                    && failed.hash == header.block_hash =>
+                            {
+                                failed.attempts.saturating_add(1)
+                            }
+                            _ => 1,
+                        };
+                        if !is_identity_mismatch && attempts < MAX_LIVE_HEAD_RESOLVE_ATTEMPTS {
+                            failed_front_head = Some(FailedLiveHead {
+                                height: header.block_number,
+                                hash: header.block_hash.clone(),
+                                attempts,
+                            });
+                            tracing::warn!(
+                                node_id = %node.node_id,
+                                error = %error,
+                                "Live head resolution failed at height {}; reconnecting to retry (attempt {attempts}/{MAX_LIVE_HEAD_RESOLVE_ATTEMPTS})",
+                                header.block_number
+                            );
+                            break 'connected;
+                        }
+                        tracing::warn!(
+                            node_id = %node.node_id,
+                            error = %error,
+                            "Dropping unresolvable live head at height {} after {attempts} attempt(s) and recording HistoryGap",
+                            header.block_number
+                        );
+                        let reason = if is_identity_mismatch {
+                            "live head resolution identity mismatch".to_owned()
+                        } else {
+                            format!(
+                                "live head resolution failed after {attempts} attempts: {error}"
+                            )
+                        };
+                        let write = tokio::select! {
+                            _ = cancel.cancelled() => {
+                                transport.drain_live_heads(&mut live, &mut subscription);
+                                return BlockWorkerExit { subscription, error: None };
+                            }
+                            write = store.write() => write,
+                        };
+                        let drop_result = async {
+                            let mut tx = write?;
+                            let inner = persist_dropped_live_head(
+                                &mut tx,
+                                node.node_id,
+                                boot_id,
+                                header.block_number,
+                                observed_at,
+                                reason,
+                            )
+                            .await;
+                            match inner {
+                                Ok(()) => tx.commit().await,
+                                Err(err) => {
+                                    let _ = tx.rollback().await;
+                                    Err(err)
+                                }
+                            }
+                        }
+                        .await;
+                        if let Err(error) = drop_result {
+                            return BlockWorkerExit {
+                                subscription,
+                                error: Some(CollectionError::Database(error)),
+                            };
+                        }
+                        failed_front_head = None;
+                        subscription.pop_front();
+                        continue;
+                    }
                 };
-                let observed_at_text = observed_at.to_string();
-                // A sample the contract refuses is dropped with an operator
-                // message (issue #243); a Store failure stays fatal. Either
-                // way the head is advanced below, so a dropped sample cannot
-                // be retried forever.
-                let persist_result =
-                    persist_collected_block_summary(&mut store, &summary, &observed_at_text).await;
-                if let Err(error) = persist_result {
-                    return BlockWorkerExit {
-                        subscription,
-                        error: Some(error),
+                let last_head = match sqlx::query_scalar::<_, Option<i64>>(
+                    "SELECT last_head FROM node_recovery_state WHERE node_id = ?",
+                )
+                .bind(node.node_id.to_string())
+                .fetch_optional(store.connection())
+                .await
+                {
+                    Ok(row) => row.flatten().map(|value| value.max(0) as u64),
+                    Err(error) => {
+                        return BlockWorkerExit {
+                            subscription,
+                            error: Some(CollectionError::Database(error)),
+                        };
+                    }
+                };
+                let jump_outcome = if let Some(previous_head) = last_head
+                    && summary.block_number > previous_head.saturating_add(1)
+                {
+                    let bounds = crate::block::BackfillBounds {
+                        max_height_span: config.backfill.max_height_span,
+                        max_block_count: config.backfill.max_block_count,
+                        max_time: std::time::Duration::from_millis(config.backfill.max_time_ms),
                     };
-                }
+                    let outcome = tokio::select! {
+                        _ = cancel.cancelled() => {
+                            transport.drain_live_heads(&mut live, &mut subscription);
+                            return BlockWorkerExit { subscription, error: None };
+                        }
+                        outcome = transport.gap_backfill_live(
+                            &live,
+                            node.node_id,
+                            identity.clone(),
+                            observed_at,
+                            previous_head.saturating_add(1),
+                            summary.block_number.saturating_sub(1),
+                            bounds,
+                            crate::block::BackfillTrigger::HeightJump,
+                        ) => outcome,
+                    };
+                    Some(outcome)
+                } else {
+                    None
+                };
+
+                let observed_at_text = observed_at.to_string();
                 let write = tokio::select! {
                     _ = cancel.cancelled() => {
                         transport.drain_live_heads(&mut live, &mut subscription);
@@ -1852,30 +2142,41 @@ pub(crate) async fn run_node_block_worker(
                     }
                     write = store.write() => write,
                 };
-                let state_result = async {
+                let persist_result: Result<(), CollectionError> = async {
                     let mut tx = write?;
-                    sqlx::query("INSERT INTO node_recovery_state (node_id, boot_id, last_head, pending_from, pending_to, pending_trigger, pending_reason, updated_at) VALUES (?, ?, ?, NULL, NULL, NULL, NULL, ?) ON CONFLICT(node_id) DO UPDATE SET boot_id=excluded.boot_id,last_head=excluded.last_head,pending_from=NULL,pending_to=NULL,pending_trigger=NULL,pending_reason=NULL,updated_at=excluded.updated_at")
-                        .bind(node.node_id.to_string())
-                        .bind(boot_id.to_string())
-                        .bind(summary.block_number as i64)
-                        .bind(observed_at.to_string())
-                        .execute(&mut *tx)
-                        .await?;
-                    tx.commit().await
+                    let inner = persist_resolved_live_head(
+                        &mut tx,
+                        node.node_id,
+                        boot_id,
+                        &summary,
+                        jump_outcome.as_ref(),
+                        &observed_at_text,
+                    )
+                    .await;
+                    match inner {
+                        Ok(()) => {
+                            tx.commit().await?;
+                            Ok(())
+                        }
+                        Err(err) => {
+                            let _ = tx.rollback().await;
+                            Err(err)
+                        }
+                    }
                 }
                 .await;
-                if let Err(error) = state_result {
+                if let Err(error) = persist_result {
                     return BlockWorkerExit {
                         subscription,
-                        error: Some(CollectionError::Database(error)),
+                        error: Some(error),
                     };
                 }
                 subscription.pop_front();
             }
 
-            // Issue #281: between live heads, take one bounded step through a
-            // range an earlier recovery declared as a gap, at most once per
-            // second so the subscription keeps priority.
+            // Between live heads, take one bounded step through a range an
+            // earlier recovery declared as a gap, at most once per second so
+            // the subscription keeps priority.
             if last_backlog_step.elapsed() >= std::time::Duration::from_secs(1) {
                 last_backlog_step = std::time::Instant::now();
                 let step = tokio::select! {
@@ -1889,6 +2190,7 @@ pub(crate) async fn run_node_block_worker(
                         &config,
                         &node,
                         identity.clone(),
+                        Some(&live),
                     ) => result,
                 };
                 if let Err(error) = step {
@@ -1949,7 +2251,7 @@ pub(crate) async fn run_node_block_worker(
                 transport.drain_live_heads(&mut live, &mut subscription);
                 return BlockWorkerExit { subscription, error: None };
             }
-            _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
+            _ = tokio::time::sleep(reconnect_delay) => {}
         }
     }
 }
@@ -2085,11 +2387,12 @@ pub(crate) async fn collect_and_persist_with_blocks_with_permit<A: RpcAdapter>(
                 boot_id: report.boot_id,
                 observed_at: report.generated_at,
                 reconnect_needed,
+                live: None,
             },
         )
         .await?;
         // Issue #281: each round also advances one declared backlog range.
-        advance_backfill_backlog(&mut store, transport, config, node, identity).await?;
+        advance_backfill_backlog(&mut store, transport, config, node, identity, None).await?;
         if recovery_succeeded {
             if let Some(subscription) = subscriptions
                 .iter_mut()
@@ -5554,5 +5857,753 @@ mod tests {
             err,
             CollectionError::Report(crate::reporting::ReportStoreError::ReportTooLarge)
         ));
+    }
+
+    #[test]
+    fn oversized_multibyte_probe_error_message_is_bounded_for_report_validation() {
+        let dir = tempdir().unwrap();
+        let config = AgentConfig {
+            config_path: dir.path().join("agent.toml"),
+            server_url: "https://example.com".into(),
+            credential_file: dir.path().join("credential"),
+            state_db: dir.path().join("agent.db"),
+            collection_interval_seconds: 5,
+            backfill: crate::config::BackfillConfig::default(),
+            spool: crate::config::SpoolConfig::default(),
+        };
+        let inventory: NodeInventory = serde_json::from_str(
+            r#"{"revision":1,"nodes":[{"node_id":"0195f2a1-0014-4014-8014-000000000014","network_key":"platon-mainnet","rpc_endpoint":"ws://127.0.0.1:6790"}]}"#,
+        )
+        .unwrap();
+        let mut snap = snapshot();
+        snap.sync = ProbeValue::Error("错".repeat(500)); // 1500 UTF-8 bytes > 1024
+        let report = collect_report(
+            &config,
+            "0195f2a1-0011-4011-8011-000000000011".parse().unwrap(),
+            1,
+            "0195f2a1-0012-4012-8012-000000000012".parse().unwrap(),
+            1,
+            inventory,
+            &ScriptedRpcAdapter::new(snap),
+        )
+        .unwrap();
+        let sync_error = report.nodes[0].chain.sync.error.as_ref().unwrap();
+        assert!(sync_error.message.len() <= platpulse_core::protocol::MAX_ERROR_MESSAGE_BYTES);
+        assert_eq!(report.validate(), Ok(()));
+    }
+
+    #[cfg(unix)]
+    mod block_worker_ipc_tests {
+        use super::*;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixListener;
+
+        fn test_node_id() -> NodeId {
+            "0195f2a1-0014-4014-8014-000000000014".parse().unwrap()
+        }
+
+        fn block_json(height: u64, override_number: Option<u64>) -> serde_json::Value {
+            let number = override_number.unwrap_or(height);
+            serde_json::json!({
+                "number": format!("0x{number:x}"),
+                "hash": format!("0x{height:064x}"),
+                "parentHash": format!("0x{:064x}", height.saturating_sub(1)),
+                "timestamp": format!("0x{:x}", 1_700_000_000_000_u64 + height * 1000),
+                "miner": format!("0x{}", "a".repeat(40)),
+                "transactions": []
+            })
+        }
+
+        fn head_notification(height: u64) -> serde_json::Value {
+            let block = block_json(height, None);
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "eth_subscription",
+                "params": {
+                    "subscription": "0x1",
+                    "result": {
+                        "number": block["number"],
+                        "hash": block["hash"],
+                        "parentHash": block["parentHash"],
+                        "timestamp": block["timestamp"],
+                        "miner": block["miner"]
+                    }
+                }
+            })
+        }
+
+        async fn setup_worker_store(
+            dir: &std::path::Path,
+            sock_path: &std::path::Path,
+            initial_last_head: Option<u64>,
+            max_block_count: u64,
+        ) -> (AgentConfig, InventoryNode, AgentStoreWritePermit) {
+            let mut report: AgentReport = serde_json::from_slice(include_bytes!(
+                "../../platpulse-core/tests/fixtures/report_v1_minimal.json"
+            ))
+            .unwrap();
+            let endpoint: RpcEndpoint = format!("ipc://{}", sock_path.display()).parse().unwrap();
+            report.inventory.nodes[0].rpc_endpoint = endpoint.clone();
+            let node = report.inventory.nodes[0].clone();
+            let db_path = dir.join("agent.db");
+            let permit = AgentStoreWritePermit::new();
+            let mut store = AgentStore::open_with_write_permit(
+                AgentDatabaseConfig::new(&db_path),
+                permit.clone(),
+            )
+            .await
+            .unwrap();
+            sqlx::query("INSERT INTO agent_state (singleton, agent_id, agent_epoch, boot_id, report_sequence, inventory_revision, last_report_body, updated_at) VALUES (1, ?, ?, ?, 1, 1, ?, ?)")
+                .bind(report.agent_id.to_string())
+                .bind(report.agent_epoch as i64)
+                .bind(report.boot_id.to_string())
+                .bind(serde_json::to_vec(&report).unwrap())
+                .bind(report.generated_at.to_string())
+                .execute(store.connection())
+                .await
+                .unwrap();
+            if let Some(last_head) = initial_last_head {
+                sqlx::query("INSERT INTO node_recovery_state (node_id, boot_id, last_head, updated_at) VALUES (?, ?, ?, ?)")
+                    .bind(node.node_id.to_string())
+                    .bind(report.boot_id.to_string())
+                    .bind(last_head as i64)
+                    .bind(report.generated_at.to_string())
+                    .execute(store.connection())
+                    .await
+                    .unwrap();
+            }
+            store.close().await.unwrap();
+
+            let backfill = crate::config::BackfillConfig {
+                max_block_count,
+                ..Default::default()
+            };
+            let config = AgentConfig {
+                config_path: dir.join("agent.toml"),
+                server_url: "https://example.com".into(),
+                credential_file: dir.join("credential"),
+                state_db: db_path,
+                collection_interval_seconds: 5,
+                backfill,
+                spool: crate::config::SpoolConfig::default(),
+            };
+            (config, node, permit)
+        }
+
+        async fn wait_for_block_height(db_path: &std::path::Path, node_id: NodeId, height: u64) {
+            let mut store = AgentStore::open(AgentDatabaseConfig::new(db_path))
+                .await
+                .unwrap();
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(6);
+            loop {
+                let count: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM block_summaries WHERE node_id = ? AND block_number = ?",
+                )
+                .bind(node_id.to_string())
+                .bind(height as i64)
+                .fetch_one(store.connection())
+                .await
+                .unwrap();
+                if count > 0 {
+                    store.close().await.unwrap();
+                    return;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "timed out waiting for block {height} to persist"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        }
+
+        fn spawn_ipc_server<F>(
+            listener: UnixListener,
+            accept_count: Arc<AtomicUsize>,
+            block_by_number_calls: Arc<AtomicUsize>,
+            handler: F,
+        ) -> tokio::task::JoinHandle<()>
+        where
+            F: Fn(usize, &str, &serde_json::Value) -> Vec<serde_json::Value>
+                + Send
+                + Sync
+                + 'static,
+        {
+            let handler = Arc::new(handler);
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let conn_idx = accept_count.fetch_add(1, Ordering::SeqCst) + 1;
+                    let block_by_number_calls = Arc::clone(&block_by_number_calls);
+                    let handler = Arc::clone(&handler);
+                    tokio::spawn(async move {
+                        let mut buf = Vec::new();
+                        let mut chunk = [0u8; 4096];
+                        while let Ok(n) = stream.read(&mut chunk).await {
+                            if n == 0 {
+                                break;
+                            }
+                            buf.extend_from_slice(&chunk[..n]);
+                            let mut offset = 0;
+                            let mut de = serde_json::Deserializer::from_slice(&buf)
+                                .into_iter::<serde_json::Value>();
+                            let mut out = Vec::new();
+                            while let Some(item) = de.next() {
+                                match item {
+                                    Ok(req) => {
+                                        offset = de.byte_offset();
+                                        let method = req
+                                            .get("method")
+                                            .and_then(serde_json::Value::as_str)
+                                            .unwrap_or("");
+                                        if method == "eth_getBlockByNumber" {
+                                            block_by_number_calls.fetch_add(1, Ordering::SeqCst);
+                                        }
+                                        out.extend(handler(conn_idx, method, &req));
+                                    }
+                                    Err(err) if err.is_eof() => break,
+                                    Err(_) => return,
+                                }
+                            }
+                            if offset > 0 {
+                                buf.drain(..offset);
+                            }
+                            for msg in out {
+                                let mut line = serde_json::to_vec(&msg).unwrap();
+                                line.push(b'\n');
+                                if stream.write_all(&line).await.is_err() {
+                                    return;
+                                }
+                            }
+                            let _ = stream.flush().await;
+                        }
+                    });
+                }
+            })
+        }
+
+        #[tokio::test]
+        async fn block_worker_drops_poison_pill_head_after_retry_limit_and_records_history_gap() {
+            let dir = tempdir().unwrap();
+            let sock_path = dir.path().join("poison.ipc");
+            let listener = UnixListener::bind(&sock_path).unwrap();
+            let accept_count = Arc::new(AtomicUsize::new(0));
+            let by_number_calls = Arc::new(AtomicUsize::new(0));
+            let poison_hash = format!("0x{:064x}", 101_u64);
+
+            let server = spawn_ipc_server(
+                listener,
+                Arc::clone(&accept_count),
+                Arc::clone(&by_number_calls),
+                move |conn_idx, method, req| {
+                    let id = req.get("id").cloned().unwrap_or(serde_json::Value::Null);
+                    match method {
+                        "eth_subscribe" => {
+                            let mut msgs = vec![serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": "0x1"
+                            })];
+                            if conn_idx == 1 {
+                                msgs.push(head_notification(101));
+                                msgs.push(head_notification(102));
+                            }
+                            msgs
+                        }
+                        "eth_blockNumber" => vec![serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": "0x64"
+                        })],
+                        "eth_getBlockByHash" => {
+                            let hash = req
+                                .get("params")
+                                .and_then(serde_json::Value::as_array)
+                                .and_then(|params| params.first())
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("");
+                            if hash == poison_hash {
+                                vec![serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "error": { "code": -32000, "message": "poison block missing" }
+                                })]
+                            } else {
+                                vec![serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": block_json(102, None)
+                                })]
+                            }
+                        }
+                        _ => vec![],
+                    }
+                },
+            );
+
+            let (config, node, permit) =
+                setup_worker_store(dir.path(), &sock_path, Some(100), 128).await;
+            let db_path = config.state_db.clone();
+            let cancel = CancellationToken::new();
+            let cancel_worker = cancel.clone();
+            let transport = WebSocketBlockTransport {
+                receive_timeout: std::time::Duration::from_millis(250),
+                ..WebSocketBlockTransport::default()
+            };
+            let worker = tokio::spawn(async move {
+                run_node_block_worker_with_reconnect_delay(
+                    config,
+                    node,
+                    transport,
+                    cancel_worker,
+                    permit,
+                    std::time::Duration::from_millis(20),
+                )
+                .await
+            });
+
+            wait_for_block_height(&db_path, test_node_id(), 102).await;
+            cancel.cancel();
+            let exit = worker.await.unwrap();
+            server.abort();
+            assert!(exit.error.is_none());
+
+            let mut store = AgentStore::open(AgentDatabaseConfig::new(&db_path))
+                .await
+                .unwrap();
+            let gaps = crate::block::load_history_gaps(&mut store, &[test_node_id()])
+                .await
+                .unwrap();
+            assert_eq!(gaps.len(), 1);
+            assert_eq!((gaps[0].from_height, gaps[0].to_height), (101, 101));
+            assert_eq!(
+                gaps[0].kind,
+                platpulse_core::gap::GapKind::UnrecoverableBackfill
+            );
+            let count_101: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM block_summaries WHERE node_id = ? AND block_number = 101",
+            )
+            .bind(test_node_id().to_string())
+            .fetch_one(store.connection())
+            .await
+            .unwrap();
+            assert_eq!(count_101, 0);
+            assert_eq!(accept_count.load(Ordering::SeqCst), 3);
+            store.close().await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn block_worker_drops_identity_mismatch_head_immediately_without_reconnect() {
+            let dir = tempdir().unwrap();
+            let sock_path = dir.path().join("mismatch.ipc");
+            let listener = UnixListener::bind(&sock_path).unwrap();
+            let accept_count = Arc::new(AtomicUsize::new(0));
+            let by_number_calls = Arc::new(AtomicUsize::new(0));
+            let bad_hash = format!("0x{:064x}", 101_u64);
+
+            let server = spawn_ipc_server(
+                listener,
+                Arc::clone(&accept_count),
+                Arc::clone(&by_number_calls),
+                move |conn_idx, method, req| {
+                    let id = req.get("id").cloned().unwrap_or(serde_json::Value::Null);
+                    match method {
+                        "eth_subscribe" => {
+                            let mut msgs = vec![serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": "0x1"
+                            })];
+                            if conn_idx == 1 {
+                                msgs.push(head_notification(101));
+                                msgs.push(head_notification(102));
+                            }
+                            msgs
+                        }
+                        "eth_blockNumber" => vec![serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": "0x64"
+                        })],
+                        "eth_getBlockByHash" => {
+                            let hash = req
+                                .get("params")
+                                .and_then(serde_json::Value::as_array)
+                                .and_then(|params| params.first())
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("");
+                            if hash == bad_hash {
+                                // Wrong block number -> ResolveError::IdentityMismatch
+                                vec![serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": block_json(101, Some(999))
+                                })]
+                            } else {
+                                vec![serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": block_json(102, None)
+                                })]
+                            }
+                        }
+                        _ => vec![],
+                    }
+                },
+            );
+
+            let (config, node, permit) =
+                setup_worker_store(dir.path(), &sock_path, Some(100), 128).await;
+            let db_path = config.state_db.clone();
+            let cancel = CancellationToken::new();
+            let cancel_worker = cancel.clone();
+            let transport = WebSocketBlockTransport {
+                receive_timeout: std::time::Duration::from_millis(250),
+                ..WebSocketBlockTransport::default()
+            };
+            let worker = tokio::spawn(async move {
+                run_node_block_worker_with_reconnect_delay(
+                    config,
+                    node,
+                    transport,
+                    cancel_worker,
+                    permit,
+                    std::time::Duration::from_millis(20),
+                )
+                .await
+            });
+
+            wait_for_block_height(&db_path, test_node_id(), 102).await;
+            cancel.cancel();
+            let exit = worker.await.unwrap();
+            server.abort();
+            assert!(exit.error.is_none());
+
+            let mut store = AgentStore::open(AgentDatabaseConfig::new(&db_path))
+                .await
+                .unwrap();
+            let gaps = crate::block::load_history_gaps(&mut store, &[test_node_id()])
+                .await
+                .unwrap();
+            assert_eq!(gaps.len(), 1);
+            assert_eq!((gaps[0].from_height, gaps[0].to_height), (101, 101));
+            assert_eq!(accept_count.load(Ordering::SeqCst), 1);
+            store.close().await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn block_worker_backfills_live_new_heads_height_jump_within_bounds() {
+            let dir = tempdir().unwrap();
+            let sock_path = dir.path().join("jump_ok.ipc");
+            let listener = UnixListener::bind(&sock_path).unwrap();
+            let accept_count = Arc::new(AtomicUsize::new(0));
+            let by_number_calls = Arc::new(AtomicUsize::new(0));
+
+            let server = spawn_ipc_server(
+                listener,
+                Arc::clone(&accept_count),
+                Arc::clone(&by_number_calls),
+                move |conn_idx, method, req| {
+                    let id = req.get("id").cloned().unwrap_or(serde_json::Value::Null);
+                    match method {
+                        "eth_subscribe" => {
+                            let mut msgs = vec![serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": "0x1"
+                            })];
+                            if conn_idx == 1 {
+                                msgs.push(head_notification(104));
+                            }
+                            msgs
+                        }
+                        "eth_blockNumber" => vec![serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": "0x64"
+                        })],
+                        "eth_getBlockByHash" => vec![serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": block_json(104, None)
+                        })],
+                        "eth_getBlockByNumber" => {
+                            let hex = req
+                                .get("params")
+                                .and_then(serde_json::Value::as_array)
+                                .and_then(|params| params.first())
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("0x0");
+                            let height =
+                                u64::from_str_radix(hex.trim_start_matches("0x"), 16).unwrap();
+                            vec![serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": block_json(height, None)
+                            })]
+                        }
+                        _ => vec![],
+                    }
+                },
+            );
+
+            let (config, node, permit) =
+                setup_worker_store(dir.path(), &sock_path, Some(100), 128).await;
+            let db_path = config.state_db.clone();
+            let cancel = CancellationToken::new();
+            let cancel_worker = cancel.clone();
+            let transport = WebSocketBlockTransport {
+                receive_timeout: std::time::Duration::from_millis(250),
+                ..WebSocketBlockTransport::default()
+            };
+            let worker = tokio::spawn(async move {
+                run_node_block_worker_with_reconnect_delay(
+                    config,
+                    node,
+                    transport,
+                    cancel_worker,
+                    permit,
+                    std::time::Duration::from_millis(20),
+                )
+                .await
+            });
+
+            wait_for_block_height(&db_path, test_node_id(), 104).await;
+            cancel.cancel();
+            let exit = worker.await.unwrap();
+            server.abort();
+            assert!(exit.error.is_none());
+
+            let mut store = AgentStore::open(AgentDatabaseConfig::new(&db_path))
+                .await
+                .unwrap();
+            let summaries = load_block_summaries(&mut store, &[test_node_id()])
+                .await
+                .unwrap();
+            let heights: Vec<u64> = summaries.iter().map(|s| s.block_number).collect();
+            assert_eq!(heights, vec![101, 102, 103, 104]);
+            assert_eq!(
+                summaries[0].source,
+                platpulse_core::block::BlockSource::GapBackfill
+            );
+            assert_eq!(
+                summaries[3].source,
+                platpulse_core::block::BlockSource::Subscription
+            );
+            assert!(
+                crate::block::load_history_gaps(&mut store, &[test_node_id()])
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            let last_head: Option<i64> =
+                sqlx::query_scalar("SELECT last_head FROM node_recovery_state WHERE node_id = ?")
+                    .bind(test_node_id().to_string())
+                    .fetch_one(store.connection())
+                    .await
+                    .unwrap();
+            assert_eq!(last_head, Some(104));
+            assert_eq!(accept_count.load(Ordering::SeqCst), 1);
+            assert_eq!(by_number_calls.load(Ordering::SeqCst), 3);
+            store.close().await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn block_worker_records_history_gap_and_backlog_when_live_height_jump_exceeds_bounds()
+        {
+            let dir = tempdir().unwrap();
+            let sock_path = dir.path().join("jump_bounded.ipc");
+            let listener = UnixListener::bind(&sock_path).unwrap();
+            let accept_count = Arc::new(AtomicUsize::new(0));
+            let by_number_calls = Arc::new(AtomicUsize::new(0));
+
+            let server = spawn_ipc_server(
+                listener,
+                Arc::clone(&accept_count),
+                Arc::clone(&by_number_calls),
+                move |conn_idx, method, req| {
+                    let id = req.get("id").cloned().unwrap_or(serde_json::Value::Null);
+                    match method {
+                        "eth_subscribe" => {
+                            let mut msgs = vec![serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": "0x1"
+                            })];
+                            if conn_idx == 1 {
+                                msgs.push(head_notification(105));
+                            }
+                            msgs
+                        }
+                        "eth_blockNumber" => vec![serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": "0x64"
+                        })],
+                        "eth_getBlockByHash" => vec![serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": block_json(105, None)
+                        })],
+                        "eth_getBlockByNumber" => {
+                            let hex = req
+                                .get("params")
+                                .and_then(serde_json::Value::as_array)
+                                .and_then(|params| params.first())
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("0x0");
+                            let height =
+                                u64::from_str_radix(hex.trim_start_matches("0x"), 16).unwrap();
+                            vec![serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": block_json(height, None)
+                            })]
+                        }
+                        _ => vec![],
+                    }
+                },
+            );
+
+            let (config, node, permit) =
+                setup_worker_store(dir.path(), &sock_path, Some(100), 1).await;
+            let db_path = config.state_db.clone();
+            let cancel = CancellationToken::new();
+            let cancel_worker = cancel.clone();
+            let transport = WebSocketBlockTransport {
+                receive_timeout: std::time::Duration::from_millis(250),
+                ..WebSocketBlockTransport::default()
+            };
+            let worker = tokio::spawn(async move {
+                run_node_block_worker_with_reconnect_delay(
+                    config,
+                    node,
+                    transport,
+                    cancel_worker,
+                    permit,
+                    std::time::Duration::from_millis(20),
+                )
+                .await
+            });
+
+            wait_for_block_height(&db_path, test_node_id(), 105).await;
+            cancel.cancel();
+            let exit = worker.await.unwrap();
+            server.abort();
+            assert!(exit.error.is_none());
+
+            let mut store = AgentStore::open(AgentDatabaseConfig::new(&db_path))
+                .await
+                .unwrap();
+            let summaries = load_block_summaries(&mut store, &[test_node_id()])
+                .await
+                .unwrap();
+            let heights: Vec<u64> = summaries.iter().map(|s| s.block_number).collect();
+            assert_eq!(heights, vec![101, 105]);
+            let gaps = crate::block::load_history_gaps(&mut store, &[test_node_id()])
+                .await
+                .unwrap();
+            assert_eq!(gaps.len(), 1);
+            assert_eq!((gaps[0].from_height, gaps[0].to_height), (102, 104));
+            assert!(
+                gaps[0]
+                    .reason
+                    .contains("head height jump exceeded configured backfill bounds"),
+                "unexpected gap reason: {}",
+                gaps[0].reason
+            );
+            assert_eq!(
+                crate::block::next_backfill_backlog(store.connection(), test_node_id())
+                    .await
+                    .unwrap(),
+                Some(crate::block::BacklogRange::declared((102, 104)))
+            );
+            assert_eq!(accept_count.load(Ordering::SeqCst), 1);
+            store.close().await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn block_worker_does_not_poll_for_adjacent_live_heads() {
+            let dir = tempdir().unwrap();
+            let sock_path = dir.path().join("adjacent.ipc");
+            let listener = UnixListener::bind(&sock_path).unwrap();
+            let accept_count = Arc::new(AtomicUsize::new(0));
+            let by_number_calls = Arc::new(AtomicUsize::new(0));
+
+            let server = spawn_ipc_server(
+                listener,
+                Arc::clone(&accept_count),
+                Arc::clone(&by_number_calls),
+                move |conn_idx, method, req| {
+                    let id = req.get("id").cloned().unwrap_or(serde_json::Value::Null);
+                    match method {
+                        "eth_subscribe" => {
+                            let mut msgs = vec![serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": "0x1"
+                            })];
+                            if conn_idx == 1 {
+                                msgs.push(head_notification(101));
+                            }
+                            msgs
+                        }
+                        "eth_blockNumber" => vec![serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": "0x64"
+                        })],
+                        "eth_getBlockByHash" => vec![serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": block_json(101, None)
+                        })],
+                        _ => vec![],
+                    }
+                },
+            );
+
+            let (config, node, permit) =
+                setup_worker_store(dir.path(), &sock_path, Some(100), 128).await;
+            let db_path = config.state_db.clone();
+            let cancel = CancellationToken::new();
+            let cancel_worker = cancel.clone();
+            let transport = WebSocketBlockTransport {
+                receive_timeout: std::time::Duration::from_millis(250),
+                ..WebSocketBlockTransport::default()
+            };
+            let worker = tokio::spawn(async move {
+                run_node_block_worker_with_reconnect_delay(
+                    config,
+                    node,
+                    transport,
+                    cancel_worker,
+                    permit,
+                    std::time::Duration::from_millis(20),
+                )
+                .await
+            });
+
+            wait_for_block_height(&db_path, test_node_id(), 101).await;
+            cancel.cancel();
+            let exit = worker.await.unwrap();
+            server.abort();
+            assert!(exit.error.is_none());
+
+            let mut store = AgentStore::open(AgentDatabaseConfig::new(&db_path))
+                .await
+                .unwrap();
+            let summaries = load_block_summaries(&mut store, &[test_node_id()])
+                .await
+                .unwrap();
+            assert_eq!(summaries.len(), 1);
+            assert_eq!(summaries[0].block_number, 101);
+            assert_eq!(by_number_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(accept_count.load(Ordering::SeqCst), 1);
+            store.close().await.unwrap();
+        }
     }
 }

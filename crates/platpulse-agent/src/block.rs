@@ -326,16 +326,15 @@ impl WebSocketBlockTransport {
             .await
     }
 
-    pub async fn get_block_by_number_async(
+    async fn get_block_by_number_with_provider(
         &self,
-        endpoint: &RpcEndpoint,
+        provider: &DynProvider<Ethereum>,
         identity: &NetworkIdentity,
         height: u64,
     ) -> Result<ResolvedBlock, TransportError> {
-        let provider = self.connect(endpoint).await?;
         let value = self
             .request_value(
-                &provider,
+                provider,
                 "eth_getBlockByNumber",
                 serde_json::json!([format!("0x{height:x}"), false]),
             )
@@ -344,20 +343,51 @@ impl WebSocketBlockTransport {
         self.resolved_from_block(block, identity)
     }
 
-    pub async fn current_head_async(&self, endpoint: &RpcEndpoint) -> Result<u64, TransportError> {
+    pub async fn get_block_by_number_async(
+        &self,
+        endpoint: &RpcEndpoint,
+        identity: &NetworkIdentity,
+        height: u64,
+    ) -> Result<ResolvedBlock, TransportError> {
         let provider = self.connect(endpoint).await?;
+        self.get_block_by_number_with_provider(&provider, identity, height)
+            .await
+    }
+
+    async fn current_head_with_provider(
+        &self,
+        provider: &DynProvider<Ethereum>,
+    ) -> Result<u64, TransportError> {
         let value = self
-            .request_value(&provider, "eth_blockNumber", serde_json::json!([]))
+            .request_value(provider, "eth_blockNumber", serde_json::json!([]))
             .await?;
         let text = value
             .as_str()
             .ok_or_else(|| TransportError::Failed("invalid block number response".to_owned()))?;
         quantity(text)
     }
-    #[allow(clippy::too_many_arguments)]
-    pub async fn gap_backfill(
+
+    pub async fn current_head_async(&self, endpoint: &RpcEndpoint) -> Result<u64, TransportError> {
+        let provider = self.connect(endpoint).await?;
+        self.current_head_with_provider(&provider).await
+    }
+
+    pub(crate) async fn current_head_live(
         &self,
-        endpoint: &RpcEndpoint,
+        subscription: &LiveHeadSubscription,
+    ) -> Result<u64, TransportError> {
+        self.current_head_with_provider(&subscription.provider)
+            .await
+    }
+
+    fn is_empty_backfill(from_height: u64, to_height: u64, bounds: BackfillBounds) -> bool {
+        from_height > to_height || bounds.max_height_span == 0 || bounds.max_block_count == 0
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn gap_backfill_with_provider(
+        &self,
+        provider: &DynProvider<Ethereum>,
         node_id: NodeId,
         identity: NetworkIdentity,
         observed_at: Rfc3339,
@@ -367,6 +397,9 @@ impl WebSocketBlockTransport {
         trigger: BackfillTrigger,
     ) -> BackfillOutcome {
         let mut summaries = Vec::new();
+        if Self::is_empty_backfill(from_height, to_height, bounds) {
+            return BackfillOutcome::default();
+        }
         let mut height = from_height;
         let started = Instant::now();
         let end = to_height
@@ -374,7 +407,7 @@ impl WebSocketBlockTransport {
             .min(from_height.saturating_add(bounds.max_block_count.saturating_sub(1)));
         while height <= end && started.elapsed() <= bounds.max_time {
             let block = match self
-                .get_block_by_number_async(endpoint, &identity, height)
+                .get_block_by_number_with_provider(provider, &identity, height)
                 .await
             {
                 Ok(block) => block,
@@ -429,6 +462,75 @@ impl WebSocketBlockTransport {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn gap_backfill_live(
+        &self,
+        subscription: &LiveHeadSubscription,
+        node_id: NodeId,
+        identity: NetworkIdentity,
+        observed_at: Rfc3339,
+        from_height: u64,
+        to_height: u64,
+        bounds: BackfillBounds,
+        trigger: BackfillTrigger,
+    ) -> BackfillOutcome {
+        self.gap_backfill_with_provider(
+            &subscription.provider,
+            node_id,
+            identity,
+            observed_at,
+            from_height,
+            to_height,
+            bounds,
+            trigger,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn gap_backfill(
+        &self,
+        endpoint: &RpcEndpoint,
+        node_id: NodeId,
+        identity: NetworkIdentity,
+        observed_at: Rfc3339,
+        from_height: u64,
+        to_height: u64,
+        bounds: BackfillBounds,
+        trigger: BackfillTrigger,
+    ) -> BackfillOutcome {
+        if Self::is_empty_backfill(from_height, to_height, bounds) {
+            return BackfillOutcome::default();
+        }
+        let provider = match self.connect(endpoint).await {
+            Ok(provider) => provider,
+            Err(error) => {
+                return BackfillOutcome {
+                    summaries: Vec::new(),
+                    gaps: make_gaps(
+                        node_id,
+                        from_height,
+                        to_height,
+                        observed_at,
+                        format!("{} point query failed: {error}", trigger.label()),
+                    ),
+                    remainder: Some((from_height, to_height)),
+                };
+            }
+        };
+        self.gap_backfill_with_provider(
+            &provider,
+            node_id,
+            identity,
+            observed_at,
+            from_height,
+            to_height,
+            bounds,
+            trigger,
+        )
+        .await
+    }
+
     pub async fn collect_node_summaries_into(
         &self,
         endpoint: &RpcEndpoint,
@@ -471,10 +573,11 @@ impl WebSocketBlockTransport {
                 Ok(Err(BroadcastRecvError::Closed)) | Err(_) => break,
             }
         }
+        drop(heads);
         let mut summaries = Vec::new();
         while let Some(header) = subscription.front_header().cloned() {
             let resolved = self
-                .get_block_by_hash_async(endpoint, &header.block_hash, &identity)
+                .get_block_by_hash_with_provider(&provider, &header.block_hash, &identity)
                 .await?;
             if resolved.block_number != header.block_number
                 || resolved.block_hash != header.block_hash
@@ -1027,7 +1130,7 @@ pub(crate) fn split_history_gap(
         return Vec::new();
     }
     let max_offset = platpulse_core::protocol::MAX_HISTORY_GAP_HEIGHT_SPAN.saturating_sub(1);
-    let reason = crate::spool::truncate_utf8_bytes(&gap.reason, 512).to_owned();
+    let reason = crate::truncate_utf8_bytes(&gap.reason, 512).to_owned();
     let mut chunks = Vec::new();
     let mut start = gap.from_height;
     loop {
@@ -1430,7 +1533,7 @@ pub async fn load_history_gaps(
                 reason: if reason.trim().is_empty() {
                     "locally retained history gap".to_owned()
                 } else {
-                    crate::spool::truncate_utf8_bytes(&reason, 512).to_owned()
+                    crate::truncate_utf8_bytes(&reason, 512).to_owned()
                 },
                 recorded_at: at
                     .parse()
@@ -3263,5 +3366,245 @@ mod tests {
         ) -> Result<ResolvedBlock, TransportError> {
             Err(TransportError::Failed("down".to_owned()))
         }
+    }
+
+    #[cfg(unix)]
+    fn ipc_block_json(height: u64) -> serde_json::Value {
+        serde_json::json!({
+            "number": format!("0x{height:x}"),
+            "hash": format!("0x{:064x}", height),
+            "parentHash": format!("0x{:064x}", height.saturating_sub(1)),
+            "timestamp": format!("0x{:x}", 1_700_000_000_000_u64 + height * 1000),
+            "miner": format!("0x{}", "a".repeat(40)),
+            "transactions": []
+        })
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn gap_backfill_reuses_single_ipc_connection_across_multiple_heights() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixListener;
+
+        let dir = tempdir().unwrap();
+        let sock_path = dir.path().join("backfill.ipc");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let accept_count = Arc::new(AtomicUsize::new(0));
+        let accept_count_server = Arc::clone(&accept_count);
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                accept_count_server.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    while let Ok(n) = stream.read(&mut chunk).await {
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        let mut offset = 0;
+                        let mut de = serde_json::Deserializer::from_slice(&buf)
+                            .into_iter::<serde_json::Value>();
+                        let mut responses = Vec::new();
+                        while let Some(item) = de.next() {
+                            match item {
+                                Ok(req) => {
+                                    offset = de.byte_offset();
+                                    let id =
+                                        req.get("id").cloned().unwrap_or(serde_json::Value::Null);
+                                    let method = req
+                                        .get("method")
+                                        .and_then(serde_json::Value::as_str)
+                                        .unwrap_or("");
+                                    if method == "eth_getBlockByNumber" {
+                                        let hex = req
+                                            .get("params")
+                                            .and_then(serde_json::Value::as_array)
+                                            .and_then(|params| params.first())
+                                            .and_then(serde_json::Value::as_str)
+                                            .unwrap_or("0x0");
+                                        let height =
+                                            u64::from_str_radix(hex.trim_start_matches("0x"), 16)
+                                                .unwrap();
+                                        responses.push(serde_json::json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "result": ipc_block_json(height)
+                                        }));
+                                    }
+                                }
+                                Err(err) if err.is_eof() => break,
+                                Err(_) => return,
+                            }
+                        }
+                        if offset > 0 {
+                            buf.drain(..offset);
+                        }
+                        for resp in responses {
+                            let mut line = serde_json::to_vec(&resp).unwrap();
+                            line.push(b'\n');
+                            if stream.write_all(&line).await.is_err() {
+                                return;
+                            }
+                        }
+                        let _ = stream.flush().await;
+                    }
+                });
+            }
+        });
+
+        let endpoint: RpcEndpoint = format!("ipc://{}", sock_path.display()).parse().unwrap();
+        let transport = WebSocketBlockTransport::default();
+        let outcome = transport
+            .gap_backfill(
+                &endpoint,
+                test_node_id(),
+                identity(),
+                "2026-01-01T00:00:00Z".parse().unwrap(),
+                10,
+                13,
+                BackfillBounds::default(),
+                BackfillTrigger::Reconnect,
+            )
+            .await;
+        server.abort();
+
+        assert_eq!(outcome.summaries.len(), 4);
+        assert!(outcome.gaps.is_empty());
+        assert_eq!(outcome.remainder, None);
+        assert_eq!(accept_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn collect_node_summaries_into_reuses_subscription_ipc_connection() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixListener;
+
+        let dir = tempdir().unwrap();
+        let sock_path = dir.path().join("sub.ipc");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let accept_count = Arc::new(AtomicUsize::new(0));
+        let accept_count_server = Arc::clone(&accept_count);
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                accept_count_server.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    while let Ok(n) = stream.read(&mut chunk).await {
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        let mut offset = 0;
+                        let mut de = serde_json::Deserializer::from_slice(&buf)
+                            .into_iter::<serde_json::Value>();
+                        let mut responses = Vec::new();
+                        while let Some(item) = de.next() {
+                            match item {
+                                Ok(req) => {
+                                    offset = de.byte_offset();
+                                    let id =
+                                        req.get("id").cloned().unwrap_or(serde_json::Value::Null);
+                                    let method = req
+                                        .get("method")
+                                        .and_then(serde_json::Value::as_str)
+                                        .unwrap_or("");
+                                    match method {
+                                        "eth_subscribe" => {
+                                            responses.push(serde_json::json!({
+                                                "jsonrpc": "2.0",
+                                                "id": id,
+                                                "result": "0x1"
+                                            }));
+                                            for height in 20..=22 {
+                                                let block = ipc_block_json(height);
+                                                responses.push(serde_json::json!({
+                                                    "jsonrpc": "2.0",
+                                                    "method": "eth_subscription",
+                                                    "params": {
+                                                        "subscription": "0x1",
+                                                        "result": {
+                                                            "number": block["number"],
+                                                            "hash": block["hash"],
+                                                            "parentHash": block["parentHash"],
+                                                            "timestamp": block["timestamp"],
+                                                            "miner": block["miner"]
+                                                        }
+                                                    }
+                                                }));
+                                            }
+                                        }
+                                        "eth_getBlockByHash" => {
+                                            let hash = req
+                                                .get("params")
+                                                .and_then(serde_json::Value::as_array)
+                                                .and_then(|params| params.first())
+                                                .and_then(serde_json::Value::as_str)
+                                                .unwrap_or("");
+                                            let height = (20..=22)
+                                                .find(|h| format!("0x{:064x}", h) == hash)
+                                                .unwrap();
+                                            responses.push(serde_json::json!({
+                                                "jsonrpc": "2.0",
+                                                "id": id,
+                                                "result": ipc_block_json(height)
+                                            }));
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                Err(err) if err.is_eof() => break,
+                                Err(_) => return,
+                            }
+                        }
+                        if offset > 0 {
+                            buf.drain(..offset);
+                        }
+                        for resp in responses {
+                            let mut line = serde_json::to_vec(&resp).unwrap();
+                            line.push(b'\n');
+                            if stream.write_all(&line).await.is_err() {
+                                return;
+                            }
+                        }
+                        let _ = stream.flush().await;
+                    }
+                });
+            }
+        });
+
+        let endpoint: RpcEndpoint = format!("ipc://{}", sock_path.display()).parse().unwrap();
+        let transport = WebSocketBlockTransport {
+            receive_timeout: Duration::from_millis(250),
+            ..WebSocketBlockTransport::default()
+        };
+        let mut sub = HeadSubscription::new(test_node_id(), 8);
+        let summaries = transport
+            .collect_node_summaries_into(
+                &endpoint,
+                &mut sub,
+                identity(),
+                "2026-01-01T00:00:00Z".parse().unwrap(),
+            )
+            .await
+            .unwrap();
+        server.abort();
+
+        assert_eq!(summaries.len(), 3);
+        assert_eq!(accept_count.load(Ordering::SeqCst), 1);
     }
 }

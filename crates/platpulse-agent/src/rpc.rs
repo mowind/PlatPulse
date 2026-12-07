@@ -30,19 +30,21 @@ use tokio::time::timeout;
 use crate::block::{PlatonBlock, PlatonHead};
 use crate::collector::{ProbeValue, RpcAdapter, RpcCollectError, RpcSnapshot};
 
-/// Contract limits for every field the probe accepts from the Node.
-pub const MAX_CLIENT_VERSION_CHARS: usize = 256;
-pub const MAX_NAMESPACE_CHARS: usize = 64;
+/// Contract limits for every field the probe accepts from the Node (UTF-8 byte
+/// bounds matching `platpulse_core::protocol` and `envelope.rs`).
+pub const MAX_CLIENT_VERSION_BYTES: usize = 256;
+pub const MAX_NAMESPACE_BYTES: usize = 64;
 pub const MAX_NAMESPACES: usize = 64;
 pub const MAX_METHODS: usize = 512;
-pub const MAX_METHOD_CHARS: usize = 128;
-pub const MAX_ENODE_CHARS: usize = 512;
-pub const MAX_PEERS: usize = 1024;
-pub const MAX_PEER_ID_CHARS: usize = 128;
-pub const MAX_PEER_NAME_CHARS: usize = 256;
-pub const MAX_PEER_CAPABILITIES: usize = 64;
-pub const MAX_PEER_CAPABILITY_CHARS: usize = 128;
-pub const MAX_REMOTE_ADDRESS_CHARS: usize = 64;
+pub const MAX_METHOD_BYTES: usize = 128;
+pub const MAX_ENODE_BYTES: usize = 512;
+pub const MAX_ADDRESS_HRP_BYTES: usize = 16;
+pub const MAX_PEERS: usize = platpulse_core::protocol::MAX_PEERS;
+pub const MAX_PEER_ID_BYTES: usize = platpulse_core::protocol::MAX_PEER_ID_BYTES;
+pub const MAX_PEER_NAME_BYTES: usize = platpulse_core::protocol::MAX_PEER_CLIENT_NAME_BYTES;
+pub const MAX_PEER_CAPABILITIES: usize = platpulse_core::protocol::MAX_PEER_CAPABILITIES;
+pub const MAX_PEER_CAPABILITY_BYTES: usize = platpulse_core::protocol::MAX_PEER_CAPABILITY_BYTES;
+pub const MAX_REMOTE_ADDRESS_BYTES: usize = 64;
 /// Maximum accepted probe response size (serialized value length). The raw
 /// response is checked before nested JSON/DTO parsing so a broken Node cannot
 /// create unbounded peer or validator allocations.
@@ -230,12 +232,8 @@ async fn call(
 
 fn record_method(methods: &mut Vec<String>, method: &'static str) {
     if methods.len() < MAX_METHODS {
-        methods.push(method.to_owned());
+        methods.push(crate::truncate_utf8_bytes(method, MAX_METHOD_BYTES).to_owned());
     }
-}
-
-fn truncate_chars(value: String, max_chars: usize) -> String {
-    value.chars().take(max_chars).collect()
 }
 
 /// Parse a JSON-RPC hex quantity string value (`"0x1a"`).
@@ -268,7 +266,7 @@ fn parse_u64_value(value: &Value) -> Option<u64> {
 fn parse_rpc_modules(modules: serde_json::Map<String, Value>) -> Vec<String> {
     let mut namespaces: Vec<String> = modules
         .keys()
-        .map(|key| truncate_chars(key.clone(), MAX_NAMESPACE_CHARS))
+        .map(|key| crate::truncate_utf8_bytes(key, MAX_NAMESPACE_BYTES).to_owned())
         .collect();
     namespaces.sort();
     namespaces.dedup();
@@ -302,7 +300,7 @@ fn node_info_address_hrp(node_info: &Value) -> Option<String> {
         .get("config")?
         .get("addressHRP")?
         .as_str()
-        .map(|value| truncate_chars(value.to_owned(), 16))
+        .map(|value| crate::truncate_utf8_bytes(value, MAX_ADDRESS_HRP_BYTES).to_owned())
 }
 
 /// 20-byte fingerprint of the P2P Node key, derived as keccak256(pubkey)[12..]
@@ -361,6 +359,23 @@ fn parse_syncing(value: Value) -> Result<SyncCurrent, String> {
         .or_else(|| object.get("syncedStorage"))
         .and_then(parse_u64_value)
         .ok_or_else(|| "knownStates/syncedStorage missing".to_owned())?;
+    if current_block > platpulse_core::protocol::MAX_BLOCK_HEIGHT {
+        return Err("currentBlock exceeded contract block height bound".to_owned());
+    }
+    if highest_block > platpulse_core::protocol::MAX_BLOCK_HEIGHT {
+        return Err("highestBlock exceeded contract block height bound".to_owned());
+    }
+    if current_block > highest_block {
+        return Err(format!(
+            "currentBlock ({current_block}) exceeded highestBlock ({highest_block})"
+        ));
+    }
+    if pulled_states > i64::MAX as u64 {
+        return Err("pulledStates exceeded signed 64-bit contract range".to_owned());
+    }
+    if known_states > i64::MAX as u64 {
+        return Err("knownStates exceeded signed 64-bit contract range".to_owned());
+    }
     Ok(SyncCurrent {
         syncing: true,
         current_block,
@@ -436,6 +451,21 @@ fn parse_consensus_status(value: Value) -> Result<ConsensusCurrent, String> {
         .highest_commit_block
         .and_then(|block| block.number)
         .ok_or_else(|| "highestCommitBlock missing".to_owned())?;
+    if epoch > i64::MAX as u64 {
+        return Err("view.epoch exceeded signed 64-bit contract range".to_owned());
+    }
+    if view_number > i64::MAX as u64 {
+        return Err("view.viewNumber exceeded signed 64-bit contract range".to_owned());
+    }
+    for (name, height) in [
+        ("highestQCBlock", highest_qc_block),
+        ("highestLockBlock", highest_lock_block),
+        ("highestCommitBlock", highest_commit_block),
+    ] {
+        if height > platpulse_core::protocol::MAX_BLOCK_HEIGHT {
+            return Err(format!("{name} exceeded contract block height bound"));
+        }
+    }
     Ok(ConsensusCurrent {
         epoch,
         view_number,
@@ -467,9 +497,9 @@ pub fn parse_admin_peers(value: Value) -> Result<Vec<AdminPeer>, String> {
             .get("id")
             .and_then(Value::as_str)
             .ok_or_else(|| "admin_peers peer id is missing or not a string".to_owned())?;
-        if id.is_empty() || id.chars().count() > MAX_PEER_ID_CHARS {
+        if id.is_empty() || id.len() > MAX_PEER_ID_BYTES {
             return Err(format!(
-                "admin_peers Peer ID exceeded the {MAX_PEER_ID_CHARS}-character bound"
+                "admin_peers Peer ID exceeded the {MAX_PEER_ID_BYTES}-byte bound"
             ));
         }
         if !peer_ids.insert(id) {
@@ -490,14 +520,21 @@ pub fn parse_admin_peers(value: Value) -> Result<Vec<AdminPeer>, String> {
                 let value = value
                     .as_str()
                     .ok_or_else(|| "admin_peers remoteAddress is not a string".to_owned())?;
-                if value.chars().count() > MAX_REMOTE_ADDRESS_CHARS {
+                if value.len() > MAX_REMOTE_ADDRESS_BYTES {
                     return Err(format!(
-                        "admin_peers remoteAddress exceeded the {MAX_REMOTE_ADDRESS_CHARS}-character bound"
+                        "admin_peers remoteAddress exceeded the {MAX_REMOTE_ADDRESS_BYTES}-byte bound"
                     ));
                 }
-                Some(parse_literal_remote_ip(value).ok_or_else(|| {
+                let parsed = parse_literal_remote_ip(value).ok_or_else(|| {
                     "admin_peers remoteAddress is not a literal IP address".to_owned()
-                })?)
+                })?;
+                if parsed.len() > platpulse_core::protocol::MAX_PEER_REMOTE_IP_BYTES {
+                    return Err(format!(
+                        "admin_peers remoteAddress exceeded the {}-byte IP bound",
+                        platpulse_core::protocol::MAX_PEER_REMOTE_IP_BYTES
+                    ));
+                }
+                Some(parsed)
             }
         };
         let client_name = match peer.get("name") {
@@ -509,12 +546,7 @@ pub fn parse_admin_peers(value: Value) -> Result<Vec<AdminPeer>, String> {
                 if value.is_empty() {
                     return Err("admin_peers name must not be empty".to_owned());
                 }
-                if value.chars().count() > MAX_PEER_NAME_CHARS {
-                    return Err(format!(
-                        "admin_peers name exceeded the {MAX_PEER_NAME_CHARS}-character bound"
-                    ));
-                }
-                Some(value.to_owned())
+                Some(crate::truncate_utf8_bytes(value, MAX_PEER_NAME_BYTES).to_owned())
             }
         };
         let caps = parse_peer_caps(peer.get("caps"))?;
@@ -574,11 +606,7 @@ fn parse_peer_caps(value: Option<&Value>) -> Result<Vec<String>, String> {
         if cap.is_empty() {
             return Err("admin_peers capability must not be empty".to_owned());
         }
-        if cap.chars().count() > MAX_PEER_CAPABILITY_CHARS {
-            return Err(format!(
-                "admin_peers capability exceeded the {MAX_PEER_CAPABILITY_CHARS}-character bound"
-            ));
-        }
+        let cap = crate::truncate_utf8_bytes(cap, MAX_PEER_CAPABILITY_BYTES);
         if !seen.insert(cap) {
             return Err("admin_peers repeated capability".to_owned());
         }
@@ -687,7 +715,7 @@ async fn probe_provider(
     let client_version = match call(provider, "web3_clientVersion", json!([])).await {
         Ok(Value::String(value)) if !value.is_empty() => {
             record_method(&mut methods, "web3_clientVersion");
-            truncate_chars(value, MAX_CLIENT_VERSION_CHARS)
+            crate::truncate_utf8_bytes(&value, MAX_CLIENT_VERSION_BYTES).to_owned()
         }
         Ok(_) => {
             return Err(RpcCollectError::Failed(
@@ -763,6 +791,11 @@ async fn probe_provider(
             )));
         }
     };
+    if chain_id > i64::MAX as u64 {
+        return Err(RpcCollectError::Failed(
+            "eth_chainId exceeded signed 64-bit contract range".to_owned(),
+        ));
+    }
 
     let node_info = match call(provider, "admin_nodeInfo", json!([])).await {
         Ok(value) => {
@@ -783,6 +816,11 @@ async fn probe_provider(
     let p2p_network_id = node_info_p2p_network_id(&node_info).map_err(|error| {
         RpcCollectError::Failed(format!("admin_nodeInfo is incomplete: {error}"))
     })?;
+    if p2p_network_id > i64::MAX as u64 {
+        return Err(RpcCollectError::Failed(
+            "admin_nodeInfo network id exceeded signed 64-bit contract range".to_owned(),
+        ));
+    }
     let node_key_fingerprint = node_info_key_fingerprint(&node_info).map_err(|error| {
         RpcCollectError::Failed(format!("admin_nodeInfo is incomplete: {error}"))
     })?;
@@ -790,24 +828,28 @@ async fn probe_provider(
     let enode = node_info
         .get("enode")
         .and_then(Value::as_str)
-        .map(|value| truncate_chars(value.to_owned(), MAX_ENODE_CHARS));
+        .map(|value| crate::truncate_utf8_bytes(value, MAX_ENODE_BYTES).to_owned());
 
     let sync = match call(provider, "eth_syncing", json!([])).await {
         Ok(Value::Bool(false)) => {
             record_method(&mut methods, "eth_syncing");
-            ProbeValue::Supported(SyncCurrent {
-                syncing: false,
-                current_block: head,
-                highest_block: head,
-                pulled_states: 0,
-                known_states: 0,
-            })
+            if head > platpulse_core::protocol::MAX_BLOCK_HEIGHT {
+                ProbeValue::Error("eth_blockNumber exceeded contract block height bound".to_owned())
+            } else {
+                ProbeValue::Supported(SyncCurrent {
+                    syncing: false,
+                    current_block: head,
+                    highest_block: head,
+                    pulled_states: 0,
+                    known_states: 0,
+                })
+            }
         }
         Ok(value @ Value::Object(_)) => {
             record_method(&mut methods, "eth_syncing");
             match parse_syncing(value) {
                 Ok(current) => ProbeValue::Supported(current),
-                Err(error) => ProbeValue::Error(format!("eth_syncing payload incomplete: {error}")),
+                Err(error) => ProbeValue::Error(format!("eth_syncing payload invalid: {error}")),
             }
         }
         Ok(_) => ProbeValue::Error("eth_syncing returned an unusable payload".to_owned()),
@@ -1118,5 +1160,452 @@ mod tests {
         ));
         assert!(!is_method_missing_code(-32000, "boom"));
         assert!(!is_method_missing_code(-32001, "some other error"));
+    }
+
+    #[test]
+    fn admin_peers_bounds_multibyte_utf8_fields_to_wire_byte_limits() {
+        let long_cjk_name = "汉".repeat(90); // 90 chars, 270 UTF-8 bytes > 256
+        let long_cjk_cap = "能".repeat(50); // 50 chars, 150 UTF-8 bytes > 128
+        let peers = parse_admin_peers(json!([{
+            "id": "peer-utf8",
+            "name": long_cjk_name,
+            "network": {
+                "remoteAddress": "127.0.0.1:16789",
+                "inbound": true,
+                "trusted": false,
+                "static": false,
+                "consensus": true
+            },
+            "caps": [long_cjk_cap]
+        }]))
+        .unwrap();
+        assert_eq!(peers.len(), 1);
+        let client_name = peers[0].client_name.as_ref().unwrap();
+        assert!(!client_name.is_empty());
+        assert!(
+            client_name.len() <= platpulse_core::protocol::MAX_PEER_CLIENT_NAME_BYTES,
+            "client_name byte length {} exceeded {}",
+            client_name.len(),
+            platpulse_core::protocol::MAX_PEER_CLIENT_NAME_BYTES
+        );
+        assert!(
+            peers[0].caps[0].len() <= platpulse_core::protocol::MAX_PEER_CAPABILITY_BYTES,
+            "cap byte length {} exceeded {}",
+            peers[0].caps[0].len(),
+            platpulse_core::protocol::MAX_PEER_CAPABILITY_BYTES
+        );
+
+        let mut report: platpulse_core::AgentReport = serde_json::from_slice(include_bytes!(
+            "../../platpulse-core/tests/fixtures/report_v1_minimal.json"
+        ))
+        .unwrap();
+        report.nodes[0].chain.peers = Some(platpulse_core::component::ComponentObservation {
+            status: platpulse_core::component::ComponentStatus::Ok,
+            attempted_at: Some(report.generated_at),
+            latest_observed_at: Some(report.generated_at),
+            received_at: None,
+            state_revision: 1,
+            value_revision: 1,
+            latest: Some(platpulse_core::observation::PeerSnapshot { peers }),
+            error: None,
+        });
+        assert_eq!(report.validate(), Ok(()));
+
+        // Peer ID and remoteAddress must still reject by UTF-8 byte length.
+        let multibyte_id = "点".repeat(50); // 50 chars <= 128 chars, 150 bytes > 128 bytes
+        assert!(
+            parse_admin_peers(json!([{
+                "id": multibyte_id,
+                "network": {"inbound": false, "trusted": false, "static": false, "consensus": false}
+            }]))
+            .is_err()
+        );
+        let multibyte_remote = "网".repeat(30); // 30 chars <= 64 chars, 90 bytes > 64 bytes
+        assert!(
+            parse_admin_peers(json!([{
+                "id": "peer-b",
+                "network": {
+                    "remoteAddress": multibyte_remote,
+                    "inbound": false,
+                    "trusted": false,
+                    "static": false,
+                    "consensus": false
+                }
+            }]))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn parse_syncing_and_consensus_reject_out_of_contract_bounds() {
+        assert!(
+            parse_syncing(json!({
+                "currentBlock": "0x200",
+                "highestBlock": "0x100",
+                "pulledStates": 0,
+                "knownStates": 0
+            }))
+            .is_err()
+        );
+        let over_height = format!("0x{:x}", platpulse_core::protocol::MAX_BLOCK_HEIGHT + 1);
+        assert!(
+            parse_syncing(json!({
+                "currentBlock": "0x1",
+                "highestBlock": over_height,
+                "pulledStates": 0,
+                "knownStates": 0
+            }))
+            .is_err()
+        );
+        assert!(
+            parse_syncing(json!({
+                "currentBlock": "0x1",
+                "highestBlock": "0x2",
+                "pulledStates": u64::MAX,
+                "knownStates": 0
+            }))
+            .is_err()
+        );
+        assert!(
+            parse_consensus_status(json!({
+                "validator": true,
+                "state": {
+                    "view": {"epoch": u64::MAX, "viewNumber": 1},
+                    "highestQCBlock": {"hash": "0xaa", "number": 100},
+                    "highestLockBlock": {"hash": "0xbb", "number": 99},
+                    "highestCommitBlock": {"hash": "0xcc", "number": 98}
+                }
+            }))
+            .is_err()
+        );
+        assert!(
+            parse_consensus_status(json!({
+                "validator": true,
+                "state": {
+                    "view": {"epoch": 1, "viewNumber": 1},
+                    "highestQCBlock": {"hash": "0xaa", "number": platpulse_core::protocol::MAX_BLOCK_HEIGHT + 1},
+                    "highestLockBlock": {"hash": "0xbb", "number": 99},
+                    "highestCommitBlock": {"hash": "0xcc", "number": 98}
+                }
+            }))
+            .is_err()
+        );
+    }
+
+    #[cfg(unix)]
+    fn collect_from_ipc_mock<F>(responder: F) -> Result<RpcSnapshot, RpcCollectError>
+    where
+        F: Fn(&str) -> Value + Send + 'static,
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("node.ipc");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let listener = {
+            let _guard = runtime.enter();
+            UnixListener::bind(&sock_path).unwrap()
+        };
+        let endpoint: RpcEndpoint = format!("ipc://{}", sock_path.display()).parse().unwrap();
+        runtime.block_on(async move {
+            let server_handle = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while let Ok(n) = stream.read(&mut chunk).await {
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    let mut offset = 0;
+                    let mut de = serde_json::Deserializer::from_slice(&buf).into_iter::<Value>();
+                    let mut responses = Vec::new();
+                    while let Some(item) = de.next() {
+                        match item {
+                            Ok(req) => {
+                                offset = de.byte_offset();
+                                let id = req.get("id").cloned().unwrap_or(Value::Null);
+                                let method =
+                                    req.get("method").and_then(Value::as_str).unwrap_or("");
+                                responses.push(json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": responder(method),
+                                }));
+                            }
+                            Err(err) if err.is_eof() => break,
+                            Err(_) => return,
+                        }
+                    }
+                    if offset > 0 {
+                        buf.drain(..offset);
+                    }
+                    for resp in responses {
+                        let mut line = serde_json::to_vec(&resp).unwrap();
+                        line.push(b'\n');
+                        if stream.write_all(&line).await.is_err() {
+                            return;
+                        }
+                    }
+                    let _ = stream.flush().await;
+                }
+            });
+
+            let collected = tokio::task::spawn_blocking(move || AlloyRpcAdapter.collect(&endpoint))
+                .await
+                .unwrap();
+            server_handle.abort();
+            collected
+        })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rpc_probe_isolates_sync_anomaly_and_truncates_multibyte_rpc_strings() {
+        let snapshot = collect_from_ipc_mock(|method| match method {
+            "eth_subscribe" => json!("0x1"),
+            "web3_clientVersion" => json!("版".repeat(100)),
+            "rpc_modules" => {
+                let ns1 = format!("{}a", "域".repeat(25));
+                let ns2 = format!("{}b", "域".repeat(25));
+                json!({ ns1: "1.0", ns2: "1.0", "eth": "1.0" })
+            }
+            "eth_blockNumber" => json!("0x10"),
+            "eth_getBlockByNumber" => json!({
+                "number": "0x0",
+                "hash": format!("0x{}", "a".repeat(64)),
+                "parentHash": format!("0x{}", "0".repeat(64)),
+                "timestamp": "0x1",
+                "transactions": []
+            }),
+            "eth_chainId" => json!("0x1"),
+            "admin_nodeInfo" => json!({
+                "enode": format!(
+                    "enode://{}@127.0.0.1:16789?meta={}",
+                    "ab".repeat(64),
+                    "节".repeat(160)
+                ),
+                "protocols": {
+                    "platon": {
+                        "network": 210425,
+                        "config": { "addressHRP": "链".repeat(8) }
+                    }
+                }
+            }),
+            "eth_syncing" => json!({
+                "currentBlock": "0x200",
+                "highestBlock": "0x100",
+                "pulledStates": 1,
+                "knownStates": 2
+            }),
+            "debug_consensusStatus" => json!({
+                "validator": true,
+                "state": {
+                    "view": {"epoch": 1, "viewNumber": 2},
+                    "highestQCBlock": {"hash": "0xaa", "number": 10},
+                    "highestLockBlock": {"hash": "0xbb", "number": 9},
+                    "highestCommitBlock": {"hash": "0xcc", "number": 8}
+                }
+            }),
+            "admin_peers" => json!([{
+                "id": "peer-1",
+                "name": "汉".repeat(90),
+                "network": {
+                    "remoteAddress": "127.0.0.1:16789",
+                    "inbound": false,
+                    "trusted": false,
+                    "static": false,
+                    "consensus": true
+                },
+                "caps": ["能".repeat(50)]
+            }]),
+            _ => Value::Null,
+        })
+        .unwrap();
+
+        assert!(snapshot.client_version.len() <= MAX_CLIENT_VERSION_BYTES);
+        assert!(
+            snapshot
+                .namespaces
+                .iter()
+                .all(|ns| ns.len() <= MAX_NAMESPACE_BYTES)
+        );
+        // Distinct keys sharing the same truncated prefix must be deduplicated.
+        assert_eq!(snapshot.namespaces.len(), 2);
+        assert!(snapshot.enode.as_ref().unwrap().len() <= MAX_ENODE_BYTES);
+        assert!(
+            snapshot
+                .network_identity
+                .address_hrp
+                .as_ref()
+                .unwrap()
+                .len()
+                <= 16
+        );
+        assert!(matches!(snapshot.sync, ProbeValue::Error(_)));
+        assert!(matches!(snapshot.consensus, ProbeValue::Supported(_)));
+        assert!(matches!(snapshot.peers, ProbeValue::Supported(_)));
+
+        // Assemble a full AgentReport and verify it passes contract validation.
+        let mut report: platpulse_core::AgentReport = serde_json::from_slice(include_bytes!(
+            "../../platpulse-core/tests/fixtures/report_v1_minimal.json"
+        ))
+        .unwrap();
+        let ts = report.generated_at;
+        report.nodes[0].chain.rpc = platpulse_core::component::ComponentObservation {
+            status: platpulse_core::component::ComponentStatus::Ok,
+            attempted_at: Some(ts),
+            latest_observed_at: Some(ts),
+            received_at: None,
+            state_revision: 1,
+            value_revision: 1,
+            latest: Some(platpulse_core::observation::RpcCurrent {
+                client_version: snapshot.client_version,
+                namespaces: snapshot.namespaces,
+                methods: snapshot.methods,
+            }),
+            error: None,
+        };
+        report.nodes[0].chain.network_identity = platpulse_core::component::ComponentObservation {
+            status: platpulse_core::component::ComponentStatus::Ok,
+            attempted_at: Some(ts),
+            latest_observed_at: Some(ts),
+            received_at: None,
+            state_revision: 1,
+            value_revision: 1,
+            latest: Some(snapshot.network_identity),
+            error: None,
+        };
+        report.nodes[0].chain.static_metadata = platpulse_core::component::ComponentObservation {
+            status: platpulse_core::component::ComponentStatus::Ok,
+            attempted_at: Some(ts),
+            latest_observed_at: Some(ts),
+            received_at: None,
+            state_revision: 1,
+            value_revision: 1,
+            latest: Some(platpulse_core::observation::NodeStaticMetadata {
+                node_key_fingerprint: snapshot.node_key_fingerprint,
+                enode: snapshot.enode,
+            }),
+            error: None,
+        };
+        let ProbeValue::Error(sync_err) = snapshot.sync else {
+            unreachable!()
+        };
+        report.nodes[0].chain.sync = platpulse_core::component::ComponentObservation {
+            status: platpulse_core::component::ComponentStatus::Error,
+            attempted_at: Some(ts),
+            latest_observed_at: None,
+            received_at: None,
+            state_revision: 1,
+            value_revision: 0,
+            latest: None,
+            error: Some(platpulse_core::component::BoundedError {
+                code: "rpc_method_failed".to_owned(),
+                message: sync_err,
+            }),
+        };
+        let ProbeValue::Supported(consensus) = snapshot.consensus else {
+            unreachable!()
+        };
+        report.nodes[0].chain.consensus = platpulse_core::component::ComponentObservation {
+            status: platpulse_core::component::ComponentStatus::Ok,
+            attempted_at: Some(ts),
+            latest_observed_at: Some(ts),
+            received_at: None,
+            state_revision: 1,
+            value_revision: 1,
+            latest: Some(consensus),
+            error: None,
+        };
+        let ProbeValue::Supported(peers) = snapshot.peers else {
+            unreachable!()
+        };
+        report.nodes[0].chain.peers = Some(platpulse_core::component::ComponentObservation {
+            status: platpulse_core::component::ComponentStatus::Ok,
+            attempted_at: Some(ts),
+            latest_observed_at: Some(ts),
+            received_at: None,
+            state_revision: 1,
+            value_revision: 1,
+            latest: Some(peers),
+            error: None,
+        });
+        assert_eq!(report.validate(), Ok(()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rpc_probe_bounds_sync_false_head_and_network_identity_ranges() {
+        let over_height = format!("0x{:x}", platpulse_core::protocol::MAX_BLOCK_HEIGHT + 1);
+        let over_i64 = format!("0x{:x}", i64::MAX as u64 + 1);
+
+        let sync_bounded = collect_from_ipc_mock(move |method| match method {
+            "eth_subscribe" => json!("0x1"),
+            "web3_clientVersion" => json!("PlatON/v1.5.1"),
+            "rpc_modules" => json!({"eth": "1.0"}),
+            "eth_blockNumber" => json!(over_height),
+            "eth_getBlockByNumber" => json!({
+                "number": "0x0",
+                "hash": format!("0x{}", "a".repeat(64)),
+                "parentHash": format!("0x{}", "0".repeat(64)),
+                "timestamp": "0x1",
+                "transactions": []
+            }),
+            "eth_chainId" => json!("0x1"),
+            "admin_nodeInfo" => json!({
+                "enode": format!("enode://{}@127.0.0.1:16789", "ab".repeat(64)),
+                "protocols": { "platon": { "network": 210425 } }
+            }),
+            "eth_syncing" => json!(false),
+            "debug_consensusStatus" => json!({}),
+            "admin_peers" => json!([]),
+            _ => Value::Null,
+        })
+        .unwrap();
+        assert!(matches!(sync_bounded.sync, ProbeValue::Error(_)));
+
+        let bad_chain_id = collect_from_ipc_mock(move |method| match method {
+            "eth_subscribe" => json!("0x1"),
+            "web3_clientVersion" => json!("PlatON/v1.5.1"),
+            "rpc_modules" => json!({"eth": "1.0"}),
+            "eth_blockNumber" => json!("0x10"),
+            "eth_getBlockByNumber" => json!({
+                "number": "0x0",
+                "hash": format!("0x{}", "a".repeat(64)),
+                "parentHash": format!("0x{}", "0".repeat(64)),
+                "timestamp": "0x1",
+                "transactions": []
+            }),
+            "eth_chainId" => json!(over_i64),
+            _ => Value::Null,
+        });
+        assert!(bad_chain_id.is_err());
+
+        let bad_p2p_network = collect_from_ipc_mock(|method| match method {
+            "eth_subscribe" => json!("0x1"),
+            "web3_clientVersion" => json!("PlatON/v1.5.1"),
+            "rpc_modules" => json!({"eth": "1.0"}),
+            "eth_blockNumber" => json!("0x10"),
+            "eth_getBlockByNumber" => json!({
+                "number": "0x0",
+                "hash": format!("0x{}", "a".repeat(64)),
+                "parentHash": format!("0x{}", "0".repeat(64)),
+                "timestamp": "0x1",
+                "transactions": []
+            }),
+            "eth_chainId" => json!("0x1"),
+            "admin_nodeInfo" => json!({
+                "enode": format!("enode://{}@127.0.0.1:16789", "ab".repeat(64)),
+                "protocols": { "platon": { "network": u64::MAX } }
+            }),
+            _ => Value::Null,
+        });
+        assert!(bad_p2p_network.is_err());
     }
 }

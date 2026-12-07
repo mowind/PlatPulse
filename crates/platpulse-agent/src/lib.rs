@@ -54,6 +54,19 @@ pub fn startup_version_line() -> String {
     format!("{BINARY_NAME} {VERSION}")
 }
 
+/// Truncate `value` at the largest UTF-8 character boundary whose byte length
+/// does not exceed `max_bytes`.
+pub(crate) fn truncate_utf8_bytes(value: &str, max_bytes: usize) -> &str {
+    if value.len() <= max_bytes {
+        return value;
+    }
+    let mut end = max_bytes;
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    &value[..end]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
