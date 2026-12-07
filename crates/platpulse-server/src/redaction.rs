@@ -152,7 +152,17 @@ fn redact_auth_scheme_tokens(input: &str) -> String {
         while token_end < bytes.len()
             && !matches!(
                 bytes[token_end],
-                b' ' | b'\t' | b'\n' | b'\r' | b',' | b'"' | b'}' | b'&'
+                b' ' | b'\t'
+                    | b'\n'
+                    | b'\r'
+                    | b','
+                    | b'"'
+                    | b'\''
+                    | b'}'
+                    | b'&'
+                    | b';'
+                    | b']'
+                    | b')'
             )
         {
             token_end += 1;
@@ -436,6 +446,10 @@ mod tests {
         let prose = redact_sensitive("reason: Basic config");
         assert_eq!(prose, "reason: Basic config");
         assert!(!redacted.contains("dXNlcjpw"), "{redacted}");
+
+        let single_quoted = redact_sensitive("Authorization: 'Basic dXNlcjpwYXNz' 'Bearer tok'");
+        assert!(!single_quoted.contains("dXNlcjpwYXNz"), "{single_quoted}");
+        assert!(!single_quoted.contains("tok"), "{single_quoted}");
     }
 
     #[test]

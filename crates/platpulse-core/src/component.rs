@@ -271,29 +271,25 @@ pub(crate) fn validate_component<T>(
         crate::time::check_timestamp("component.latest_observed_at", at)?;
     }
     if let Some(error) = &obs.error {
-        if !error.code.chars().all(|character| {
-            character.is_ascii_lowercase() || character.is_ascii_digit() || character == '_'
-        }) {
-            return Err(WireError::FieldTooLong {
+        crate::protocol::check_len(
+            "error.code",
+            &error.code,
+            crate::protocol::MAX_ERROR_CODE_BYTES,
+        )?;
+        if error.code.is_empty()
+            || !error.code.chars().all(|character| {
+                character.is_ascii_lowercase() || character.is_ascii_digit() || character == '_'
+            })
+        {
+            return Err(WireError::ValueOutOfRange {
                 field: "error.code",
-                len: error.code.len(),
-                max: crate::protocol::MAX_ERROR_CODE_BYTES,
             });
         }
-        if error.code.len() > crate::protocol::MAX_ERROR_CODE_BYTES {
-            return Err(WireError::FieldTooLong {
-                field: "error.code",
-                len: error.code.len(),
-                max: crate::protocol::MAX_ERROR_CODE_BYTES,
-            });
-        }
-        if error.message.len() > crate::protocol::MAX_ERROR_MESSAGE_BYTES {
-            return Err(WireError::FieldTooLong {
-                field: "error.message",
-                len: error.message.len(),
-                max: crate::protocol::MAX_ERROR_MESSAGE_BYTES,
-            });
-        }
+        crate::protocol::check_len(
+            "error.message",
+            &error.message,
+            crate::protocol::MAX_ERROR_MESSAGE_BYTES,
+        )?;
     }
     Ok(())
 }
@@ -463,6 +459,27 @@ mod tests {
         assert_eq!(
             validate_component("x", &obs),
             Err(WireError::ComponentCarriesReceivedAt { component: "x" })
+        );
+    }
+
+    #[test]
+    fn error_code_must_be_non_empty_ascii_snake_case() {
+        let mut empty = failed();
+        empty.error.as_mut().unwrap().code = String::new();
+        assert_eq!(
+            validate_component("x", &empty),
+            Err(WireError::ValueOutOfRange {
+                field: "error.code"
+            })
+        );
+
+        let mut invalid_chars = failed();
+        invalid_chars.error.as_mut().unwrap().code = "Bad-Code".into();
+        assert_eq!(
+            validate_component("x", &invalid_chars),
+            Err(WireError::ValueOutOfRange {
+                field: "error.code"
+            })
         );
     }
 }

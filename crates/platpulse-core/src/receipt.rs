@@ -15,6 +15,8 @@
 //! committed in one transaction. Retrying the same `report_id` always
 //! returns the first receipt.
 
+use std::collections::HashSet;
+
 use serde::{Deserialize, Serialize};
 
 use crate::component::ComponentKey;
@@ -404,101 +406,23 @@ impl ReportReceipt {
     /// accepted samples never carry rejections, rejected samples always do,
     /// and the top-level disposition must match the entries.
     pub fn validate(&self) -> Result<(), WireError> {
-        for rejection in &self.rejections {
-            check_retryable(rejection)?;
-        }
-        for node in &self.nodes {
-            for rejection in &node.rejections {
-                check_retryable(rejection)?;
-            }
-            if node.current == NodeCurrentDisposition::Rejected && node.rejections.is_empty() {
-                return Err(WireError::NodeRejectedWithoutRejection);
-            }
-            if node.current == NodeCurrentDisposition::Accepted && !node.rejections.is_empty() {
-                return Err(WireError::NodeAcceptedWithRejections);
-            }
-            if node.current == NodeCurrentDisposition::Rejected
-                && !node.accepted_component_revisions.is_empty()
-            {
-                return Err(WireError::NodeRejectedWithAcceptedRevisions);
-            }
-            if node.current == NodeCurrentDisposition::Rejected
-                && node.rejections.iter().any(|rejection| rejection.retryable)
-            {
-                return Err(WireError::NodeRejectedWithRetryableRejection);
-            }
-        }
-        for sample in &self.samples {
-            if let Some(rejection) = &sample.rejection {
-                check_retryable(rejection)?;
-            }
-            match sample.disposition {
-                SampleDispositionKind::Accepted => {
-                    if sample.rejection.is_some() {
-                        return Err(WireError::SampleAcceptedWithRejection);
-                    }
-                }
-                SampleDispositionKind::RetryableRejected
-                | SampleDispositionKind::TerminalRejected => {
-                    let rejection = sample
-                        .rejection
-                        .as_ref()
-                        .ok_or(WireError::SampleRejectedWithoutRejection)?;
-                    let expected_retryable =
-                        sample.disposition == SampleDispositionKind::RetryableRejected;
-                    if rejection.retryable != expected_retryable {
-                        return Err(WireError::SampleDispositionRetryableMismatch {
-                            disposition: sample.disposition,
-                            retryable: rejection.retryable,
-                        });
-                    }
-                }
-            }
-        }
+        validate_receipt_entries(
+            self.server_time,
+            &self.rejections,
+            &self.nodes,
+            &self.samples,
+        )?;
         match self.disposition {
             ReceiptDisposition::Accepted => {
                 require_appliable_inventory(self, ReceiptDisposition::Accepted)?;
-                if !self.rejections.is_empty() {
-                    return Err(WireError::ReceiptAcceptedWithRejections);
-                }
-                if self.nodes.iter().any(|n| {
-                    n.current == NodeCurrentDisposition::Rejected || !n.rejections.is_empty()
-                }) {
-                    return Err(WireError::ReceiptAcceptedWithRejectedNode);
-                }
-                if self
-                    .samples
-                    .iter()
-                    .any(|s| s.disposition != SampleDispositionKind::Accepted)
-                {
-                    return Err(WireError::ReceiptAcceptedWithRejectedSample);
-                }
+                validate_accepted_entries(&self.rejections, &self.nodes, &self.samples)?;
             }
             ReceiptDisposition::PartiallyAccepted => {
                 require_appliable_inventory(self, ReceiptDisposition::PartiallyAccepted)?;
-                let nothing_rejected = self
-                    .samples
-                    .iter()
-                    .all(|s| s.disposition == SampleDispositionKind::Accepted)
-                    && self.nodes.iter().all(|n| {
-                        n.current == NodeCurrentDisposition::Accepted && n.rejections.is_empty()
-                    });
-                // A compact replay no longer carries the entries that made it
-                // partial, so it cannot show the rejection it was issued for.
-                if nothing_rejected && !self.is_compact() {
-                    return Err(WireError::ReceiptPartialWithoutRejection);
-                }
+                validate_partial_entries(&self.nodes, &self.samples, self.is_compact())?;
             }
             ReceiptDisposition::Rejected => {
-                if self.rejections.is_empty() {
-                    return Err(WireError::ReceiptRejectedWithoutRejection);
-                }
-                if !self.nodes.is_empty() {
-                    return Err(WireError::ReceiptRejectedWithNodeEntries);
-                }
-                if !self.samples.is_empty() {
-                    return Err(WireError::ReceiptRejectedWithSampleEntries);
-                }
+                validate_rejected_entries(&self.rejections, &self.nodes, &self.samples)?;
                 if let Some(disposition) = self.inventory {
                     if disposition != InventoryDisposition::Rejected {
                         return Err(WireError::ReceiptRejectedWithAcceptedInventory);
@@ -521,101 +445,23 @@ impl ReportReceiptV2 {
     /// deterministically. Entry rules mirror v1; the Inventory outcome must bind
     /// the Server-assigned revision and canonical fingerprint.
     pub fn validate(&self) -> Result<(), WireError> {
-        for rejection in &self.rejections {
-            check_retryable(rejection)?;
-        }
-        for node in &self.nodes {
-            for rejection in &node.rejections {
-                check_retryable(rejection)?;
-            }
-            if node.current == NodeCurrentDisposition::Rejected && node.rejections.is_empty() {
-                return Err(WireError::NodeRejectedWithoutRejection);
-            }
-            if node.current == NodeCurrentDisposition::Accepted && !node.rejections.is_empty() {
-                return Err(WireError::NodeAcceptedWithRejections);
-            }
-            if node.current == NodeCurrentDisposition::Rejected
-                && !node.accepted_component_revisions.is_empty()
-            {
-                return Err(WireError::NodeRejectedWithAcceptedRevisions);
-            }
-            if node.current == NodeCurrentDisposition::Rejected
-                && node.rejections.iter().any(|rejection| rejection.retryable)
-            {
-                return Err(WireError::NodeRejectedWithRetryableRejection);
-            }
-        }
-        for sample in &self.samples {
-            if let Some(rejection) = &sample.rejection {
-                check_retryable(rejection)?;
-            }
-            match sample.disposition {
-                SampleDispositionKind::Accepted => {
-                    if sample.rejection.is_some() {
-                        return Err(WireError::SampleAcceptedWithRejection);
-                    }
-                }
-                SampleDispositionKind::RetryableRejected
-                | SampleDispositionKind::TerminalRejected => {
-                    let rejection = sample
-                        .rejection
-                        .as_ref()
-                        .ok_or(WireError::SampleRejectedWithoutRejection)?;
-                    let expected_retryable =
-                        sample.disposition == SampleDispositionKind::RetryableRejected;
-                    if rejection.retryable != expected_retryable {
-                        return Err(WireError::SampleDispositionRetryableMismatch {
-                            disposition: sample.disposition,
-                            retryable: rejection.retryable,
-                        });
-                    }
-                }
-            }
-        }
+        validate_receipt_entries(
+            self.server_time,
+            &self.rejections,
+            &self.nodes,
+            &self.samples,
+        )?;
         match self.disposition {
             ReceiptDisposition::Accepted => {
-                if !self.rejections.is_empty() {
-                    return Err(WireError::ReceiptAcceptedWithRejections);
-                }
-                if self.nodes.iter().any(|n| {
-                    n.current == NodeCurrentDisposition::Rejected || !n.rejections.is_empty()
-                }) {
-                    return Err(WireError::ReceiptAcceptedWithRejectedNode);
-                }
-                if self
-                    .samples
-                    .iter()
-                    .any(|s| s.disposition != SampleDispositionKind::Accepted)
-                {
-                    return Err(WireError::ReceiptAcceptedWithRejectedSample);
-                }
+                validate_accepted_entries(&self.rejections, &self.nodes, &self.samples)?;
                 self.validate_inventory_acceptance()?;
             }
             ReceiptDisposition::PartiallyAccepted => {
                 self.validate_inventory_acceptance()?;
-                let nothing_rejected = self
-                    .samples
-                    .iter()
-                    .all(|s| s.disposition == SampleDispositionKind::Accepted)
-                    && self.nodes.iter().all(|n| {
-                        n.current == NodeCurrentDisposition::Accepted && n.rejections.is_empty()
-                    });
-                // A compact replay no longer carries the entries that made it
-                // partial, so it cannot show the rejection it was issued for.
-                if nothing_rejected && !self.is_compact() {
-                    return Err(WireError::ReceiptPartialWithoutRejection);
-                }
+                validate_partial_entries(&self.nodes, &self.samples, self.is_compact())?;
             }
             ReceiptDisposition::Rejected => {
-                if self.rejections.is_empty() {
-                    return Err(WireError::ReceiptRejectedWithoutRejection);
-                }
-                if !self.nodes.is_empty() {
-                    return Err(WireError::ReceiptRejectedWithNodeEntries);
-                }
-                if !self.samples.is_empty() {
-                    return Err(WireError::ReceiptRejectedWithSampleEntries);
-                }
+                validate_rejected_entries(&self.rejections, &self.nodes, &self.samples)?;
                 if let Some(inventory) = &self.inventory {
                     if inventory.disposition != InventoryDisposition::Rejected
                         || inventory.acceptance.is_some()
@@ -656,6 +502,167 @@ impl ReportReceiptV2 {
         }
         Ok(())
     }
+}
+
+fn validate_receipt_entries(
+    server_time: Rfc3339,
+    rejections: &[Rejection],
+    nodes: &[NodeReceipt],
+    samples: &[SampleDisposition],
+) -> Result<(), WireError> {
+    crate::time::check_timestamp("server_time", server_time)?;
+    for rejection in rejections {
+        validate_rejection(rejection)?;
+    }
+    let mut seen_nodes = HashSet::with_capacity(nodes.len());
+    for node in nodes {
+        if !seen_nodes.insert(node.node_id) {
+            return Err(WireError::DuplicateReceiptNode {
+                node_id: node.node_id,
+            });
+        }
+        let mut seen_components = HashSet::with_capacity(node.accepted_component_revisions.len());
+        for component in &node.accepted_component_revisions {
+            if !seen_components.insert(component.component) {
+                return Err(WireError::DuplicateReceiptComponent {
+                    node_id: node.node_id,
+                    component: component.component,
+                });
+            }
+        }
+        for rejection in &node.rejections {
+            validate_rejection(rejection)?;
+        }
+        if node.current == NodeCurrentDisposition::Rejected && node.rejections.is_empty() {
+            return Err(WireError::NodeRejectedWithoutRejection);
+        }
+        if node.current == NodeCurrentDisposition::Accepted && !node.rejections.is_empty() {
+            return Err(WireError::NodeAcceptedWithRejections);
+        }
+        if node.current == NodeCurrentDisposition::Rejected
+            && !node.accepted_component_revisions.is_empty()
+        {
+            return Err(WireError::NodeRejectedWithAcceptedRevisions);
+        }
+        if node.current == NodeCurrentDisposition::Rejected
+            && node.rejections.iter().any(|rejection| rejection.retryable)
+        {
+            return Err(WireError::NodeRejectedWithRetryableRejection);
+        }
+    }
+    let mut seen_samples = HashSet::with_capacity(samples.len());
+    for sample in samples {
+        if let SampleRef::Gap {
+            from_height,
+            to_height,
+        } = sample.sample
+            && from_height > to_height
+        {
+            return Err(WireError::ValueOutOfRange {
+                field: "samples.gap",
+            });
+        }
+        if !seen_samples.insert((sample.node_id, sample.sample)) {
+            return Err(WireError::DuplicateReceiptSample {
+                node_id: sample.node_id,
+                sample: sample.sample,
+            });
+        }
+        if let Some(rejection) = &sample.rejection {
+            validate_rejection(rejection)?;
+        }
+        match sample.disposition {
+            SampleDispositionKind::Accepted => {
+                if sample.rejection.is_some() {
+                    return Err(WireError::SampleAcceptedWithRejection);
+                }
+            }
+            SampleDispositionKind::RetryableRejected | SampleDispositionKind::TerminalRejected => {
+                let rejection = sample
+                    .rejection
+                    .as_ref()
+                    .ok_or(WireError::SampleRejectedWithoutRejection)?;
+                let expected_retryable =
+                    sample.disposition == SampleDispositionKind::RetryableRejected;
+                if rejection.retryable != expected_retryable {
+                    return Err(WireError::SampleDispositionRetryableMismatch {
+                        disposition: sample.disposition,
+                        retryable: rejection.retryable,
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_accepted_entries(
+    rejections: &[Rejection],
+    nodes: &[NodeReceipt],
+    samples: &[SampleDisposition],
+) -> Result<(), WireError> {
+    if !rejections.is_empty() {
+        return Err(WireError::ReceiptAcceptedWithRejections);
+    }
+    if nodes
+        .iter()
+        .any(|n| n.current == NodeCurrentDisposition::Rejected || !n.rejections.is_empty())
+    {
+        return Err(WireError::ReceiptAcceptedWithRejectedNode);
+    }
+    if samples
+        .iter()
+        .any(|s| s.disposition != SampleDispositionKind::Accepted)
+    {
+        return Err(WireError::ReceiptAcceptedWithRejectedSample);
+    }
+    Ok(())
+}
+
+fn validate_partial_entries(
+    nodes: &[NodeReceipt],
+    samples: &[SampleDisposition],
+    is_compact: bool,
+) -> Result<(), WireError> {
+    let nothing_rejected = samples
+        .iter()
+        .all(|s| s.disposition == SampleDispositionKind::Accepted)
+        && nodes
+            .iter()
+            .all(|n| n.current == NodeCurrentDisposition::Accepted && n.rejections.is_empty());
+    // A compact replay no longer carries the entries that made it
+    // partial, so it cannot show the rejection it was issued for.
+    if nothing_rejected && !is_compact {
+        return Err(WireError::ReceiptPartialWithoutRejection);
+    }
+    Ok(())
+}
+
+fn validate_rejected_entries(
+    rejections: &[Rejection],
+    nodes: &[NodeReceipt],
+    samples: &[SampleDisposition],
+) -> Result<(), WireError> {
+    if rejections.is_empty() {
+        return Err(WireError::ReceiptRejectedWithoutRejection);
+    }
+    if !nodes.is_empty() {
+        return Err(WireError::ReceiptRejectedWithNodeEntries);
+    }
+    if !samples.is_empty() {
+        return Err(WireError::ReceiptRejectedWithSampleEntries);
+    }
+    Ok(())
+}
+
+fn validate_rejection(rejection: &Rejection) -> Result<(), WireError> {
+    check_retryable(rejection)?;
+    crate::protocol::check_len(
+        "rejection.reason",
+        &rejection.reason,
+        crate::protocol::MAX_DIAGNOSTIC_TEXT_BYTES,
+    )?;
+    Ok(())
 }
 
 fn check_retryable(rejection: &Rejection) -> Result<(), WireError> {
@@ -956,6 +963,130 @@ mod tests {
         assert_eq!(
             receipt.validate(),
             Err(WireError::SampleAcceptedWithRejection)
+        );
+    }
+
+    fn accepted_receipt_v2() -> ReportReceiptV2 {
+        serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/receipt_v2_accepted.json"
+        )))
+        .unwrap()
+    }
+
+    #[test]
+    fn receipt_rejects_out_of_range_server_time_long_reason_duplicates_and_reversed_gaps() {
+        use crate::protocol::MAX_DIAGNOSTIC_TEXT_BYTES;
+
+        // 1. Out-of-range server_time (v1 and v2)
+        let mut receipt = accepted_receipt();
+        receipt.server_time = "9999-12-31T23:59:59Z".parse().unwrap();
+        assert_eq!(
+            receipt.validate(),
+            Err(WireError::ValueOutOfRange {
+                field: "server_time"
+            })
+        );
+        let mut receipt_v2 = accepted_receipt_v2();
+        receipt_v2.server_time = "1969-12-31T23:59:59Z".parse().unwrap();
+        assert_eq!(
+            receipt_v2.validate(),
+            Err(WireError::ValueOutOfRange {
+                field: "server_time"
+            })
+        );
+
+        // 2. Oversized rejection.reason
+        let mut receipt = accepted_receipt();
+        receipt.disposition = ReceiptDisposition::Rejected;
+        receipt.inventory = None;
+        receipt.nodes.clear();
+        receipt.samples.clear();
+        receipt.rejections = vec![Rejection {
+            code: RejectionCode::InvalidEnvelope,
+            retryable: false,
+            reason: "x".repeat(MAX_DIAGNOSTIC_TEXT_BYTES + 1),
+        }];
+        assert_eq!(
+            receipt.validate(),
+            Err(WireError::FieldTooLong {
+                field: "rejection.reason",
+                len: MAX_DIAGNOSTIC_TEXT_BYTES + 1,
+                max: MAX_DIAGNOSTIC_TEXT_BYTES,
+            })
+        );
+
+        // 3. Duplicate sample (v1 and v2)
+        let mut receipt = accepted_receipt();
+        let dup_sample = receipt.samples[0].clone();
+        receipt.samples.push(dup_sample.clone());
+        assert_eq!(
+            receipt.validate(),
+            Err(WireError::DuplicateReceiptSample {
+                node_id: dup_sample.node_id,
+                sample: dup_sample.sample,
+            })
+        );
+
+        let mut receipt_v2 = accepted_receipt_v2();
+        let dup_v2 = SampleDisposition {
+            node_id: accepted_receipt().nodes[0].node_id,
+            sample: SampleRef::Gap {
+                from_height: 10,
+                to_height: 20,
+            },
+            disposition: SampleDispositionKind::Accepted,
+            rejection: None,
+        };
+        receipt_v2.samples = vec![dup_v2.clone(), dup_v2.clone()];
+        assert_eq!(
+            receipt_v2.validate(),
+            Err(WireError::DuplicateReceiptSample {
+                node_id: dup_v2.node_id,
+                sample: dup_v2.sample,
+            })
+        );
+
+        // 4. Duplicate node entry
+        let mut receipt = accepted_receipt();
+        let dup_node = receipt.nodes[0].clone();
+        receipt.nodes.push(dup_node.clone());
+        assert_eq!(
+            receipt.validate(),
+            Err(WireError::DuplicateReceiptNode {
+                node_id: dup_node.node_id,
+            })
+        );
+
+        // 5. Duplicate component revision within a node
+        let mut receipt = accepted_receipt();
+        let node_id = receipt.nodes[0].node_id;
+        let dup_comp = receipt.nodes[0].accepted_component_revisions[0];
+        receipt.nodes[0].accepted_component_revisions.push(dup_comp);
+        assert_eq!(
+            receipt.validate(),
+            Err(WireError::DuplicateReceiptComponent {
+                node_id,
+                component: dup_comp.component,
+            })
+        );
+
+        // 6. Reversed gap sample range
+        let mut receipt = accepted_receipt();
+        receipt.samples.push(SampleDisposition {
+            node_id: receipt.nodes[0].node_id,
+            sample: SampleRef::Gap {
+                from_height: 50,
+                to_height: 10,
+            },
+            disposition: SampleDispositionKind::Accepted,
+            rejection: None,
+        });
+        assert_eq!(
+            receipt.validate(),
+            Err(WireError::ValueOutOfRange {
+                field: "samples.gap"
+            })
         );
     }
 }

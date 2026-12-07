@@ -96,6 +96,22 @@ pub(crate) fn check_i64_range(
     Ok(())
 }
 
+/// Rejects a string whose UTF-8 byte length exceeds `max`.
+pub(crate) fn check_len(
+    field: &'static str,
+    value: &str,
+    max: usize,
+) -> Result<(), crate::error::WireError> {
+    if value.len() > max {
+        return Err(crate::error::WireError::FieldTooLong {
+            field,
+            len: value.len(),
+            max,
+        });
+    }
+    Ok(())
+}
+
 /// Rejects a block height above [`MAX_BLOCK_HEIGHT`].
 pub(crate) fn check_block_height(
     field: &'static str,

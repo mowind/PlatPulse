@@ -1,21 +1,8 @@
 //! Agent-side structured redaction for diagnostics.
 
 pub fn redact_sensitive(input: &str) -> String {
-    let mut value = redact_auth_scheme_tokens(input);
-    for key in [
-        "password",
-        "credential",
-        "token",
-        "secret",
-        "cookie",
-        "csrf",
-        "authorization",
-        "rpc_url",
-        "rpc_endpoint",
-        "key",
-    ] {
-        value = redact_key(&value, key);
-    }
+    let value = redact_auth_scheme_tokens(input);
+    let value = redact_key_values(&value);
     redact_url_userinfo(&value)
 }
 
@@ -59,7 +46,17 @@ fn redact_auth_scheme_tokens(input: &str) -> String {
         while token_end < bytes.len()
             && !matches!(
                 bytes[token_end],
-                b' ' | b'\t' | b'\n' | b'\r' | b',' | b'"' | b'}' | b'&'
+                b' ' | b'\t'
+                    | b'\n'
+                    | b'\r'
+                    | b','
+                    | b'"'
+                    | b'\''
+                    | b'}'
+                    | b'&'
+                    | b';'
+                    | b']'
+                    | b')'
             )
         {
             token_end += 1;
@@ -93,21 +90,17 @@ pub fn is_sensitive_field(name: &str) -> bool {
         .collect::<String>();
     matches!(
         normalized.as_str(),
-        "password"
-            | "credential"
-            | "token"
-            | "accesstoken"
-            | "authtoken"
-            | "secret"
-            | "cookie"
-            | "csrf"
-            | "authorization"
-            | "rpcurl"
-            | "rpcendpoint"
-            | "apikey"
-            | "privatekey"
-            | "key"
-    )
+        "cookie" | "setcookie" | "csrf" | "authorization" | "rpcurl" | "rpcendpoint" | "key"
+    ) || normalized.ends_with("token")
+        || normalized.ends_with("secret")
+        || normalized.ends_with("password")
+        || normalized.ends_with("passwd")
+        || normalized.ends_with("passphrase")
+        || normalized.ends_with("credential")
+        || normalized.ends_with("apikey")
+        || normalized.ends_with("privatekey")
+        || normalized.ends_with("secretkey")
+        || normalized.ends_with("signingkey")
 }
 
 /// Mask the userinfo of every URL (`wss://user:pass@host` -> `wss://[REDACTED]@host`):
@@ -119,7 +112,7 @@ fn redact_url_userinfo(input: &str) -> String {
     while let Some(relative) = input[search..].find("://") {
         let authority_start = search + relative + 3;
         let authority_end = input[authority_start..]
-            .find(['/', '?', '#', ' ', '\n', '\r', '\t', '"'])
+            .find(['/', '?', '#', ' ', '\n', '\r', '\t', '"', '\''])
             .map(|offset| authority_start + offset)
             .unwrap_or(input.len());
         if let Some(at) = input[authority_start..authority_end].rfind('@') {
@@ -133,45 +126,93 @@ fn redact_url_userinfo(input: &str) -> String {
     output
 }
 
-fn redact_key(input: &str, key: &str) -> String {
-    let lower = input.to_ascii_lowercase();
+fn is_word_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+fn redact_key_values(input: &str) -> String {
+    let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
     let mut cursor = 0;
-    while let Some(relative) = lower[cursor..].find(key) {
-        let start = cursor + relative;
-        out.push_str(&input[cursor..start]);
-        let mut end = start + key.len();
-        while end < input.len() && input.as_bytes()[end].is_ascii_whitespace() {
-            end += 1;
-        }
-        if end >= input.len() || !matches!(input.as_bytes()[end], b'=' | b':') {
-            out.push_str(&input[start..start + key.len()]);
-            cursor = start + key.len();
+    let mut index = 0;
+    while index < bytes.len() {
+        if !is_word_byte(bytes[index]) {
+            index += 1;
             continue;
         }
-        out.push_str(&input[start..=end]);
-        end += 1;
-        while end < input.len() && input.as_bytes()[end].is_ascii_whitespace() {
-            end += 1;
+        let start = index;
+        while index < bytes.len() && is_word_byte(bytes[index]) {
+            index += 1;
         }
-        let quoted = input.as_bytes().get(end) == Some(&b'"');
-        if quoted {
-            end += 1;
-            while end < input.len() && input.as_bytes()[end] != b'"' {
+        let key_end = index;
+        if !is_sensitive_field(&input[start..key_end]) {
+            continue;
+        }
+
+        let mut sep = key_end;
+        // Support JSON double-quoted keys (`"token": ...`) and single-quoted keys (`'token': ...`).
+        if start > 0
+            && matches!(bytes[start - 1], b'"' | b'\'')
+            && bytes.get(sep) == Some(&bytes[start - 1])
+        {
+            sep += 1;
+        }
+        while sep < bytes.len() && bytes[sep].is_ascii_whitespace() {
+            sep += 1;
+        }
+        if sep >= bytes.len() || !matches!(bytes[sep], b'=' | b':') {
+            continue;
+        }
+
+        let mut value_start = sep + 1;
+        while value_start < bytes.len() && bytes[value_start].is_ascii_whitespace() {
+            value_start += 1;
+        }
+        if value_start >= bytes.len() {
+            continue;
+        }
+
+        let quote = bytes
+            .get(value_start)
+            .copied()
+            .filter(|b| matches!(b, b'"' | b'\''));
+        let value_end = if let Some(q) = quote {
+            let mut end = value_start + 1;
+            while end < bytes.len() {
+                if bytes[end] == b'\\' {
+                    end = (end + 2).min(bytes.len());
+                    continue;
+                }
+                if bytes[end] == q {
+                    end += 1;
+                    break;
+                }
                 end += 1;
             }
-            if end < input.len() {
-                end += 1;
-            }
+            end
         } else {
-            while end < input.len()
-                && !matches!(input.as_bytes()[end], b' ' | b',' | b'}' | b'&' | b'\n')
+            let mut end = value_start;
+            while end < bytes.len()
+                && !matches!(
+                    bytes[end],
+                    b' ' | b'\t' | b'\n' | b'\r' | b',' | b'}' | b']' | b'&' | b';' | b'"' | b'\''
+                )
             {
                 end += 1;
             }
+            end
+        };
+        if value_end <= value_start {
+            continue;
         }
-        out.push_str("[REDACTED]");
-        cursor = end;
+        out.push_str(&input[cursor..value_start]);
+        match quote {
+            Some(b'"') => out.push_str("\"[REDACTED]\""),
+            Some(b'\'') => out.push_str("'[REDACTED]'"),
+            _ => out.push_str("[REDACTED]"),
+        }
+        cursor = value_end;
+        index = value_end;
     }
     out.push_str(&input[cursor..]);
     out
@@ -195,5 +236,50 @@ mod tests {
         assert!(!result.contains("abc"));
         assert!(!result.contains("xyz"));
         assert!(!result.contains("wss://x"));
+    }
+
+    #[test]
+    fn redacts_json_quoted_keys_single_quoted_values_and_single_quoted_auth_headers() {
+        let json = r#"{"token": "top-secret", "password": "a\"b", "ok": 1}"#;
+        let redacted_json = super::redact_sensitive(json);
+        assert!(!redacted_json.contains("top-secret"), "{redacted_json}");
+        assert!(!redacted_json.contains(r#"a\"b"#), "{redacted_json}");
+        assert!(
+            redacted_json.contains(r#""token": "[REDACTED]""#),
+            "{redacted_json}"
+        );
+        assert!(
+            redacted_json.contains(r#""password": "[REDACTED]""#),
+            "{redacted_json}"
+        );
+        assert!(redacted_json.contains(r#""ok": 1"#), "{redacted_json}");
+
+        let single_quoted = "{'token': 'sq-secret', 'secret': 'my secret'} token='other secret'";
+        let redacted_sq = super::redact_sensitive(single_quoted);
+        assert!(!redacted_sq.contains("sq-secret"), "{redacted_sq}");
+        assert!(!redacted_sq.contains("my secret"), "{redacted_sq}");
+        assert!(!redacted_sq.contains("other secret"), "{redacted_sq}");
+
+        let auth = "Authorization: 'Basic dXNlcjpwYXNz' 'Basic dXNlcjpwYXNz' 'Bearer tok-123' basic auth Basic config";
+        let redacted_auth = super::redact_sensitive(auth);
+        assert!(!redacted_auth.contains("dXNlcjpwYXNz"), "{redacted_auth}");
+        assert!(!redacted_auth.contains("tok-123"), "{redacted_auth}");
+        assert!(
+            redacted_auth.ends_with("basic auth Basic config"),
+            "{redacted_auth}"
+        );
+
+        let url_sq = "dial 'wss://user:pass@node:8546/ws'";
+        let redacted_url = super::redact_sensitive(url_sq);
+        assert!(!redacted_url.contains("user:pass"), "{redacted_url}");
+        assert!(redacted_url.contains("node:8546/ws'"), "{redacted_url}");
+
+        let camel = r#"accessToken="act-1" rpcEndpoint="wss://host/ws""#;
+        let redacted_camel = super::redact_sensitive(camel);
+        assert!(!redacted_camel.contains("act-1"), "{redacted_camel}");
+        assert!(
+            !redacted_camel.contains("wss://host/ws"),
+            "{redacted_camel}"
+        );
     }
 }
