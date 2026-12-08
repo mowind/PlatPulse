@@ -131,8 +131,10 @@ fn run_command_with_timeout(
             None if Instant::now() >= deadline => {
                 let _ = child.kill();
                 let _ = child.wait();
-                let _ = stdout_reader.join();
-                let _ = stderr_reader.join();
+                // Do not block waiting on reader threads: a grandchild process
+                // (e.g. via `/bin/sh`) may still hold the inherited pipe FDs.
+                drop(stdout_reader);
+                drop(stderr_reader);
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
                     "selector command timed out",
@@ -725,7 +727,7 @@ mod tests {
         let started = std::time::Instant::now();
         let error = run_command_with_timeout(
             "sh",
-            &["-c", "sleep 5"],
+            &["-c", "sleep 5; echo after"],
             std::time::Duration::from_millis(50),
         )
         .unwrap_err();
