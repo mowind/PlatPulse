@@ -22,8 +22,13 @@ const baseNode = {
 describe('HomeResourceMetrics', () => {
   it('formats percentages with one decimal place or Unknown', () => {
     expect(formatPercent(12.34)).toBe('12.3%')
+    expect(formatPercent(0)).toBe('0.0%')
     expect(formatPercent(null)).toBe('Unknown')
     expect(formatPercent(undefined)).toBe('Unknown')
+    expect(formatPercent(Number.NaN)).toBe('Unknown')
+    expect(formatPercent(-1)).toBe('Unknown')
+    expect(formatPercent(Number.POSITIVE_INFINITY)).toBe('Unknown')
+    expect(formatPercent(Number.NEGATIVE_INFINITY)).toBe('Unknown')
   })
 
   it('formats network rates correctly across unit boundaries', () => {

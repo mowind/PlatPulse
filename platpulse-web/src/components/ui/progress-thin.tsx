@@ -30,8 +30,8 @@ export function ProgressThin({
   className?: string
   label?: string
 }) {
-  const known = typeof percentage === 'number' && Number.isFinite(percentage)
-  const clamped = known ? Math.max(0, Math.min(100, percentage)) : 0
+  const known = typeof percentage === 'number' && Number.isFinite(percentage) && percentage >= 0
+  const clamped = known ? Math.min(100, percentage) : 0
   return (
     <div
       data-slot="progress-thin"

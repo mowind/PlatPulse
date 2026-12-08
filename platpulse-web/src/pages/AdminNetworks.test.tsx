@@ -322,6 +322,53 @@ describe('PAGE-ADMIN-NETWORKS (Network Registry)', () => {
     expect(screen.getByLabelText('Display name').getAttribute('value')).toBe('Draft Network')
   })
 
+  it('prevents duplicate POSTs while Network registration is in flight', async () => {
+    vi.unstubAllGlobals()
+    let postCount = 0
+    let resolvePost: ((response: Response) => void) | null = null
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const request = input instanceof Request ? input : new Request(String(input), init)
+      const url = request.url.replace(TEST_ORIGIN, '')
+      if (url === '/api/public/v1/session') return jsonResponse(OWNER_SESSION, 200)
+      if (url === '/api/admin/v1/networks' && request.method === 'GET') {
+        return jsonResponse([], 200)
+      }
+      if (url === '/api/admin/v1/networks' && request.method === 'POST') {
+        postCount += 1
+        return await new Promise<Response>((resolve) => {
+          resolvePost = resolve
+        })
+      }
+      return jsonResponse({ error: { code: 'not_found' } }, 404)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    renderAt('/admin/networks')
+
+    await screen.findByRole('heading', { level: 1, name: 'Networks' })
+    fireEvent.click(screen.getByRole('button', { name: 'Register a Network' }))
+    fireEvent.change(screen.getByLabelText('Network key'), { target: { value: 'platon-testnet' } })
+    fireEvent.change(screen.getByLabelText('Display name'), { target: { value: 'PlatON Testnet' } })
+    fireEvent.change(screen.getByLabelText('Genesis hash'), { target: { value: NETWORK.genesis_hash } })
+    fireEvent.change(screen.getByLabelText('Chain ID'), { target: { value: '210426' } })
+    fireEvent.change(screen.getByLabelText('P2P network ID'), { target: { value: '2' } })
+    fireEvent.change(screen.getByLabelText('Address HRP'), { target: { value: 'lat' } })
+
+    const submitButton = screen.getByRole('button', { name: 'Register Network' })
+    const form = submitButton.closest('form')
+    expect(form).toBeTruthy()
+    fireEvent.click(submitButton)
+    fireEvent.submit(form!)
+
+    await waitFor(() => expect(postCount).toBe(1))
+    expect((submitButton as HTMLButtonElement).disabled).toBe(true)
+
+    await act(async () => {
+      resolvePost?.(jsonResponse({ networkKey: 'platon-testnet', displayName: 'PlatON Testnet' }, 201))
+      await Promise.resolve()
+    })
+    expect(await screen.findByText('Registered PlatON Testnet.')).toBeTruthy()
+  })
+
   it('shows the detail with per-Node identity dispositions and the expected tuple', async () => {
     mockFetch({
       '/api/public/v1/session': () => jsonResponse(OWNER_SESSION, 200),

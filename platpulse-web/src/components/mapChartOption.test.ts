@@ -151,6 +151,29 @@ describe('mapChartOption', () => {
     expect(option.tooltip.formatter({ data: { code: 'ZZ', value: 0 } })).toBe('')
   })
 
+  it('escapes HTML payloads in country names and rejects non-ISO2 codes in flag URLs', () => {
+    const option = build({
+      countries: [
+        { code: 'DE', count: 1, staleCount: 0, point: { lon: 10, lat: 51 } },
+        { code: '" onerror="alert(1)', count: 2, staleCount: 1, point: { lon: 0, lat: 0 } },
+      ],
+      labelFor: (code) => (code === 'DE' ? '<img src=x onerror=alert(1)>"\'&' : code),
+    }) as {
+      tooltip: { formatter: (params: unknown) => string }
+    }
+
+    const deHtml = option.tooltip.formatter({ data: { code: 'DE', value: [10, 51, 1] } })
+    expect(deHtml).toContain('<img src="/assets/flags/de.svg"')
+    expect(deHtml).not.toContain('<img src=x')
+    expect(deHtml).toContain('&lt;img src=x onerror=alert(1)&gt;&quot;&#39;&amp;')
+
+    const badCodeHtml = option.tooltip.formatter({
+      data: { code: '" onerror="alert(1)', value: [0, 0, 2] },
+    })
+    expect(badCodeHtml).not.toContain('<img')
+    expect(badCodeHtml).toContain('&quot; onerror=&quot;alert(1)')
+  })
+
   it('switches palette with the theme and honours reduced motion', () => {
     expect(build({ dark: true }).series[0].itemStyle).toEqual({ areaColor: DARK_PALETTE.areaColor, borderColor: DARK_PALETTE.borderColor, borderWidth: 0.5 })
     expect(build({ dark: true }).tooltip.backgroundColor).toBe(DARK_PALETTE.tooltipBg)

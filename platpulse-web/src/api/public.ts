@@ -140,6 +140,12 @@ export function subscribeSiteAccessGeneration(listener: (generation: number) => 
   return () => siteAccessGenerationListeners.delete(listener)
 }
 
+/** Reset the cached Site Access state so isolated tests never inherit prior mode/generation. */
+export function resetSiteAccessCache(): void {
+  siteAccessModeCache = null
+  siteAccessGenerationCache = null
+}
+
 /** Apply an authoritative Site Access response received through another
  * surface, such as the Owner Admin mutation. */
 export function applySiteAccessSettings(settings: SiteAccessSettings): void {
@@ -150,14 +156,15 @@ export function applySiteAccessSettings(settings: SiteAccessSettings): void {
   for (const listener of siteAccessGenerationListeners) listener(settings.authorizationGeneration)
 }
 
-export async function refreshSiteAccessSettings(signal?: AbortSignal): Promise<SiteAccessSettings> {
+export async function refreshSiteAccessSettings(signal?: AbortSignal): Promise<SiteAccessSettings | null> {
   try {
     return await revalidateSiteAccessSettings(signal)
   } catch (caught) {
     if (caught instanceof DOMException && caught.name === 'AbortError') throw caught
-    siteAccessModeCache = 'private'
-    for (const listener of siteAccessModeListeners) listener(siteAccessModeCache)
-    return { mode: siteAccessModeCache, authorizationGeneration: siteAccessGenerationCache ?? DEFAULT_GENERATION }
+    if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
+    // A transient 5xx or network failure must never poison the cache with
+    // 'private' or lock public visitors out; wait for a confirmed Server answer.
+    return null
   }
 }
 
@@ -169,13 +176,14 @@ export async function revalidateSiteAccessSettings(signal?: AbortSignal): Promis
   return settings
 }
 
-export async function refreshSiteAccessMode(signal?: AbortSignal): Promise<SiteAccessMode> {
-  return (await refreshSiteAccessSettings(signal)).mode
+export async function refreshSiteAccessMode(signal?: AbortSignal): Promise<SiteAccessMode | null> {
+  return (await refreshSiteAccessSettings(signal))?.mode ?? null
 }
 
-export async function ensureSiteAccessModeKnown(): Promise<SiteAccessMode> {
-  if (siteAccessModeCache === null) await refreshSiteAccessSettings()
-  return siteAccessModeCache ?? 'private'
+export async function ensureSiteAccessModeKnown(signal?: AbortSignal): Promise<SiteAccessMode | null> {
+  if (siteAccessModeCache !== null) return siteAccessModeCache
+  const settings = await refreshSiteAccessSettings(signal)
+  return settings?.mode ?? siteAccessModeCache
 }
 
 /** One Metric Window of a Node. Live sends no `window` parameter, so its
@@ -288,11 +296,11 @@ export const publicRealtime = createInvalidationChannel<PublicResource>({
       : [{ prefix: publicKeys.nodes }, exact(publicKeys.networks)],
     network: () => [exact(publicKeys.networks)],
     validator: (validatorId) => validatorId
-      ? [exact(publicKeys.validators), exact(publicKeys.networks)]
-      : [{ prefix: publicKeys.validators }, exact(publicKeys.networks)],
-    // A completed background resolution or a provider change updates the
-    // country counts inside the Network list.
-    geo: () => [{ prefix: publicKeys.networks }],
+      ? [exact(publicKeys.validators), exact(publicKeys.networks), { prefix: publicKeys.nodes }]
+      : [{ prefix: publicKeys.validators }, exact(publicKeys.networks), { prefix: publicKeys.nodes }],
+    // A completed background resolution or a provider change updates country
+    // counts on the Network list and peer geo data on open Node Detail pages.
+    geo: () => [{ prefix: publicKeys.networks }, { prefix: publicKeys.nodes }],
     reward_wallet: () => [exact(publicKeys.rewardWallet)],
     collection: () => [{ prefix: publicKeys.all }],
   },
