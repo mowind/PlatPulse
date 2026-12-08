@@ -10,7 +10,7 @@
 // reset carried on the `invalidation` stream retires its cache.
 
 import type { Query, QueryClient } from '@tanstack/react-query'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { useRealtimeCursor, type RealtimeSurface } from './transport'
 
 export type RealtimeStatus = 'connecting' | 'connected' | 'disconnected'
@@ -212,6 +212,49 @@ export type InvalidationStreamOptions = {
   onReset: () => void
 }
 
+const onlineListeners = new Set<() => void>()
+let cachedOnline = true
+
+function readNavigatorOnline(): boolean {
+  return typeof navigator === 'undefined' ? true : navigator.onLine
+}
+
+function readIsOnline(): boolean {
+  return onlineListeners.size === 0 ? readNavigatorOnline() : cachedOnline
+}
+
+function getServerIsOnline(): boolean {
+  return true
+}
+
+function handleOnlineEvent(): void {
+  cachedOnline = true
+  for (const listener of onlineListeners) listener()
+}
+
+function handleOfflineEvent(): void {
+  cachedOnline = false
+  for (const listener of onlineListeners) listener()
+}
+
+function subscribeOnline(listener: () => void): () => void {
+  if (onlineListeners.size === 0) {
+    cachedOnline = readNavigatorOnline()
+    if (typeof window !== 'undefined') {
+      window.addEventListener('online', handleOnlineEvent)
+      window.addEventListener('offline', handleOfflineEvent)
+    }
+  }
+  onlineListeners.add(listener)
+  return () => {
+    onlineListeners.delete(listener)
+    if (onlineListeners.size === 0 && typeof window !== 'undefined') {
+      window.removeEventListener('online', handleOnlineEvent)
+      window.removeEventListener('offline', handleOfflineEvent)
+    }
+  }
+}
+
 /**
  * One SSE stream of a channel. `event: reset` (and an in-stream reset where
  * the adapter retires its cache) closes the stream, clears the channel and
@@ -222,24 +265,13 @@ export type InvalidationStreamOptions = {
 export function useInvalidationStream(channel: InvalidationChannel, options: InvalidationStreamOptions): RealtimeState {
   const { enabled, restartKey } = options
   const [status, setStatus] = useState<RealtimeStatus>('connecting')
-  const [online, setOnline] = useState(() => typeof navigator === 'undefined' ? true : navigator.onLine)
+  const online = useSyncExternalStore(subscribeOnline, readIsOnline, getServerIsOnline)
   const cursor = useRealtimeCursor(channel.surface)
   const cursorRef = useRef(cursor)
   cursorRef.current = cursor
   const hasCursor = cursor !== null
   const latest = useRef(options)
   latest.current = options
-
-  useEffect(() => {
-    const handleOnline = () => setOnline(true)
-    const handleOffline = () => setOnline(false)
-    window.addEventListener('online', handleOnline)
-    window.addEventListener('offline', handleOffline)
-    return () => {
-      window.removeEventListener('online', handleOnline)
-      window.removeEventListener('offline', handleOffline)
-    }
-  }, [])
 
   useEffect(() => {
     // The first REST response captures the hub cursor before reading its

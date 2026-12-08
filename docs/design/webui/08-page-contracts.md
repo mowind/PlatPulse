@@ -97,7 +97,7 @@ Networks      -> /admin/networks
 The primary values are:
 
 ```text
-Agents:       total; online / offline / unknown
+Agents:       total; current / error / unknown (wire buckets: online / offline / unknown)
 Active Nodes: active; healthy / unhealthy / unknown
 Retired Nodes: retired
 Networks:     total; with Network Identity Mismatch

@@ -528,7 +528,7 @@ describe('PAGE-ADMIN-OVERVIEW', () => {
     for (const link of links) expect(link.querySelector('a, button')).toBeNull()
 
     expect(within(summary).getByRole('link', { name: /Agents/ }).textContent).toContain(
-      '1 online · 0 offline · 0 unknown',
+      '1 current · 0 error · 0 unknown',
     )
     expect(within(summary).getByRole('link', { name: /Active Nodes/ }).textContent).toContain(
       '1 healthy · 0 unhealthy · 0 unknown',

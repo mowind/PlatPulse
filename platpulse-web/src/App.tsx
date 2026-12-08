@@ -8,7 +8,13 @@ import { AuthProvider, useAuth } from './auth/AuthContext'
 import { ThemeProvider } from './theme/ThemeProvider'
 import { Toaster } from './components/ui/sonner'
 import { BackTop } from './components/ui/back-top'
-import { ensureSiteAccessModeKnown, subscribeSiteAccessMode, usePublicRewardWallet } from './api/public'
+import {
+  ensureSiteAccessModeKnown,
+  getSiteAccessMode,
+  subscribeSiteAccessMode,
+  usePublicRewardWallet,
+  type SiteAccessMode,
+} from './api/public'
 import { CardX } from './components/ui/card-x'
 import { SURFACE_CARD_STATIC } from './lib/surface'
 import HomeDashboard from './components/HomeDashboard'
@@ -92,18 +98,86 @@ function ServerUnavailable() {
   )
 }
 
+const ACCESS_RETRY_DELAYS_MS = [1_000, 2_000, 4_000, 8_000, 15_000, 30_000]
+
 function RequireSession({ children }: { children: ReactNode }) {
   const { status, accessLost } = useAuth()
   const location = useLocation()
   // Anonymous Home (Guest) is allowed only when the Owner explicitly
   // enabled it (design §10.2); the Server still enforces every read. The
   // setting is cached and re-checked on Public resets by the Home layout.
-  const [siteAccessMode, setSiteAccessMode] = useState<'public' | 'private' | null>(null)
+  const [siteAccessMode, setSiteAccessMode] = useState<SiteAccessMode | null>(() => getSiteAccessMode())
+  const [accessUnavailable, setAccessUnavailable] = useState(false)
 
   useEffect(() => {
-    void ensureSiteAccessModeKnown().then(setSiteAccessMode)
-    return subscribeSiteAccessMode(setSiteAccessMode)
+    // Subscribe before reading so an authoritative response arriving between
+    // the initial render and this effect is never missed.
+    const unsubscribe = subscribeSiteAccessMode((mode) => {
+      setSiteAccessMode(mode)
+      setAccessUnavailable(false)
+    })
+    const current = getSiteAccessMode()
+    setSiteAccessMode(current)
+    if (current !== null) setAccessUnavailable(false)
+    return unsubscribe
   }, [])
+
+  useEffect(() => {
+    if (siteAccessMode !== null) return
+    if (status.state === 'authenticated') {
+      const controller = new AbortController()
+      void ensureSiteAccessModeKnown(controller.signal).catch((caught) => {
+        if (caught instanceof DOMException && caught.name === 'AbortError') return
+      })
+      return () => controller.abort()
+    }
+    if (status.state !== 'guest') return
+
+    let active = true
+    let attempt = 0
+    let timerId: number | null = null
+    let controller: AbortController | null = null
+
+    const scheduleRetry = () => {
+      if (!active || getSiteAccessMode() !== null || timerId !== null) return
+      const delay = ACCESS_RETRY_DELAYS_MS[Math.min(attempt, ACCESS_RETRY_DELAYS_MS.length - 1)]
+      attempt += 1
+      timerId = window.setTimeout(() => {
+        timerId = null
+        void probe()
+      }, delay)
+    }
+
+    const probe = async () => {
+      if (!active || getSiteAccessMode() !== null) return
+      controller?.abort()
+      const currentController = new AbortController()
+      controller = currentController
+      try {
+        const mode = await ensureSiteAccessModeKnown(currentController.signal)
+        if (!active || currentController.signal.aborted) return
+        if (mode !== null) {
+          setAccessUnavailable(false)
+          setSiteAccessMode(mode)
+        } else {
+          setAccessUnavailable(true)
+          scheduleRetry()
+        }
+      } catch (caught) {
+        if (caught instanceof DOMException && caught.name === 'AbortError') return
+        if (!active || currentController.signal.aborted) return
+        setAccessUnavailable(true)
+        scheduleRetry()
+      }
+    }
+
+    void probe()
+    return () => {
+      active = false
+      if (timerId !== null) window.clearTimeout(timerId)
+      controller?.abort()
+    }
+  }, [status.state, siteAccessMode])
 
   if (status.state === 'loading') {
     return <CheckingAccess />
@@ -113,8 +187,9 @@ function RequireSession({ children }: { children: ReactNode }) {
   }
   if (status.state === 'guest') {
     if (siteAccessMode === null) {
-      // Authorization is still resolving; never flash prior data.
-      return <CheckingAccess />
+      // Transient /access failure holds on an automatic-retry outage view
+      // instead of poisoning siteAccessModeCache or redirecting Guests out.
+      return accessUnavailable ? <ServerUnavailable /> : <CheckingAccess />
     }
     if (siteAccessMode === 'public') {
       return children

@@ -286,12 +286,25 @@ function NetworkCreateForm({ onRegistered }: { onRegistered: (displayName: strin
   const csrfToken = status.state === 'authenticated' ? status.csrfToken : ''
   const [form, setForm] = useState(EMPTY_FORM)
   const [error, setError] = useState<string | null>(null)
+  const [submitting, setSubmitting] = useState(false)
+  const submittingRef = useRef(false)
+  const mountedRef = useRef(true)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
 
   const setField = (field: keyof typeof EMPTY_FORM, value: string) =>
     setForm((current) => ({ ...current, [field]: value }))
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
+    if (submittingRef.current) return
+    submittingRef.current = true
+    setSubmitting(true)
     setError(null)
     try {
       const result = await createNetworkEntry(
@@ -305,10 +318,15 @@ function NetworkCreateForm({ onRegistered }: { onRegistered: (displayName: strin
         },
         csrfToken,
       )
+      if (!mountedRef.current) return
       setForm(EMPTY_FORM)
       onRegistered(result.displayName)
     } catch (caught) {
+      if (!mountedRef.current) return
       setError(caught instanceof Error ? caught.message : 'Unable to register the Network')
+    } finally {
+      submittingRef.current = false
+      if (mountedRef.current) setSubmitting(false)
     }
   }
 
@@ -396,8 +414,8 @@ function NetworkCreateForm({ onRegistered }: { onRegistered: (displayName: strin
           />
         </div>
         <div className="flex flex-wrap items-center gap-3 sm:col-span-6">
-          <Button type="submit" className="w-fit">
-            Register Network
+          <Button type="submit" className="w-fit" disabled={submitting}>
+            {submitting ? 'Registering…' : 'Register Network'}
           </Button>
           {error && (
             <p className="min-w-0 text-sm text-destructive [overflow-wrap:anywhere]" role="alert">

@@ -70,8 +70,19 @@ export const DARK_PALETTE: MapPalette = {
   tooltipShadow: 'rgba(0, 0, 0, 0.4)',
 }
 
+const ISO2_COUNTRY_CODE = /^[a-z]{2}$/i
+
+function escapeHtml(value: string): string {
+  return value
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#39;')
+}
+
 /** Flag paths are lowercased on the wire; the vendored set is flag-icons. */
-export const flagSrc = (code: string) => '/assets/flags/' + code.toLowerCase() + '.svg'
+export const flagSrc = (code: string) => '/assets/flags/' + encodeURIComponent(code.toLowerCase()) + '.svg'
 
 export type MapOptionInput = {
   mapName: string
@@ -179,16 +190,18 @@ export function mapChartOption({
         // the same observed country; an unmatched region is NOT zero records.
         if (!country) return ''
         const { code, count } = country
-        const flag = '<img src="' + flagSrc(code) + '" style="width:16px;height:16px;vertical-align:middle;margin-right:2px" />'
+        const flag = ISO2_COUNTRY_CODE.test(code)
+          ? '<img src="' + flagSrc(code) + '" style="width:16px;height:16px;vertical-align:middle;margin-right:2px" />'
+          : ''
         const dot = (color: string, label: string) =>
           '<span style="display:flex;gap:4px;align-items:center"><span style="display:inline-block;width:6px;height:6px;border-radius:50%;background:' +
-          color + '"></span> ' + label + '</span>'
+          color + '"></span> ' + escapeHtml(label) + '</span>'
         const stale = country && country.staleCount > 0
           ? dot(colors.dotYellow, String(country.staleCount) + ' stale')
           : ''
         return (
           '<div style="line-height:1.4"><span style="display:flex;gap:2px;align-items:center;">' +
-          flag + labelFor(code) +
+          flag + escapeHtml(labelFor(code)) +
           '</span><div style="display:flex;gap:8px;align-items:center;color:' + colors.textSecondary + '">' +
           dot(colors.dotEmerald, String(count) + ' records') + stale +
           '</div></div>'

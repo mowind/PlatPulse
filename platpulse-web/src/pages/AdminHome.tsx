@@ -224,7 +224,7 @@ function SummaryCards({ summary }: { summary: AdminOverview['summary'] }) {
     {
       label: 'Agents',
       value: summary.agents.total,
-      legend: `${summary.agents.online} online · ${summary.agents.offline} offline · ${summary.agents.unknown} unknown`,
+      legend: `${summary.agents.online} current · ${summary.agents.offline} error · ${summary.agents.unknown} unknown`,
       href: '/admin/agents',
     },
     {

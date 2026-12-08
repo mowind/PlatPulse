@@ -3,7 +3,7 @@ import { onlineManager } from '@tanstack/react-query'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import App from './App'
 import { adminQueryClient, resetAdminCache } from './api/admin'
-import { applySiteAccessSettings, publicQueryClient, resetPublicCache } from './api/public'
+import { applySiteAccessSettings, publicQueryClient, resetPublicCache, resetSiteAccessCache } from './api/public'
 import { resetRealtimeCursors } from './api/transport'
 import { client } from './api/generated/client.gen'
 import type { PublicNode, PublicValidatorInsight } from './api/generated/types.gen'
@@ -168,7 +168,10 @@ class FakeEventSource {
 }
 
 beforeEach(() => {
-  window.history.replaceState({}, '', '/')
+  act(() => {
+    window.history.replaceState({}, '', '/')
+    window.dispatchEvent(new PopStateEvent('popstate'))
+  })
   Object.defineProperty(window.navigator, 'onLine', { configurable: true, value: true })
   onlineManager.setOnline(true)
   // The generated fetch client builds `new Request(url)`; Node's undici
@@ -187,6 +190,7 @@ afterEach(() => {
   adminQueryClient.clear()
   resetAdminCache(0)
   resetPublicCache(0)
+  resetSiteAccessCache()
   resetRealtimeCursors()
   vi.useRealTimers()
 })
@@ -963,12 +967,63 @@ describe('App shell with private Home', () => {
   })
 
   it('guides an unauthenticated visitor to the login page', async () => {
-    mockFetch({ '/api/public/v1/session': () => errorBody('auth_required') })
+    mockFetch({
+      '/api/public/v1/session': () => errorBody('auth_required'),
+      '/api/public/v1/access': () => jsonResponse({ mode: 'private', authorizationGeneration: 0 }, 200),
+    })
 
     render(<App />)
     expect(
       await screen.findByRole('heading', { level: 1, name: 'Sign in to PlatPulse' }),
     ).toBeTruthy()
+  })
+
+  it('holds on ServerUnavailable and recovers to Home when transient /access 503 clears', async () => {
+    vi.useFakeTimers()
+    let accessCalls = 0
+    mockFetch({
+      '/api/public/v1/session': () => errorBody('auth_required'),
+      '/api/public/v1/access': () => {
+        accessCalls += 1
+        if (accessCalls === 1) {
+          return new Response('service unavailable', { status: 503 })
+        }
+        return jsonResponse({ mode: 'public', authorizationGeneration: 2 }, 200)
+      },
+      '/api/public/v1/networks': () => jsonResponse([], 200),
+    })
+
+    render(<App />)
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0)
+    })
+    expect(screen.getByText('The Server is temporarily unavailable. Retrying automatically.')).toBeTruthy()
+    expect(screen.queryByRole('heading', { level: 1, name: 'Sign in to PlatPulse' })).toBeNull()
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_000)
+    })
+    expect(screen.getByRole('region', { name: 'Home' })).toBeTruthy()
+    expect(accessCalls).toBeGreaterThanOrEqual(2)
+  })
+
+  it('recovers immediately when authoritative site access arrives while retrying', async () => {
+    mockFetch({
+      '/api/public/v1/session': () => errorBody('auth_required'),
+      '/api/public/v1/access': () => new Response('service unavailable', { status: 503 }),
+      '/api/public/v1/networks': () => jsonResponse([], 200),
+    })
+
+    render(<App />)
+    expect(
+      await screen.findByText('The Server is temporarily unavailable. Retrying automatically.'),
+    ).toBeTruthy()
+
+    await act(async () => {
+      applySiteAccessSettings({ mode: 'public', authorizationGeneration: 5 })
+      await Promise.resolve()
+    })
+    expect(await screen.findByRole('region', { name: 'Home' })).toBeTruthy()
   })
 
   it('renders the Home shell for an authenticated Owner', async () => {
@@ -1019,6 +1074,7 @@ describe('App shell with private Home', () => {
   it('signs in and returns to Home', async () => {
     mockFetch({
       '/api/public/v1/session': () => errorBody('auth_required'),
+      '/api/public/v1/access': () => jsonResponse({ mode: 'private', authorizationGeneration: 0 }, 200),
       '/api/public/v1/login': () => jsonResponse(OWNER_SESSION, 200),
     })
 
@@ -1031,6 +1087,7 @@ describe('App shell with private Home', () => {
   it('shows the invalid-credentials error without navigating', async () => {
     mockFetch({
       '/api/public/v1/session': () => errorBody('auth_required'),
+      '/api/public/v1/access': () => jsonResponse({ mode: 'private', authorizationGeneration: 0 }, 200),
       '/api/public/v1/login': () => errorBody('invalid_credentials'),
     })
 
@@ -2042,6 +2099,7 @@ describe('App shell with private Home', () => {
   it('keeps keyboard submission working on the login form', async () => {
     mockFetch({
       '/api/public/v1/session': () => errorBody('auth_required'),
+      '/api/public/v1/access': () => jsonResponse({ mode: 'private', authorizationGeneration: 0 }, 200),
       '/api/public/v1/login': () => jsonResponse(OWNER_SESSION, 200),
     })
 

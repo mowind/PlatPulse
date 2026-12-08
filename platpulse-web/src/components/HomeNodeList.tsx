@@ -2,6 +2,7 @@ import { memo, useCallback } from 'react'
 import { Link } from 'react-router'
 import type { PublicNetwork, PublicNode } from '../api/generated'
 import { NodeHealthMarker } from './StatusBadge'
+import { validHeight } from './NodeDetailObservations'
 import { homeNodeLabel } from '../homeFilters'
 import type { HomeReturnState } from '../homeReturn'
 import { formatNumber, healthLabel, peerRetentionCue, formatPeerCount } from './HomeNodeCard'
@@ -67,7 +68,7 @@ export const HomeNodeListRow = memo(function HomeNodeListRow({
         </span>
       </td>
       <td data-column="head" className="text-right tabular-nums">
-        {formatNumber(node.currentHead)}
+        {validHeight(node.currentHead) ? formatNumber(node.currentHead) : 'Unknown'}
       </td>
       <td data-column="peers" className="text-right tabular-nums">
         {formatPeerCount(node)}

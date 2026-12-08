@@ -2,15 +2,21 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { adminQueryClient } from './admin'
 import { client } from './generated/client.gen'
 import {
+  applySiteAccessSettings,
+  ensureSiteAccessModeKnown,
   fetchNetworks,
   fetchNodeMetrics,
   fetchRewardWallet,
+  getSiteAccessMode,
   publicKeys,
   publicQueryClient,
   publicRealtime,
+  refreshSiteAccessSettings,
   resetPublicCache,
+  resetSiteAccessCache,
+  subscribeSiteAccessMode,
 } from './public'
-import { INVALIDATION_COALESCE_MS } from './realtime'
+import { INVALIDATION_COALESCE_MS, REALTIME_EXEMPT_META } from './realtime'
 
 function response(body: unknown): Response {
   return new Response(JSON.stringify(body), {
@@ -26,6 +32,7 @@ afterEach(() => {
   // A reset clears the realtime channel, so a queued refetch never leaks into
   // the next test.
   resetPublicCache(0)
+  resetSiteAccessCache()
   publicQueryClient.clear()
   adminQueryClient.clear()
 })
@@ -85,6 +92,49 @@ describe('Public adapter and query namespace', () => {
     expect(wallet.balance).toBe('1')
   })
 
+  it('does not poison siteAccessModeCache on transient 503 or network errors and recovers cleanly', async () => {
+    client.setConfig({ baseUrl: 'http://platpulse.test' })
+    const listener = vi.fn()
+    const unsubscribe = subscribeSiteAccessMode(listener)
+    let calls = 0
+    const fetchMock = vi.fn(() => {
+      calls += 1
+      if (calls === 1) {
+        return Promise.resolve(new Response('service unavailable', { status: 503 }))
+      }
+      if (calls === 2) {
+        return Promise.reject(new TypeError('network down'))
+      }
+      return Promise.resolve(response({ mode: 'public', authorizationGeneration: 3 }))
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    expect(await refreshSiteAccessSettings()).toBeNull()
+    expect(getSiteAccessMode()).toBeNull()
+    expect(listener).not.toHaveBeenCalled()
+
+    expect(await ensureSiteAccessModeKnown()).toBeNull()
+    expect(getSiteAccessMode()).toBeNull()
+    expect(listener).not.toHaveBeenCalled()
+
+    expect(await ensureSiteAccessModeKnown()).toBe('public')
+    expect(getSiteAccessMode()).toBe('public')
+    expect(listener).toHaveBeenCalledTimes(1)
+    expect(listener).toHaveBeenCalledWith('public')
+    unsubscribe()
+  })
+
+  it('rethrows AbortError without poisoning cached siteAccessMode', async () => {
+    client.setConfig({ baseUrl: 'http://platpulse.test' })
+    applySiteAccessSettings({ mode: 'public', authorizationGeneration: 1 })
+    const controller = new AbortController()
+    controller.abort()
+    vi.stubGlobal('fetch', vi.fn(() => Promise.reject(new DOMException('aborted', 'AbortError'))))
+
+    await expect(refreshSiteAccessSettings(controller.signal)).rejects.toMatchObject({ name: 'AbortError' })
+    expect(getSiteAccessMode()).toBe('public')
+  })
+
 })
 
 describe('Public realtime adapter', () => {
@@ -125,6 +175,29 @@ describe('Public realtime adapter', () => {
 
     expect(own.state.isInvalidated).toBe(true)
     expect(node.state.isInvalidated).toBe(false)
+  })
+
+  it.each([
+    { label: 'geo', payload: { resource: 'geo', eventId: 1 } },
+    { label: 'validator without id', payload: { resource: 'validator', eventId: 2 } },
+    { label: 'validator with id', payload: { resource: 'validator', resourceId: 'val-1', eventId: 3 } },
+  ])('refetches networks and open node detail queries on $label without waking longer metric windows', ({ payload }) => {
+    vi.useFakeTimers()
+    const networks = built([...publicKeys.networks, 0])
+    const nodeDetail = built([...publicKeys.node('node-1'), 0])
+    const nodeLiveMetrics = built([...publicKeys.metrics('node-1'), 0])
+    const nodeLongWindow = publicQueryClient.getQueryCache().build(publicQueryClient, {
+      queryKey: [...publicKeys.metricsWindow('node-1', '24h'), 0],
+      meta: REALTIME_EXEMPT_META,
+    })
+
+    publicRealtime.receive(event(payload), 0)
+    vi.advanceTimersByTime(INVALIDATION_COALESCE_MS)
+
+    expect(networks.state.isInvalidated).toBe(true)
+    expect(nodeDetail.state.isInvalidated).toBe(true)
+    expect(nodeLiveMetrics.state.isInvalidated).toBe(true)
+    expect(nodeLongWindow.state.isInvalidated).toBe(false)
   })
 
   it('retires the Public cache for a reset on the invalidation stream', () => {

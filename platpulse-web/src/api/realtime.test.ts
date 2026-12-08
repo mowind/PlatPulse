@@ -1,9 +1,11 @@
+import { act, cleanup, renderHook } from '@testing-library/react'
 import { QueryClient, QueryObserver } from '@tanstack/react-query'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   createInvalidationChannel,
   INVALIDATION_COALESCE_MS,
   REALTIME_EXEMPT_META,
+  useInvalidationStream,
   type InvalidationAdapter,
 } from './realtime'
 
@@ -222,5 +224,50 @@ describe('invalidation channel', () => {
 
     expect(open).toHaveBeenCalledTimes(1)
     expect(retired).not.toHaveBeenCalled()
+  })
+
+  it('tracks navigator.onLine with shared listeners without missing transitions', () => {
+    const addSpy = vi.spyOn(window, 'addEventListener')
+    const removeSpy = vi.spyOn(window, 'removeEventListener')
+    const channel = channelWith()
+    Object.defineProperty(window.navigator, 'onLine', { configurable: true, value: false })
+
+    function useOnline() {
+      return useInvalidationStream(channel, {
+        enabled: false,
+        restartKey: '0',
+        generation: () => 0,
+        onReset: () => {},
+      })
+    }
+
+    const first = renderHook(useOnline)
+    const second = renderHook(useOnline)
+
+    expect(first.result.current.online).toBe(false)
+    expect(second.result.current.online).toBe(false)
+    expect(addSpy.mock.calls.filter(([type]) => type === 'online')).toHaveLength(1)
+    expect(addSpy.mock.calls.filter(([type]) => type === 'offline')).toHaveLength(1)
+
+    act(() => {
+      Object.defineProperty(window.navigator, 'onLine', { configurable: true, value: true })
+      window.dispatchEvent(new Event('online'))
+    })
+    expect(first.result.current.online).toBe(true)
+    expect(second.result.current.online).toBe(true)
+
+    // Synthetic offline events without rewriting navigator.onLine still transition cleanly.
+    act(() => {
+      window.dispatchEvent(new Event('offline'))
+    })
+    expect(first.result.current.online).toBe(false)
+    expect(second.result.current.online).toBe(false)
+
+    first.unmount()
+    second.unmount()
+    expect(removeSpy.mock.calls.filter(([type]) => type === 'online')).toHaveLength(1)
+    expect(removeSpy.mock.calls.filter(([type]) => type === 'offline')).toHaveLength(1)
+    Object.defineProperty(window.navigator, 'onLine', { configurable: true, value: true })
+    cleanup()
   })
 })

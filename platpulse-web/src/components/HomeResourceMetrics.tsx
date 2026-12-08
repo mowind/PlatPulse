@@ -48,7 +48,7 @@ type ResourceMetric = {
 }
 
 export function formatPercent(value: number | null | undefined): string {
-  return value == null ? 'Unknown' : `${value.toFixed(1)}%`
+  return value == null || !Number.isFinite(value) || value < 0 ? 'Unknown' : `${value.toFixed(1)}%`
 }
 
 export function formatRate(value: number | null | undefined): string {

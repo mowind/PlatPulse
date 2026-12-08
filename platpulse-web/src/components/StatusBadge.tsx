@@ -117,8 +117,12 @@ export function currencyLabel(currency: NodeCurrencyState): string {
 
 /** Compact UTC rendering of Server timestamps; never derives freshness. */
 export function formatObservedAt(timestamp: string | null | undefined): string {
-  if (!timestamp) return 'Never observed'
-  return `${timestamp.slice(0, 19).replace('T', ' ')} UTC`
+  const trimmed = typeof timestamp === 'string' ? timestamp.trim() : ''
+  if (!trimmed) return 'Never observed'
+  if (!/(Z|[+-]\d{2}:?\d{2})$/i.test(trimmed)) return 'Unknown'
+  const parsed = new Date(trimmed)
+  if (Number.isNaN(parsed.getTime())) return 'Unknown'
+  return `${parsed.toISOString().slice(0, 19).replace('T', ' ')} UTC`
 }
 
 /** Format a display-only age without changing Server-owned freshness policy. */
