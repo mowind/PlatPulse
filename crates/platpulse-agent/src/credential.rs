@@ -51,6 +51,51 @@ pub enum CredentialError {
     },
 }
 
+/// Verify before requesting an enrollment that `path` does not already exist
+/// and that its parent directory exists and is writable, without leaving a
+/// credential file behind if the subsequent Server call fails.
+pub fn preflight_credential_file(path: &Path) -> Result<(), CredentialError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => return Err(CredentialError::AlreadyExists(path.to_owned())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(source) => {
+            return Err(CredentialError::Create {
+                path: path.to_owned(),
+                source,
+            });
+        }
+    }
+
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let probe = parent.join(format!(
+        ".platpulse-cred-preflight-{}",
+        uuid::Uuid::new_v4()
+    ));
+    #[cfg(unix)]
+    let created = open_new_nofollow(&probe).map_err(|error| match error {
+        CredentialError::Create { source, .. } => CredentialError::Create {
+            path: path.to_owned(),
+            source,
+        },
+        other => other,
+    })?;
+    #[cfg(not(unix))]
+    let created = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+        .map_err(|source| CredentialError::Create {
+            path: path.to_owned(),
+            source,
+        })?;
+    drop(created);
+    let _ = std::fs::remove_file(&probe);
+    Ok(())
+}
+
 /// Write the credential token to a new file (never overwrites) with mode
 /// 0600 and a no-follow create, then fsync it so a crash cannot leave a
 /// missing or truncated credential behind.

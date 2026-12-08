@@ -9,8 +9,9 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{
     borrow::Cow,
+    collections::HashSet,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -167,21 +168,41 @@ pub enum AgentDatabaseError {
 #[derive(Clone)]
 pub(crate) struct AgentStoreWritePermit {
     semaphore: Arc<Semaphore>,
+    verified_paths: Arc<Mutex<HashSet<PathBuf>>>,
     #[cfg(test)]
     acquisition_attempts: Arc<AtomicUsize>,
     #[cfg(test)]
     acquisition_notify: Arc<Notify>,
+    #[cfg(test)]
+    integrity_checks: Arc<AtomicUsize>,
 }
 
 impl AgentStoreWritePermit {
     pub(crate) fn new() -> Self {
         Self {
             semaphore: Arc::new(Semaphore::new(1)),
+            verified_paths: Arc::new(Mutex::new(HashSet::new())),
             #[cfg(test)]
             acquisition_attempts: Arc::new(AtomicUsize::new(0)),
             #[cfg(test)]
             acquisition_notify: Arc::new(Notify::new()),
+            #[cfg(test)]
+            integrity_checks: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    fn is_verified(&self, key: &Path) -> bool {
+        self.verified_paths
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains(key)
+    }
+
+    fn mark_verified(&self, key: PathBuf) {
+        self.verified_paths
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(key);
     }
 
     pub(crate) fn try_acquire(&self) -> Option<OwnedSemaphorePermit> {
@@ -210,6 +231,23 @@ impl AgentStoreWritePermit {
     pub(crate) fn test_acquisition_notify(&self) -> Arc<Notify> {
         self.acquisition_notify.clone()
     }
+
+    #[cfg(test)]
+    pub(crate) fn test_integrity_checks(&self) -> usize {
+        self.integrity_checks.load(Ordering::SeqCst)
+    }
+}
+
+fn store_identity_key(path: &Path) -> PathBuf {
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        return canonical;
+    }
+    if let (Some(parent), Some(file_name)) = (path.parent(), path.file_name()) {
+        if let Ok(canonical_parent) = std::fs::canonicalize(parent) {
+            return canonical_parent.join(file_name);
+        }
+    }
+    path.to_path_buf()
 }
 
 impl Default for AgentStoreWritePermit {
@@ -636,14 +674,22 @@ impl AgentStore {
         // siblings private; the explicit 0600 chmod below pins the file
         // itself even when a permissive umask was inherited.
         restrict_umask();
-        let _write_permit = write_permit.acquire().await;
+        let store_key = store_identity_key(config.path());
+        let needs_bootstrap = !write_permit.is_verified(&store_key);
+        let bootstrap_permit = if needs_bootstrap {
+            Some(write_permit.acquire().await)
+        } else {
+            None
+        };
         let options = sqlite_options(&config);
         let mut connection = SqliteConnection::connect_with(&options)
             .await
             .map_err(AgentDatabaseError::Connect)?;
 
-        migrate_agent_store(&mut connection).await?;
-        drop(_write_permit);
+        let run_bootstrap = bootstrap_permit.is_some() && !write_permit.is_verified(&store_key);
+        if run_bootstrap {
+            migrate_agent_store(&mut connection).await?;
+        }
 
         let pragmas = read_pragmas(&mut connection)
             .await
@@ -658,14 +704,21 @@ impl AgentStore {
             )));
         }
 
-        verify_integrity(&mut connection).await?;
+        if run_bootstrap {
+            #[cfg(test)]
+            write_permit.integrity_checks.fetch_add(1, Ordering::SeqCst);
+            verify_integrity(&mut connection).await?;
+            secure_store_file(config.path())?;
+            write_permit.mark_verified(store_key);
+        }
+        drop(bootstrap_permit);
+
         let store = Self {
             connection,
             write_permit,
             #[cfg(test)]
             spool_body_reads: SpoolBodyReadProbe::default(),
         };
-        secure_store_file(config.path())?;
         Ok(store)
     }
 
@@ -1538,5 +1591,27 @@ mod tests {
         .unwrap();
         assert_eq!(preserved, 1);
         store.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn shared_write_permit_runs_integrity_check_only_once() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("agent.db");
+        let permit = AgentStoreWritePermit::new();
+
+        for _ in 0..5 {
+            let store = AgentStore::open_with_write_permit(config(&path), permit.clone())
+                .await
+                .unwrap();
+            store.close().await.unwrap();
+        }
+        assert_eq!(permit.test_integrity_checks(), 1);
+
+        let fresh_permit = AgentStoreWritePermit::new();
+        let store = AgentStore::open_with_write_permit(config(&path), fresh_permit.clone())
+            .await
+            .unwrap();
+        store.close().await.unwrap();
+        assert_eq!(fresh_permit.test_integrity_checks(), 1);
     }
 }

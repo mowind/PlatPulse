@@ -9,8 +9,10 @@
 //! is checked against sysinfo's start time and executable metadata before a
 //! value is emitted.
 
+use std::io::Read;
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::process::Stdio;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use platpulse_core::component::{BoundedError, ComponentObservation, ComponentStatus};
 use platpulse_core::inventory::ProcessSelector;
@@ -72,6 +74,10 @@ pub trait ProcessSelectorRunner {
     fn run(&self, program: &str, args: &[&str]) -> std::io::Result<CommandOutput>;
 }
 
+const SELECTOR_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_SELECTOR_OUTPUT_BYTES: u64 = 64 * 1024;
+const MAX_PID_FILE_BYTES: u64 = 64;
+
 /// Production runner backed by the real filesystem and real system commands.
 #[derive(Debug, Clone, Copy)]
 pub struct SystemSelectorRunner;
@@ -82,12 +88,69 @@ impl ProcessSelectorRunner for SystemSelectorRunner {
     }
 
     fn run(&self, program: &str, args: &[&str]) -> std::io::Result<CommandOutput> {
-        let output = std::process::Command::new(program).args(args).output()?;
-        Ok(CommandOutput {
-            success: output.status.success(),
-            stdout: output.stdout,
-        })
+        run_command_with_timeout(program, args, SELECTOR_COMMAND_TIMEOUT)
     }
+}
+
+fn read_bounded_pipe<R: Read>(reader: R, limit: u64) -> std::io::Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    reader.take(limit).read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
+fn run_command_with_timeout(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> std::io::Result<CommandOutput> {
+    let mut child = std::process::Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let stdout_reader = std::thread::spawn(move || match stdout {
+        Some(pipe) => read_bounded_pipe(pipe, MAX_SELECTOR_OUTPUT_BYTES),
+        None => Ok(Vec::new()),
+    });
+    let stderr_reader = std::thread::spawn(move || match stderr {
+        Some(pipe) => std::io::copy(
+            &mut pipe.take(MAX_SELECTOR_OUTPUT_BYTES),
+            &mut std::io::sink(),
+        )
+        .map(|_| ()),
+        None => Ok(()),
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait()? {
+            Some(status) => break status,
+            None if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                // Do not block waiting on reader threads: a grandchild process
+                // (e.g. via `/bin/sh`) may still hold the inherited pipe FDs.
+                drop(stdout_reader);
+                drop(stderr_reader);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "selector command timed out",
+                ));
+            }
+            None => std::thread::sleep(Duration::from_millis(10)),
+        }
+    };
+    let stdout = stdout_reader
+        .join()
+        .map_err(|_| std::io::Error::other("selector stdout reader panicked"))??;
+    let _ = stderr_reader.join();
+    Ok(CommandOutput {
+        success: status.success(),
+        stdout,
+    })
 }
 
 fn error(
@@ -183,30 +246,53 @@ fn pid_from_selector<R: ProcessSelectorRunner + ?Sized>(
     }
 }
 
+fn read_bounded_pid_file(
+    file: std::fs::File,
+    path_hint: Option<&Path>,
+) -> Result<String, ProcessCollectError> {
+    let _ = path_hint;
+    let metadata = file
+        .metadata()
+        .map_err(|_| ProcessCollectError::PidFileUnavailable)?;
+    if !metadata.file_type().is_file() {
+        return Err(ProcessCollectError::PidFileUnavailable);
+    }
+    let mut content = String::new();
+    file.take(MAX_PID_FILE_BYTES)
+        .read_to_string(&mut content)
+        .map_err(|err| {
+            if err.kind() == std::io::ErrorKind::InvalidData {
+                ProcessCollectError::InvalidPid
+            } else {
+                ProcessCollectError::PidFileUnavailable
+            }
+        })?;
+    Ok(content)
+}
+
 #[cfg(unix)]
 fn read_pid_file_raw(path: &Path) -> Result<String, ProcessCollectError> {
-    use nix::fcntl::{OFlag, open};
-    use nix::sys::stat::Mode;
-    use nix::unistd::{close, read};
+    use std::os::unix::fs::OpenOptionsExt;
 
-    let fd = open(
-        path,
-        OFlag::O_RDONLY | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW,
-        Mode::empty(),
-    )
-    .map_err(|_| ProcessCollectError::PidFileUnavailable)?;
-    let mut bytes = [0_u8; 64];
-    let result = read(fd, &mut bytes).map_err(|_| ProcessCollectError::PidFileUnavailable);
-    let _ = close(fd);
-    let count = result?;
-    std::str::from_utf8(&bytes[..count])
-        .map(str::to_owned)
-        .map_err(|_| ProcessCollectError::InvalidPid)
+    let flags = nix::fcntl::OFlag::O_CLOEXEC
+        | nix::fcntl::OFlag::O_NOFOLLOW
+        | nix::fcntl::OFlag::O_NONBLOCK;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(flags.bits())
+        .open(path)
+        .map_err(|_| ProcessCollectError::PidFileUnavailable)?;
+    read_bounded_pid_file(file, Some(path))
 }
 
 #[cfg(not(unix))]
 fn read_pid_file_raw(path: &Path) -> Result<String, ProcessCollectError> {
-    std::fs::read_to_string(path).map_err(|_| ProcessCollectError::PidFileUnavailable)
+    let file = std::fs::File::open(path).map_err(|_| ProcessCollectError::PidFileUnavailable)?;
+    read_bounded_pid_file(file, Some(path))
+}
+
+fn sanitize_process_cpu_percent(raw: f32) -> Option<f64> {
+    raw.is_finite().then(|| f64::from(raw).max(0.0))
 }
 
 /// Resolve and verify one configured process.  `System` is refreshed only for
@@ -277,10 +363,17 @@ pub fn collect<R: ProcessSelectorRunner + ?Sized>(
             "process observation time is invalid",
         );
     };
+    let Some(cpu_percent) = sanitize_process_cpu_percent(process.cpu_usage()) else {
+        return error(
+            attempted_at,
+            "process_cpu_invalid",
+            "process CPU usage is not finite",
+        );
+    };
     let value = ProcessCurrent {
         pid: pid as u64,
         started_at,
-        cpu_percent: f64::from(process.cpu_usage()).clamp(0.0, 100.0),
+        cpu_percent,
         memory_bytes: process.memory(),
         uptime_ms: process.run_time().saturating_mul(1_000),
     };
@@ -604,5 +697,54 @@ mod tests {
         );
         assert_eq!(observation.status, ComponentStatus::Ok);
         assert_eq!(observation.latest.unwrap().pid, own_pid as u64);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pid_file_rejects_fifo_without_blocking() {
+        let dir = tempdir().unwrap();
+        let fifo = dir.path().join("node.pid");
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let fifo_clone = fifo.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(read_pid_file_raw(&fifo_clone));
+        });
+
+        let result = rx
+            .recv_timeout(std::time::Duration::from_millis(500))
+            .expect("FIFO read must fail immediately without blocking");
+        assert!(matches!(
+            result,
+            Err(ProcessCollectError::PidFileUnavailable)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn selector_command_times_out_and_kills_child() {
+        let started = std::time::Instant::now();
+        let error = run_command_with_timeout(
+            "sh",
+            &["-c", "sleep 5; echo after"],
+            std::time::Duration::from_millis(50),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(500),
+            "command timeout took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn sanitize_process_cpu_percent_rejects_non_finite_and_preserves_multicore_above_100() {
+        assert_eq!(sanitize_process_cpu_percent(f32::NAN), None);
+        assert_eq!(sanitize_process_cpu_percent(f32::INFINITY), None);
+        assert_eq!(sanitize_process_cpu_percent(f32::NEG_INFINITY), None);
+        assert_eq!(sanitize_process_cpu_percent(-1.5), Some(0.0));
+        assert_eq!(sanitize_process_cpu_percent(250.5), Some(250.5));
     }
 }

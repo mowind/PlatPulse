@@ -101,16 +101,28 @@ async fn store_closing<A: RpcAdapter>(
         previous.as_ref(),
         at,
     );
-    let mut report = crate::collector::collect_report_with_data_directories(
+    let (host, processes) = crate::collector::collect_host_and_processes_blocking(
+        validated.inventory.clone(),
+        at,
+        crate::collector::clock_skew_error(at, clock_skew_message),
+    )
+    .await?;
+    let mut report = crate::collector::assemble_report_with_samples(
         config,
-        boot.agent_id,
-        boot.agent_epoch,
-        boot_id,
-        boot.report_sequence + 1,
+        crate::collector::ReportIdentity {
+            agent_id: boot.agent_id,
+            agent_epoch: boot.agent_epoch,
+            boot_id,
+            sequence: boot.report_sequence + 1,
+        },
         validated.inventory,
         adapter,
-        crate::collector::clock_skew_error(at, clock_skew_message),
-        &data_directories,
+        crate::collector::SampledObservations {
+            host,
+            processes,
+            attempted: at,
+            data_directories: &data_directories,
+        },
     )?;
     if let Some(previous) = previous.as_ref() {
         match evidence {

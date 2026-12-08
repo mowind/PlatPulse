@@ -386,9 +386,43 @@ pub async fn run_agent(args: &RunArgs) -> Result<crate::runtime::RuntimeExit, Ag
         .map_err(|error| AgentCliError::Collection(error.to_string()))?;
     }
     let adapter = AlloyRpcAdapter;
-    crate::collector::recover_previous_boot_with_permit(&config, &adapter, write_permit.clone())
-        .await
-        .map_err(|error| AgentCliError::Collection(error.to_string()))?;
+    let drain_deadline = std::time::Duration::from_millis(args.drain_deadline_ms);
+    let mut signal_received = false;
+    let recovery_result = {
+        let mut recovery = std::pin::pin!(crate::collector::recover_previous_boot_with_permit(
+            &config,
+            &adapter,
+            write_permit.clone(),
+        ));
+        tokio::select! {
+            result = &mut recovery => result,
+            _ = shutdown_signals.recv() => {
+                signal_received = true;
+                tracing::warn!(
+                    "Agent received a shutdown signal during startup recovery; waiting up to {}ms for recovery to finish",
+                    args.drain_deadline_ms
+                );
+                match tokio::time::timeout(drain_deadline, &mut recovery).await {
+                    Ok(result) => result,
+                    Err(_) => {
+                        tracing::warn!(
+                            outcome = "startup_recovery_interrupted",
+                            "Agent stopped during startup recovery after shutdown signal exceeded drain deadline"
+                        );
+                        return Ok(crate::runtime::RuntimeExit {
+                            reason: crate::runtime::ExitReason::FailClosed {
+                                stage: "startup recovery",
+                            },
+                            closing: None,
+                            closing_error: None,
+                            delivery_error: None,
+                        });
+                    }
+                }
+            }
+        }
+    };
+    recovery_result.map_err(|error| AgentCliError::Collection(error.to_string()))?;
     let node_ids = validated
         .inventory
         .nodes
@@ -405,20 +439,31 @@ pub async fn run_agent(args: &RunArgs) -> Result<crate::runtime::RuntimeExit, Ag
             crate::reporting::HttpReportTransport::from_config(&config)
                 .map_err(|error| AgentCliError::Collection(error.to_string()))?,
         );
-    crate::runtime::run(
-        &crate::runtime::ProductionWorkerFactory,
-        shutdown_signals.recv(),
-        crate::runtime::RuntimeInput {
-            config,
-            validated,
-            node_ids,
-            write_permit,
-            drain_deadline: std::time::Duration::from_millis(args.drain_deadline_ms),
-            sender_deadline: std::time::Duration::from_millis(args.sender_deadline_ms),
-        },
-        report_transport,
-    )
-    .await
+    let runtime_input = crate::runtime::RuntimeInput {
+        config,
+        validated,
+        node_ids,
+        write_permit,
+        drain_deadline,
+        sender_deadline: std::time::Duration::from_millis(args.sender_deadline_ms),
+    };
+    if signal_received {
+        crate::runtime::run(
+            &crate::runtime::ProductionWorkerFactory,
+            std::future::ready(()),
+            runtime_input,
+            report_transport,
+        )
+        .await
+    } else {
+        crate::runtime::run(
+            &crate::runtime::ProductionWorkerFactory,
+            shutdown_signals.recv(),
+            runtime_input,
+            report_transport,
+        )
+        .await
+    }
 }
 
 /// Remove Block Summaries whose chain timestamp is outside the AgentReport v1

@@ -100,10 +100,10 @@ pub struct HttpReportTransport {
 impl HttpReportTransport {
     pub fn from_config(config: &AgentConfig) -> Result<Self, ReportStoreError> {
         Ok(Self {
-            client: reqwest::Client::builder()
-                .user_agent(format!("platpulse-agent/{}", crate::VERSION))
-                .build()
-                .map_err(|error| ReportStoreError::Delivery(error.to_string()))?,
+            client: crate::http_client::build_agent_http_client(
+                crate::http_client::AGENT_HTTP_TIMEOUT,
+            )
+            .map_err(|error| ReportStoreError::Delivery(error.to_string()))?,
             url: format!(
                 "{}{}",
                 config.server_url,
@@ -143,17 +143,19 @@ impl ReportTransport for HttpReportTransport {
                 .await
                 .map_err(|error| ReportStoreError::Delivery(error.to_string()))?;
             let status = response.status();
-            let bytes = response
-                .bytes()
-                .await
-                .map_err(|error| ReportStoreError::Delivery(error.to_string()))?;
+            let bytes = crate::http_client::read_bounded_body(
+                response,
+                crate::http_client::MAX_AGENT_RESPONSE_BYTES,
+            )
+            .await
+            .map_err(|error| ReportStoreError::Delivery(error.to_string()))?;
             if !status.is_success() {
                 return Err(ReportStoreError::Delivery(format!(
                     "server returned HTTP {}",
                     status.as_u16()
                 )));
             }
-            Ok(bytes.to_vec())
+            Ok(bytes)
         })
     }
 }
@@ -226,6 +228,15 @@ pub(crate) fn into_v1_snapshot(report: AgentReport<InventoryDeclaration>) -> Age
         nodes: report.nodes,
         block_summaries: report.block_summaries,
         history_gaps: report.history_gaps,
+    }
+}
+
+/// Decode a stored v1 or v2 report body into the transient local v1 snapshot.
+pub(crate) fn decode_report_snapshot(body: &[u8]) -> Result<AgentReport, serde_json::Error> {
+    if report_protocol_major(body) == platpulse_core::protocol::PROTOCOL_VERSION_V2 {
+        serde_json::from_slice::<AgentReport<InventoryDeclaration>>(body).map(into_v1_snapshot)
+    } else {
+        serde_json::from_slice::<AgentReport>(body)
     }
 }
 
@@ -3314,6 +3325,77 @@ mod delivery_tests {
             Err(ReportStoreError::StoreFatal(_))
         ));
         assert!(transport.bodies.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn send_oldest_returns_store_fatal_immediately_on_receipt_conflict() {
+        let mut store = test_store().await;
+        let v1_report: AgentReport = serde_json::from_slice(&report_body(9)).unwrap();
+        let v2_report = into_v2_report(&v1_report);
+        let id = v2_report.report_id.to_string();
+        let v2_body = serde_json::to_vec(&v2_report).unwrap();
+        persist_immutable_report(&mut store, &v2_body)
+            .await
+            .unwrap();
+
+        // Seed an accepted revision 1 with fingerprint 0xaa..aa, then have the
+        // Server receipt claim revision 1 with a conflicting fingerprint 0xbb..bb.
+        let mut tx = store.write().await.unwrap();
+        crate::inventory_declaration::record_inventory_acceptance(
+            &mut tx,
+            1,
+            &format!("0x{}", "a".repeat(64)),
+            "0195f2a1-0001-4001-8001-000000000001",
+            "2026-08-12T08:59:00Z",
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+
+        let nodes = v2_report
+            .inventory
+            .nodes
+            .iter()
+            .map(|node| {
+                serde_json::json!({
+                    "node_id": node.node_id,
+                    "current": "accepted",
+                    "accepted_component_revisions": [],
+                    "rejections": []
+                })
+            })
+            .collect::<Vec<_>>();
+        let conflicting_receipt = serde_json::to_vec(&serde_json::json!({
+            "receipt": {
+                "report_id": id,
+                "disposition": "accepted",
+                "report_body_sha256": format!("0x{}", hex::encode(Sha256::digest(&v2_body))),
+                "server_version": "0.3.0",
+                "supported_protocol_majors": [1, 2],
+                "server_time": "2026-08-12T09:00:00Z",
+                "inventory": {
+                    "disposition": "accepted",
+                    "acceptance": {
+                        "revision": 1,
+                        "fingerprint": format!("0x{}", "b".repeat(64))
+                    }
+                },
+                "rejections": [],
+                "nodes": nodes,
+                "samples": []
+            }
+        }))
+        .unwrap();
+        let transport = FakeTransport {
+            bodies: Arc::new(Mutex::new(Vec::new())),
+            responses: Arc::new(Mutex::new(vec![Ok(conflicting_receipt)])),
+        };
+
+        assert!(matches!(
+            crate::spool::send_oldest_unbounded(&mut store, &transport).await,
+            Err(ReportStoreError::StoreFatal(_))
+        ));
+        assert_eq!(store_fatal_flag(&mut store).await, 1);
     }
 
     /// Issue #269 acceptance: with thousands of Reports and ~100 MiB queued, one

@@ -202,24 +202,53 @@ fn file_system_capacity(_path: &Path) -> io::Result<u64> {
 }
 
 fn sum_directory(path: &Path, cancelled: &AtomicBool) -> io::Result<u64> {
+    sum_directory_with(path, cancelled, true, &mut |entry_path| {
+        fs::symlink_metadata(entry_path)
+    })
+}
+
+fn sum_directory_with(
+    path: &Path,
+    cancelled: &AtomicBool,
+    is_root: bool,
+    symlink_metadata: &mut impl FnMut(&Path) -> io::Result<fs::Metadata>,
+) -> io::Result<u64> {
     if cancelled.load(Ordering::Acquire) {
         return Err(io::Error::new(io::ErrorKind::Interrupted, "scan cancelled"));
     }
+    let entries = match fs::read_dir(path) {
+        Ok(entries) => entries,
+        Err(error) if !is_root && error.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error),
+    };
     let mut total = 0_u64;
-    for entry in fs::read_dir(path)? {
+    for entry in entries {
         if cancelled.load(Ordering::Acquire) {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "scan cancelled"));
         }
-        let entry = entry?;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
         let entry_path = entry.path();
-        let metadata = fs::symlink_metadata(&entry_path)?;
+        let metadata = match symlink_metadata(&entry_path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
         let file_type = metadata.file_type();
         if file_type.is_symlink() {
             continue;
         }
         if file_type.is_dir() {
             total = total
-                .checked_add(sum_directory(&entry_path, cancelled)?)
+                .checked_add(sum_directory_with(
+                    &entry_path,
+                    cancelled,
+                    false,
+                    symlink_metadata,
+                )?)
                 .ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidData, "data directory size overflow")
                 })?;
@@ -266,5 +295,40 @@ mod tests {
             assert!(value.latest.is_none());
             assert!(!value.error.unwrap().message.contains("node-data-secret"));
         }
+    }
+
+    #[test]
+    fn skips_transient_not_found_entries_while_failing_on_missing_root() {
+        let dir = tempdir().unwrap();
+        let missing = dir.path().join("missing-root");
+        let missing_obs = collect(&missing, "2026-08-12T10:00:00Z".parse().unwrap());
+        assert_eq!(missing_obs.status, ComponentStatus::Error);
+
+        let root = dir.path().join("chaindata");
+        fs::create_dir_all(root.join("vanished_dir")).unwrap();
+        fs::write(root.join("keep"), [0_u8; 7]).unwrap();
+        fs::write(root.join("vanished.sst"), [0_u8; 100]).unwrap();
+
+        let cancelled = AtomicBool::new(false);
+        let vanished_file = root.join("vanished.sst");
+        let vanished_dir = root.join("vanished_dir");
+        let mut metadata_calls = 0_usize;
+        let total = sum_directory_with(&root, &cancelled, true, &mut |entry_path| {
+            metadata_calls += 1;
+            if entry_path == vanished_file {
+                let _ = fs::remove_file(entry_path);
+            }
+            let meta = fs::symlink_metadata(entry_path);
+            if entry_path == vanished_dir && meta.is_ok() {
+                // Remove after metadata succeeds so fs::read_dir on the child
+                // hits a real ErrorKind::NotFound.
+                let _ = fs::remove_dir(entry_path);
+            }
+            meta
+        })
+        .unwrap();
+
+        assert!(metadata_calls >= 3);
+        assert_eq!(total, 7);
     }
 }
