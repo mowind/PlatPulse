@@ -837,10 +837,10 @@ describe('Expected identity tuple editor', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Confirm tuple update' }))
 
     const written = await within(tuplePanel()).findByText('Updated Written tuple.')
-    expect(written.className).toContain('text-success')
+    expect(written.className).toContain('text-success-text')
     const notice = readBackNotice() as HTMLElement
     expect(notice.textContent).toMatch(/could not be read back/)
-    expect(notice.closest('.text-success')).toBeNull()
+    expect(notice.closest('.text-success-text')).toBeNull()
     expect(notice.getAttribute('role')).toBeNull()
     // A warning beside the write's result, in the warning tone.
     expect(notice.className).toMatch(/border-warning/)

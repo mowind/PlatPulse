@@ -358,10 +358,10 @@ for (const theme of ['light', 'dark'] as const) {
 
       const written = panel.getByText('Display name is now "Node A written".', { exact: true })
       await expect(written).toBeVisible()
-      await expect(written).toHaveClass(/text-success/)
+      await expect(written).toHaveClass(/text-success-text/)
       const notice = panel.locator('[data-slot="read-back-failed"]')
       await expect(notice).toContainText('could not be read back')
-      await expect(notice).not.toHaveClass(/text-success/)
+      await expect(notice).not.toHaveClass(/text-success-text/)
       await expect(notice).not.toHaveAttribute('role', /.+/)
       // One page-level refresh alert, not a second copy in the editor.
       await expect(page.getByText(/Failed to refresh; showing the last/)).toHaveCount(1)
@@ -403,10 +403,10 @@ for (const theme of ['light', 'dark'] as const) {
 
       const written = panel.getByText('Updated PlatON E2E written.', { exact: true })
       await expect(written).toBeVisible()
-      await expect(written).toHaveClass(/text-success/)
+      await expect(written).toHaveClass(/text-success-text/)
       const notice = panel.locator('[data-slot="read-back-failed"]')
       await expect(notice).toContainText('could not be read back')
-      await expect(notice).not.toHaveClass(/text-success/)
+      await expect(notice).not.toHaveClass(/text-success-text/)
       await expect(page.getByText(/Failed to refresh; showing the last/)).toHaveCount(1)
       await expect(panel.getByText('PlatON E2E Network', { exact: true })).toBeVisible()
       await expect(panel.getByRole('textbox')).toHaveCount(0)

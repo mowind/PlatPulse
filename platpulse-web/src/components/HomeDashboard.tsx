@@ -350,7 +350,7 @@ export default function HomeDashboard({
           <p
             data-slot="home-filter-notice"
             role="status"
-            className="rounded-md border-none bg-amber-400/10 px-4 py-3 text-xs [overflow-wrap:anywhere] text-amber-600 dark:text-amber-400"
+            className="rounded-md border-none bg-amber-400/10 px-4 py-3 text-xs [overflow-wrap:anywhere] text-warning-text"
           >
             {rejectedFilterNotice(rejectedFilters)}
           </p>
@@ -364,7 +364,7 @@ export default function HomeDashboard({
           <p
             data-slot="home-return-notice"
             role="status"
-            className="rounded-md border-none bg-amber-400/10 px-4 py-3 text-xs [overflow-wrap:anywhere] text-amber-600 dark:text-amber-400"
+            className="rounded-md border-none bg-amber-400/10 px-4 py-3 text-xs [overflow-wrap:anywhere] text-warning-text"
           >
             {returnNotice}
           </p>

@@ -64,7 +64,7 @@ export function MetricWindowSelector({ value, onChange, className }: {
               'inline-flex min-h-11 min-w-11 flex-1 items-center justify-center rounded-sm px-2 text-xs font-medium tabular-nums transition-colors',
               'focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring',
               selected
-                ? 'bg-background text-emerald-600 dark:bg-input/30 dark:text-emerald-500'
+                ? 'bg-background text-emerald-700 dark:bg-input/30 dark:text-emerald-400'
                 : 'text-muted-foreground hover:text-foreground',
             )}
           >

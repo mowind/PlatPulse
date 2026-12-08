@@ -274,7 +274,7 @@ export function HomeToolbar({
             >
               <TabsTrigger
                 value="all"
-                className="min-h-0 h-6.5 shrink-0 flex-none rounded-sm border-none text-xs shadow-none data-[state=active]:text-emerald-600 dark:data-[state=active]:text-emerald-600"
+                className="min-h-0 h-6.5 shrink-0 flex-none rounded-sm border-none text-xs shadow-none data-[state=active]:text-emerald-700 dark:data-[state=active]:text-emerald-400"
               >
                 All Networks
               </TabsTrigger>
@@ -282,7 +282,7 @@ export function HomeToolbar({
                 <TabsTrigger
                   key={network.networkKey}
                   value={network.networkKey}
-                  className="min-h-0 h-6.5 shrink-0 flex-none rounded-sm border-none text-xs shadow-none data-[state=active]:text-emerald-600 dark:data-[state=active]:text-emerald-600"
+                  className="min-h-0 h-6.5 shrink-0 flex-none rounded-sm border-none text-xs shadow-none data-[state=active]:text-emerald-700 dark:data-[state=active]:text-emerald-400"
                 >
                   {network.displayName}
                 </TabsTrigger>

@@ -93,7 +93,7 @@ export default function AdminNetworksList() {
         }
       />
       {notice && (
-        <p className="text-sm text-success" role="status">
+        <p className="text-sm text-success-text" role="status">
           {notice}
         </p>
       )}
@@ -1002,7 +1002,7 @@ function IdentityTuplePanel({
           earlierWriteInProgress
             ? 'mt-3 text-sm text-muted-foreground'
             : message && !submitting
-              ? 'mt-3 text-sm text-success'
+              ? 'mt-3 text-sm text-success-text'
               : 'sr-only'
         }
         role="status"

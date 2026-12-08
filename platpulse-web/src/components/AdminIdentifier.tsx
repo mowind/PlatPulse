@@ -148,7 +148,7 @@ function IdentifierValue({ value, label, slot }: { value: string; label: string;
         </Button>
         <span
           role="status"
-          className={cn('text-xs', copyState === 'failed' ? 'text-destructive' : 'text-success')}
+          className={cn('text-xs', copyState === 'failed' ? 'text-destructive' : 'text-success-text')}
         >
           {copyState === 'copied' && 'Copied to clipboard.'}
           {copyState === 'failed' && 'Copy unavailable; select the full ' + label + ' shown here.'}

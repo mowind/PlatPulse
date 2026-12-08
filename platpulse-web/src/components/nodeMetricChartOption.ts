@@ -21,10 +21,9 @@ import type { MetricObservation } from '../metricCoverage'
  *      clock instead of waiting for a DOM caption underneath.
  */
 
-/** Emerald's series palette (LoadChart.vue:47-59). CPU and memory are both the
- *  theme's coral, exactly as upstream paints its CPU and RAM curves; PlatPulse
- *  adopts coral as a data-series colour, so status red stays `--destructive` and
- *  an error is never mistaken for a curve. */
+/** Metric six-chart series palette: CPU keeps Emerald coral while Process
+ *  memory takes teal so adjacent charts read apart, Upload aligns with Host
+ *  resources emerald, and status red remains `--destructive`. */
 export type MetricSeriesKey =
   | 'cpu'
   | 'memory'
@@ -37,11 +36,11 @@ export type MetricSeriesKey =
 
 export const METRIC_SERIES_COLORS: Record<MetricSeriesKey, string> = {
   cpu: '#FF6B6B',
-  memory: '#FF6B6B',
+  memory: '#2DD4BF',
   blockInterval: '#FFB347',
   transactions: '#A78BFA',
   download: '#60A5FA',
-  upload: '#A78BFA',
+  upload: '#10B981',
   inbound: '#FF6B6B',
   outbound: '#4ECDC4',
 }

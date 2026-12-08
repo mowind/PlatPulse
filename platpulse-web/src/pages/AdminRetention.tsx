@@ -57,7 +57,7 @@ const LABEL = 'text-xs font-medium tracking-wider text-muted-foreground'
 const LINK = 'inline-flex min-h-11 items-center underline underline-offset-4'
 const FIELD = 'flex flex-col gap-1'
 const CONSEQUENCE = 'min-w-0 rounded-md border bg-muted/40 p-3 text-xs break-words text-muted-foreground'
-const NOTICE = 'rounded-md border border-success/30 bg-success/10 p-3 text-sm text-success'
+const NOTICE = 'rounded-md border border-success/30 bg-success/10 p-3 text-sm text-success-text'
 const ERROR = 'rounded-md border border-destructive/30 bg-destructive/10 p-3 text-sm text-destructive'
 const INLINE_CODE = 'rounded-sm border bg-muted px-1 py-0.5 text-[11px]'
 

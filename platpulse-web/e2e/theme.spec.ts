@@ -370,8 +370,24 @@ async function expectBorderless(card: Locator) {
 }
 
 async function expectQuietShadow(card: Locator) {
-  // Emerald permits either no shadow or its transparent 1px outline at rest.
-  await expect(card).toHaveCSS('box-shadow', /^(none|rgba\(0, 0, 0, 0\) 0px 0px 0px 1px)$/)
+  // Translucent cards keep a subtle resting hairline (ring/whisper shadow) and
+  // zero CSS border, distinct from the interactive Emerald hover halo.
+  const shadow = await card.evaluate((element) => getComputedStyle(element).boxShadow)
+  expect(shadow).not.toBe('none')
+  const hasEmeraldGlow = await card.evaluate((element) => {
+    const canvas = document.createElement('canvas')
+    canvas.width = canvas.height = 1
+    const context = canvas.getContext('2d')!
+    for (const match of getComputedStyle(element).boxShadow.matchAll(/(rgba?\([^)]*\)|oklch\([^)]*\)|oklab\([^)]*\))/g)) {
+      context.clearRect(0, 0, 1, 1)
+      context.fillStyle = match[1]
+      context.fillRect(0, 0, 1, 1)
+      const [r, g, b, a] = context.getImageData(0, 0, 1, 1).data
+      if (a > 0 && g > r + 20 && g > b + 20) return true
+    }
+    return false
+  })
+  expect(hasEmeraldGlow, 'resting card does not display emerald hover halo: ' + shadow).toBe(false)
 }
 
 for (const theme of ['light', 'dark'] as const) {
@@ -392,8 +408,21 @@ for (const theme of ['light', 'dark'] as const) {
     const background40 = await normalizedStyle(page, 'background-color', theme === 'light'
       ? 'rgba(255, 255, 255, 0.4)' : 'oklch(0.141 0.005 285.823 / 0.4)')
     const font = await normalizedStyle(page, 'font-family', PUBLIC_FONT)
-    const glow = await normalizedStyle(page, 'box-shadow',
-      '0 0 20px oklch(0.596 0.145 163.225 / 10%), 0 0 0 1px oklch(0.596 0.145 163.225 / 10%)')
+    const expectHoveredGlow = async (card: Locator) => {
+      await expect.poll(async () => card.evaluate((element) => {
+        const canvas = document.createElement('canvas')
+        canvas.width = canvas.height = 1
+        const context = canvas.getContext('2d')!
+        for (const match of getComputedStyle(element).boxShadow.matchAll(/(rgba?\([^)]*\)|oklch\([^)]*\)|oklab\([^)]*\))/g)) {
+          context.clearRect(0, 0, 1, 1)
+          context.fillStyle = match[1]
+          context.fillRect(0, 0, 1, 1)
+          const [r, g, b, a] = context.getImageData(0, 0, 1, 1).data
+          if (a > 0 && g > r + 20 && g > b + 20) return true
+        }
+        return false
+      })).toBe(true)
+    }
 
     async function checkCard(card: Locator, options: { lifts?: boolean; resting?: string; interactive?: boolean } = {}) {
       const { lifts = false, resting = background, interactive = false } = options
@@ -405,6 +434,7 @@ for (const theme of ['light', 'dark'] as const) {
       await expect(card).toHaveCSS('backdrop-filter', 'none')
       await expect(card).toHaveCSS('background-image', 'none')
       await expectQuietShadow(card)
+      const restingShadow = await card.evaluate((element) => getComputedStyle(element).boxShadow)
       await expect(card).toHaveCSS('transform', 'none')
       await card.hover()
       // Only a card that actually navigates or acts may go opaque on hover; a
@@ -412,10 +442,10 @@ for (const theme of ['light', 'dark'] as const) {
       await expectComputedColor(card, 'background-color', interactive && hoverCapable ? opaque : resting)
       await expectBorderless(card)
       if (hoverCapable && lifts) {
-        await expectComputedColor(card, 'box-shadow', glow)
+        await expectHoveredGlow(card)
         await expectLiftedUp(card, 2)
       } else {
-        await expectQuietShadow(card)
+        await expect(card).toHaveCSS('box-shadow', restingShadow)
         await expect(card).toHaveCSS('transform', 'none')
       }
     }
@@ -488,7 +518,7 @@ for (const theme of ['light', 'dark'] as const) {
     await expect(nodeCard).toHaveCSS('transform', 'none')
     await expect(nodeCard).toHaveCSS('transition-duration', '0s')
     await expectComputedColor(nodeCard, 'background-color', hoverCapable ? opaque : background)
-    if (hoverCapable) await expectComputedColor(nodeCard, 'box-shadow', glow)
+    if (hoverCapable) await expectHoveredGlow(nodeCard)
     await expectNoHorizontalOverflow(page)
 
     // SPA navigation keeps Emerald typography and surfaces, not the public data shell.

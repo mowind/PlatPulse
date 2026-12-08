@@ -33,8 +33,8 @@ export const HOST_NETWORK_SPEED_NAME =
   "Host network speed: this Agent Host's own interface throughput, shared with every Node the Host reports for — not a rate attributable to this Node alone"
 
 export const RATE_DIRECTION_CLASSES = {
-  upload: 'text-emerald-600 dark:text-emerald-400',
-  download: 'text-sky-600 dark:text-sky-400',
+  upload: 'text-emerald-700 dark:text-emerald-400',
+  download: 'text-sky-700 dark:text-sky-400',
 } as const
 
 type ResourceMetric = {

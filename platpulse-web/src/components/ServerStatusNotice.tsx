@@ -27,7 +27,7 @@ export function ServerStatusNotice() {
   if (status === 'live') return null
   return (
     <p
-      className="mx-4 mb-4 rounded-md border border-warning/40 bg-warning/10 px-4 py-3 text-sm text-warning-foreground dark:text-warning"
+      className="mx-4 mb-4 rounded-md border border-warning/40 bg-warning/10 px-4 py-3 text-sm text-warning-text"
       aria-live="polite"
     >
       {status === 'checking' ? 'Checking server status…' : 'Server is temporarily unavailable. Retrying automatically.'}

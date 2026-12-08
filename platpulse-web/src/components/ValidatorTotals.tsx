@@ -1,5 +1,5 @@
 import type { PublicNetwork } from '../api/generated'
-import { Blocks, Coins, Info } from 'lucide-react'
+import { Info } from 'lucide-react'
 import { formatAmountExact, formatAmountOverview, sumKnownAmounts } from '../lib/amount'
 import { ExactAmount } from './ExactAmount'
 import { SummaryMetricCard } from './SummaryMetricCard'
@@ -136,9 +136,9 @@ export function ValidatorTotalCard({ networks, metric, availability = 'ready', l
   const shown = metric === 'blocks' ? <ExactAmount value={exact} split /> : formatAmountOverview(total.knownSum)
   // The marker slot owns the placement of this control (SummaryMetricCard); the
   // trigger carries no offset of its own, so all six glyphs line up.
-  return <SummaryMetricCard label={label} value={shown} caption={caption} icon={metric === 'blocks' ? Blocks : Coins}
+  return <SummaryMetricCard label={label} value={shown} caption={caption}
     action={<Dialog>
-      <DialogTrigger asChild><Button variant="ghost" size="icon" className="shrink-0" aria-label={label + ' breakdown and exact values'}><Info className="size-[18px]" strokeWidth={2} aria-hidden="true" data-icon={label} /></Button></DialogTrigger>
+      <DialogTrigger asChild><Button variant="ghost" size="icon" className="shrink-0 text-muted-foreground hover:text-foreground" aria-label={label + ' breakdown and exact values'}><Info className="size-[18px]" strokeWidth={2} aria-hidden="true" data-icon={label} /></Button></DialogTrigger>
       <DialogContent className="max-h-[85dvh] overflow-y-auto rounded-md shadow-sm">
         <DialogHeader className="pr-10 text-left">
           <DialogTitle>{label} — Breakdown</DialogTitle>

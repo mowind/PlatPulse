@@ -119,7 +119,7 @@ export function noticesMarkerTone(notices: readonly Pick<DetailNotice, 'tone'>[]
 
 const MARKER_TONE_CLASS: Record<DetailMarkerTone, string> = {
   neutral: 'border-border bg-muted text-foreground',
-  warning: 'border-transparent bg-warning/15 text-foreground',
+  warning: 'border-warning/30 bg-warning/15 text-warning-text',
   error: 'border-transparent bg-destructive/10 text-destructive',
 }
 

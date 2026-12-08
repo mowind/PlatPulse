@@ -1,5 +1,6 @@
-import { Check, X, Clock, CircleHelp, Ban, TriangleAlert, CircleMinus, Ellipsis, Pause, RotateCw, ArrowRight, Circle, type LucideIcon } from 'lucide-react'
+import { Check, X, Clock, CircleHelp, Ban, TriangleAlert, CircleMinus, Ellipsis, Pause, RotateCw, ArrowRight, Circle, Globe, Lock, type LucideIcon } from 'lucide-react'
 import type { NodeCurrencyState } from '../api/generated'
+import { cn } from '../lib/utils'
 import { Badge } from './ui/badge'
 
 // Status display with text plus icon (webui.md §2.1, §10.3): color is
@@ -55,6 +56,32 @@ const STATUS_ICONS: Record<string, LucideIcon> = {
   Verified: Check,
   'Verification failed': X,
   'Not verified': Clock,
+  Matched: Check,
+  Mismatched: TriangleAlert,
+  Active: Check,
+  Retired: Ban,
+  Enabled: Check,
+  Revoked: Ban,
+  Acknowledged: Check,
+  'Awaiting acknowledgment': Clock,
+  Open: TriangleAlert,
+  Ended: CircleMinus,
+  Public: Globe,
+  Private: Lock,
+  Expired: Clock,
+  Partial: TriangleAlert,
+  Loading: Ellipsis,
+  'Never observed': CircleHelp,
+  'Not read back': Clock,
+  'Outcome unknown': CircleHelp,
+  Pending: Ellipsis,
+  Resolved: Check,
+  Silenced: Pause,
+  Scheduled: Clock,
+  'In progress': RotateCw,
+  Completed: Check,
+  Unavailable: CircleHelp,
+  'Current identity': Check,
 }
 
 /** Server component states map onto the WebUI collection vocabulary. */
@@ -147,6 +174,13 @@ export function formatUtcDateTime(value: Date | string | null | undefined): stri
   }).format(date)
 }
 
+const STATUS_BADGE_TONE_CLASS = {
+  ok: 'border-emerald-600/20 bg-emerald-600/8 text-emerald-700 dark:border-emerald-400/25 dark:bg-emerald-400/10 dark:text-emerald-400',
+  warning: 'border-amber-600/25 bg-amber-500/10 text-warning-text dark:border-amber-400/25 dark:bg-amber-400/10',
+  error: 'border-destructive/25 bg-destructive/10 text-destructive-text dark:border-destructive/30 dark:bg-destructive/15',
+  neutral: 'border-border/70 bg-muted/45 text-muted-foreground',
+} as const
+
 /**
  * Emerald chip: the Badge primitive with a leading status glyph. Text carries
  * the meaning and colour only supplements it (webui.md §2.1, §10.3).
@@ -159,12 +193,13 @@ export function StatusBadge({
   tone?: 'ok' | 'warning' | 'error' | 'neutral'
 }) {
   const Icon = STATUS_ICONS[status] ?? Circle
+  const resolvedTone = tone ?? 'neutral'
   return (
     <Badge
       data-slot="status-badge"
-      data-tone={tone ?? 'neutral'}
-      variant={tone === 'error' ? 'destructive' : tone === 'ok' ? 'secondary' : 'outline'}
-      className="gap-1"
+      data-tone={resolvedTone}
+      variant="outline"
+      className={cn('gap-1', STATUS_BADGE_TONE_CLASS[resolvedTone])}
     >
       <Icon size={12} strokeWidth={2} aria-hidden="true" />
       <span>{status}</span>

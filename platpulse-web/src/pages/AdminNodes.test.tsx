@@ -1304,12 +1304,12 @@ describe('PAGE-ADMIN-NODES (Node inventory)', () => {
 
       // The write's own result, in the success tone, says only what was written.
       const written = await within(metadataPanel()).findByText('Display name is now "Unread".')
-      expect(written.className).toContain('text-success')
+      expect(written.className).toContain('text-success-text')
       // The failed read-back is its own notice, never painted as success and
       // never a second copy of the page's refresh alert.
       const notice = readBackNotice() as HTMLElement
       expect(notice.textContent).toMatch(/could not be read back/)
-      expect(notice.closest('.text-success')).toBeNull()
+      expect(notice.closest('.text-success-text')).toBeNull()
       expect(notice.getAttribute('role')).toBeNull()
       // A warning beside the write's result, in the warning tone.
       expect(notice.className).toMatch(/border-warning/)
@@ -1331,7 +1331,7 @@ describe('PAGE-ADMIN-NODES (Node inventory)', () => {
       await waitFor(() => expect(readBackNotice()).toBeNull())
       expect(within(metadataPanel()).getByText('Unread')).toBeTruthy()
       // The write's result stands; nothing turned it into a failure.
-      expect(within(metadataPanel()).getByText('Display name is now "Unread".').className).toContain('text-success')
+      expect(within(metadataPanel()).getByText('Display name is now "Unread".').className).toContain('text-success-text')
       expect(screen.queryByText(/Failed to refresh; showing the last/)).toBeNull()
       expect(metadataWrites(fetchMock)).toBe(1)
     })

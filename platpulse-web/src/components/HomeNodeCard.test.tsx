@@ -140,4 +140,31 @@ describe('HomeNodeCard Disclosures and Dialog', () => {
     expect(within(dialog).getByText(RESYNC_DISCLOSURES.target)).toBeTruthy()
     expect(within(dialog).getByText(RESYNC_DISCLOSURES.percentageUnavailable)).toBeTruthy()
   })
+
+  it('keeps dark-mode status rings on bad and warn cards instead of resetting them with dark:shadow-none', () => {
+    const { container } = render(
+      <MemoryRouter>
+        <>
+          <HomeNodeCard
+            network={mockNetwork}
+            node={{ ...mockNode, nodeId: 'bad-node', health: 'unhealthy', healthReason: 'RPC failed' }}
+            linkState={linkState}
+          />
+          <HomeNodeCard
+            network={mockNetwork}
+            node={{ ...mockNode, nodeId: 'warn-node', health: 'unknown', healthReason: 'No report' }}
+            linkState={linkState}
+          />
+        </>
+      </MemoryRouter>,
+    )
+
+    const cards = container.querySelectorAll('[data-slot="node-card"]')
+    expect(cards[0]?.className).toContain('ring-red-600/25')
+    expect(cards[0]?.className).toContain('dark:ring-red-500/25')
+    expect(cards[0]?.className).not.toContain('dark:ring-white/[0.06]')
+    expect(cards[1]?.className).toContain('ring-amber-500/30')
+    expect(cards[1]?.className).toContain('dark:ring-amber-400/25')
+    expect(cards[1]?.className).not.toContain('dark:ring-white/[0.06]')
+  })
 })

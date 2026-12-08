@@ -109,7 +109,7 @@ export default function AdminSessions() {
           ref={feedbackRef}
           role="status"
           tabIndex={-1}
-          className="rounded-md outline-none border border-success/30 bg-success/10 px-4 py-3 text-sm text-success [overflow-wrap:anywhere]"
+          className="rounded-md outline-none border border-success/30 bg-success/10 px-4 py-3 text-sm text-success-text [overflow-wrap:anywhere]"
         >
           {message}
         </p>

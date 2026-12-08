@@ -1530,7 +1530,7 @@ function MetadataPanel({
               </span>
             )}
             <span
-              className={message && !submitting ? 'mt-1 block text-sm text-success' : 'sr-only'}
+              className={message && !submitting ? 'mt-1 block text-sm text-success-text' : 'sr-only'}
               role="status"
             >
               {submitting ? 'Saving the display name…' : message}

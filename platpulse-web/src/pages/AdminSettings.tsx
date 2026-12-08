@@ -51,7 +51,7 @@ const RISK = 'min-w-0 rounded-md border border-warning/40 bg-warning/10 p-3 text
 const HELP = 'text-xs text-muted-foreground'
 const TEXT_LINK = 'inline-flex min-h-11 min-w-11 items-center text-sm font-medium text-primary hover:underline'
 const FIELD = 'flex flex-col gap-1'
-const NOTICE = 'rounded-md border border-success/30 bg-success/10 p-3 text-sm text-success'
+const NOTICE = 'rounded-md border border-success/30 bg-success/10 p-3 text-sm text-success-text'
 const ERROR = 'rounded-md border border-destructive/30 bg-destructive/10 p-3 text-sm text-destructive'
 /** Compact metadata field group: two columns on phones, four on wider
  * screens; long values take a double-width cell. */
@@ -583,7 +583,7 @@ function GeoProviderSettings({ generation, csrfToken }: SettingsSectionProps) {
                   {' '}{candidate.label}
                 </label>
                 {candidate.sends_peer_addresses && (
-                  <small className="pl-7 text-xs text-foreground">{/* pl-7 aligns under the label text, past the radio */}<strong className="font-semibold text-warning-foreground dark:text-warning">Privacy:</strong> Sends observed Peer public IPs to a third party.</small>
+                  <small className="pl-7 text-xs text-foreground">{/* pl-7 aligns under the label text, past the radio */}<strong className="font-semibold text-warning-text">Privacy:</strong> Sends observed Peer public IPs to a third party.</small>
                 )}
                 {candidate.unavailable_reason && (
                   <small className="pl-7 text-xs text-muted-foreground"> {candidate.unavailable_reason}</small>

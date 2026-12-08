@@ -109,8 +109,8 @@ export function NodePage() {
 
   if (resetting) return <section className={PAGE}><RealtimeNotice realtime={realtime} /><p role="status" className="mt-3 text-sm text-muted-foreground">Revalidating Node access…</p></section>
   if (nodeQuery.isPending) return <section className={cn(PAGE, 'relative min-h-32')}><RealtimeNotice realtime={realtime} /><Spinner label="Loading Node"><span className="text-sm text-muted-foreground">Loading Node…</span></Spinner></section>
-  if (nodeQuery.error && !nodeQuery.data) return <section className={PAGE}><RealtimeNotice realtime={realtime} /><Alert variant="destructive" className="mt-3 rounded-md border-none bg-red-400/10"><AlertDescription>{nodeQuery.error instanceof Error ? nodeQuery.error.message : 'Unable to load Node'}</AlertDescription></Alert><Link className="mt-3 inline-flex min-h-11 min-w-11 items-center text-sm font-medium text-emerald-600 hover:underline dark:text-emerald-400" to={homeReturnHref(departure)} state={returnState}>Back to Home</Link></section>
-  if (!nodeQuery.data) return <section className={PAGE}><RealtimeNotice realtime={realtime} /><p role="status" className="mt-3 text-sm text-muted-foreground">Node unavailable.</p><Link className="mt-3 inline-flex min-h-11 min-w-11 items-center text-sm font-medium text-emerald-600 hover:underline dark:text-emerald-400" to={homeReturnHref(departure)} state={returnState}>Back to Home</Link></section>
+  if (nodeQuery.error && !nodeQuery.data) return <section className={PAGE}><RealtimeNotice realtime={realtime} /><Alert variant="destructive" className="mt-3 rounded-md border-none bg-red-400/10"><AlertDescription>{nodeQuery.error instanceof Error ? nodeQuery.error.message : 'Unable to load Node'}</AlertDescription></Alert><Link className="mt-3 inline-flex min-h-11 min-w-11 items-center text-sm font-medium text-emerald-700 hover:underline dark:text-emerald-400" to={homeReturnHref(departure)} state={returnState}>Back to Home</Link></section>
+  if (!nodeQuery.data) return <section className={PAGE}><RealtimeNotice realtime={realtime} /><p role="status" className="mt-3 text-sm text-muted-foreground">Node unavailable.</p><Link className="mt-3 inline-flex min-h-11 min-w-11 items-center text-sm font-medium text-emerald-700 hover:underline dark:text-emerald-400" to={homeReturnHref(departure)} state={returnState}>Back to Home</Link></section>
 
   const node = nodeQuery.data
   // The Node Peer Country View is a projection of exactly this Node. The Node
@@ -166,7 +166,11 @@ export function NodePage() {
 
     <NodeIdentityHeader node={node} />
 
-    {health.tone !== 'ok' && <p className="m-0 mt-2 break-words text-sm text-warning-foreground dark:text-warning">{node.healthReason}</p>}
+    {health.tone !== 'ok' && (
+      <p className={cn('m-0 mt-2 break-words text-sm', health.tone === 'error' ? 'text-destructive' : 'text-warning-text')}>
+        {node.healthReason}
+      </p>
+    )}
 
     {/* Both roles share geometry and DOM order; only performance is conditional.
         The band is Home's own OverviewBand, so card size, the 5:6 column split,
@@ -210,7 +214,7 @@ export function NodePage() {
         <h2 id="node-metrics-title" className="sr-only">{metricWindowTitle}</h2>
         <MetricWindowSelector value={metricWindow} onChange={selectMetricWindow} className="flex w-full md:w-auto md:shrink-0" />
         {metricHistoryRetained && metricHistory && <div className="flex min-w-0 items-center">
-          <span role="status" data-slot="node-metrics-refresh-error" className="text-xs text-warning-foreground dark:text-warning">History update failed · Showing previous window</span>
+          <span role="status" data-slot="node-metrics-refresh-error" className="text-xs text-warning-text">History update failed · Showing previous window</span>
           <InfoHint label="Retained window times">
             <p className="m-0">The charts show the last window that loaded successfully, not the {metricText.title.toLowerCase()}.</p>
             <p className="m-0" data-slot="node-metrics-retained-window">From {formatUtcDateTime(metricHistory.from)} to {formatUtcDateTime(metricHistory.to)}</p>
@@ -236,7 +240,7 @@ export function NodePage() {
           label="Process memory"
           value={formatPercent(node.processMemoryPercent)}
           detail={processStatusDetail(node.processState)}
-          series={[{ key: 'memory', label: 'Process memory', points: metricHistory?.processMemoryPercent ?? [], coverage: metricCoverage(metricHistory, 'processMemoryPercent'), area: true }]}
+          series={[{ key: 'memory', label: 'Process memory', points: metricHistory?.processMemoryPercent ?? [], coverage: metricCoverage(metricHistory, 'processMemoryPercent'), area: true, areaOpacity: [0.08, 0.01] }]}
           history={metricHistory}
           axis={MEMORY_AXIS}
           valueFormat={formatPercentSample}
@@ -694,7 +698,7 @@ function NodeMetricCard({ label, value, readings, detail, kind = 'line', series,
 }
 
 /** Emerald's compact direction chevron beside a reading, drawn in that series'
- *  own colour: the blue download and the purple upload are told apart by more
+ *  own colour: the blue download and the emerald upload are told apart by more
  *  than their order, and the legend under the plot repeats both. */
 function DirectionChevron({ direction, color }: { direction: 'up' | 'down'; color: string }) {
   const Icon = direction === 'up' ? ChevronUp : ChevronDown

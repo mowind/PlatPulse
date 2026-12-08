@@ -100,9 +100,9 @@ export const HomeNodeCard = memo(function HomeNodeCard({ network, node, linkStat
         // this has to be stated explicitly.
         'group/node-card relative h-full w-full rounded-md border-none transition-all duration-200',
         SURFACE_CARD_INTERACTIVE,
-        'hover:z-1 hover:-translate-y-0.5 hover:shadow-[0_0_20px,0_0_0_1px] hover:shadow-emerald-600/10',
-        tone === 'bad' && 'shadow-[0_0_0_1px] shadow-red-600/20',
-        tone === 'warn' && 'shadow-[0_0_0_1px] shadow-amber-500/20',
+        'hover:z-1 hover:-translate-y-0.5 hover:ring-0 hover:shadow-[0_0_20px,0_0_0_1px] hover:shadow-emerald-600/10',
+        tone === 'bad' && 'ring-red-600/25 dark:ring-red-500/25',
+        tone === 'warn' && 'ring-amber-500/30 dark:ring-amber-400/25',
       )}
     >
       <CardX
@@ -228,7 +228,7 @@ export const HomeNodeCard = memo(function HomeNodeCard({ network, node, linkStat
                 title={diagnostic.detail}
                 className={cn(
                   'col-span-2 m-0 text-[11px] [overflow-wrap:anywhere]',
-                  diagnostic.tone === 'destructive' ? 'text-destructive' : 'text-warning-foreground dark:text-warning',
+                  diagnostic.tone === 'destructive' ? 'text-destructive' : 'text-warning-text',
                 )}
               >
                 {diagnostic.text}
@@ -331,7 +331,7 @@ export function HeadRetainedMark({ node }: { node: PublicNode }) {
         reason +
         '. The Server is not confirming this as the Node’s current Block Height, so no comparison is asserted.'
       }
-      className="min-w-0 text-right text-[11px] leading-[1.375rem] text-warning-foreground dark:text-warning [overflow-wrap:anywhere]"
+      className="min-w-0 text-right text-[11px] leading-[1.375rem] text-warning-text [overflow-wrap:anywhere]"
     >
       {HEAD_RETAINED_LABEL}
     </small>
@@ -409,7 +409,7 @@ export function ResyncCue({ node }: { node: PublicNode }) {
                 : `Resync progress: ${percent} toward the Historical High-Water Mark`
           }
         >
-          <span className="inline-flex items-center gap-1 rounded border border-amber-500/40 px-1.5 py-0.5 text-[11px] font-medium leading-4 text-amber-500 dark:text-amber-400">
+          <span className="inline-flex items-center gap-1 rounded border border-warning/40 px-1.5 py-0.5 text-[11px] font-medium leading-4 text-warning-text">
             <span>Resyncing</span>
             {percent !== null && <span className="tabular-nums">{percent}</span>}
           </span>
@@ -468,7 +468,7 @@ export function ValidatorDataCue({ status }: { status: ValidatorDataStatus }) {
         'inline-flex min-w-0 items-center gap-1 rounded border px-1.5 py-0.5 text-[11px] leading-4',
         status.tone === 'destructive'
           ? 'border-destructive/40 text-destructive'
-          : 'border-amber-500/40 text-amber-600 dark:text-amber-400',
+          : 'border-warning/40 text-warning-text',
       )}
     >
       <span
