@@ -256,6 +256,9 @@ describe('App shell with private Home', () => {
         window.dispatchEvent(new PopStateEvent('popstate'))
       })
       const process = await screen.findByRole('region', { name: 'PlatON process' })
+      const unknownReason = screen.getByText('Observation unavailable')
+      expect(unknownReason.className).toContain('text-warning-text')
+      expect(unknownReason.className).not.toContain('text-destructive')
       expect(process.textContent).not.toMatch(/undefined|NaN/)
       expect(within(process).queryByText('Started', { exact: true })).toBeNull()
       if (bytes === 'Unknown') {

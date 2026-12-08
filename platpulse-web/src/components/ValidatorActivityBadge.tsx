@@ -58,7 +58,7 @@ const NEUTRAL: ActivityPresentation = { label: 'Observing', icon: Eye, tone: 'mu
 
 const TONE_CLASS: Record<ActivityTone, string> = {
   verifying:
-    'border-teal-600/20 bg-teal-600/5 text-teal-600 dark:border-teal-400/25 dark:bg-teal-400/10 dark:text-teal-400',
+    'border-teal-600/20 bg-teal-600/5 text-teal-700 dark:border-teal-400/25 dark:bg-teal-400/10 dark:text-teal-400',
   producing:
     'border-emerald-600/20 bg-emerald-600/5 text-emerald-700 dark:border-emerald-400/25 dark:bg-emerald-400/10 dark:text-emerald-400',
   // Candidate is a currently valid staking identity outside the current

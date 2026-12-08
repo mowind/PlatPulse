@@ -43,6 +43,7 @@
   --accent-foreground: oklch(0.21 0.006 285.885);
   --destructive: oklch(0.577 0.245 27.325);
   --destructive-foreground: oklch(0.985 0 0);
+  --destructive-text: oklch(0.505 0.213 27.518);
   --warning: oklch(0.768 0.155 70);
   --warning-foreground: oklch(0.21 0.006 285.885);
   --warning-text: oklch(0.555 0.163 48.998);
@@ -80,6 +81,7 @@
   --accent-foreground: oklch(0.985 0 0);
   --destructive: oklch(0.704 0.191 22.216);
   --destructive-foreground: oklch(0.985 0 0);
+  --destructive-text: oklch(0.808 0.114 19.571);
   --warning: oklch(0.79 0.16 70);
   --warning-foreground: oklch(0.141 0.005 285.823);
   --warning-text: oklch(0.879 0.169 91.605);
@@ -126,6 +128,7 @@
   --color-accent-foreground: var(--accent-foreground);
   --color-destructive: var(--destructive);
   --color-destructive-foreground: var(--destructive-foreground);
+  --color-destructive-text: var(--destructive-text);
   --color-warning: var(--warning);
   --color-warning-foreground: var(--warning-foreground);
   --color-warning-text: var(--warning-text);

@@ -101,8 +101,8 @@ export const HomeNodeCard = memo(function HomeNodeCard({ network, node, linkStat
         'group/node-card relative h-full w-full rounded-md border-none transition-all duration-200',
         SURFACE_CARD_INTERACTIVE,
         'hover:z-1 hover:-translate-y-0.5 hover:ring-0 hover:shadow-[0_0_20px,0_0_0_1px] hover:shadow-emerald-600/10',
-        tone === 'bad' && 'shadow-[0_0_0_1px] shadow-red-600/20',
-        tone === 'warn' && 'shadow-[0_0_0_1px] shadow-amber-500/20',
+        tone === 'bad' && 'ring-red-600/25 dark:ring-red-500/25',
+        tone === 'warn' && 'ring-amber-500/30 dark:ring-amber-400/25',
       )}
     >
       <CardX

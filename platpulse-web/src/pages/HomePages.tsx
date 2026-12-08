@@ -698,7 +698,7 @@ function NodeMetricCard({ label, value, readings, detail, kind = 'line', series,
 }
 
 /** Emerald's compact direction chevron beside a reading, drawn in that series'
- *  own colour: the blue download and the purple upload are told apart by more
+ *  own colour: the blue download and the emerald upload are told apart by more
  *  than their order, and the legend under the plot repeats both. */
 function DirectionChevron({ direction, color }: { direction: 'up' | 'down'; color: string }) {
   const Icon = direction === 'up' ? ChevronUp : ChevronDown

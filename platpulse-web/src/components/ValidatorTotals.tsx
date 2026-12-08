@@ -138,7 +138,7 @@ export function ValidatorTotalCard({ networks, metric, availability = 'ready', l
   // trigger carries no offset of its own, so all six glyphs line up.
   return <SummaryMetricCard label={label} value={shown} caption={caption}
     action={<Dialog>
-      <DialogTrigger asChild><Button variant="ghost" size="icon" className="shrink-0 text-muted-foreground/50 hover:text-foreground" aria-label={label + ' breakdown and exact values'}><Info className="size-[18px]" strokeWidth={2} aria-hidden="true" data-icon={label} /></Button></DialogTrigger>
+      <DialogTrigger asChild><Button variant="ghost" size="icon" className="shrink-0 text-muted-foreground hover:text-foreground" aria-label={label + ' breakdown and exact values'}><Info className="size-[18px]" strokeWidth={2} aria-hidden="true" data-icon={label} /></Button></DialogTrigger>
       <DialogContent className="max-h-[85dvh] overflow-y-auto rounded-md shadow-sm">
         <DialogHeader className="pr-10 text-left">
           <DialogTitle>{label} — Breakdown</DialogTitle>

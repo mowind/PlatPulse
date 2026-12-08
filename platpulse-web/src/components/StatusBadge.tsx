@@ -177,7 +177,7 @@ export function formatUtcDateTime(value: Date | string | null | undefined): stri
 const STATUS_BADGE_TONE_CLASS = {
   ok: 'border-emerald-600/20 bg-emerald-600/8 text-emerald-700 dark:border-emerald-400/25 dark:bg-emerald-400/10 dark:text-emerald-400',
   warning: 'border-amber-600/25 bg-amber-500/10 text-warning-text dark:border-amber-400/25 dark:bg-amber-400/10',
-  error: 'border-destructive/25 bg-destructive/10 text-destructive dark:border-destructive/30 dark:bg-destructive/15',
+  error: 'border-destructive/25 bg-destructive/10 text-destructive-text dark:border-destructive/30 dark:bg-destructive/15',
   neutral: 'border-border/70 bg-muted/45 text-muted-foreground',
 } as const
 

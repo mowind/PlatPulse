@@ -40,7 +40,7 @@ describe('StatusBadge', () => {
 
     expect(badges[0]?.className).toContain('text-emerald-700')
     expect(badges[1]?.className).toContain('text-warning-text')
-    expect(badges[2]?.className).toContain('text-destructive')
+    expect(badges[2]?.className).toContain('text-destructive-text')
     expect(badges[2]?.className).not.toContain('bg-destructive ')
     expect(badges[3]?.className).toContain('text-muted-foreground')
   })
