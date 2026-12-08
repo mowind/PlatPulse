@@ -1026,6 +1026,52 @@ describe('App shell with private Home', () => {
     expect(await screen.findByRole('region', { name: 'Home' })).toBeTruthy()
   })
 
+  it('probes /access in parallel with /session and mounts HomeLayout once at the confirmed generation', async () => {
+    let resolveSession!: (res: Response) => void
+    let resolveAccess!: (res: Response) => void
+    const networkGenerations: Array<string | null> = []
+
+    const fetchMock = vi.fn((input: RequestInfo | URL) => {
+      const request = input instanceof Request ? input : new Request(String(input))
+      const url = request.url.replace(TEST_ORIGIN, '')
+      if (url === '/api/public/v1/session') {
+        return new Promise<Response>((resolve) => { resolveSession = resolve })
+      }
+      if (url === '/api/public/v1/access') {
+        return new Promise<Response>((resolve) => { resolveAccess = resolve })
+      }
+      if (url === '/api/public/v1/networks') {
+        networkGenerations.push(request.headers.get('X-PlatPulse-Access-Generation'))
+        return Promise.resolve(jsonResponse([], 200))
+      }
+      return Promise.resolve(jsonResponse({ error: { code: 'not_found' } }, 404))
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    render(<App />)
+    await waitFor(() => {
+      const urls = fetchMock.mock.calls.map(([input]) =>
+        (input instanceof Request ? input.url : String(input)).replace(TEST_ORIGIN, ''),
+      )
+      expect(urls).toContain('/api/public/v1/session')
+      expect(urls).toContain('/api/public/v1/access')
+    })
+
+    await act(async () => {
+      resolveSession(jsonResponse(OWNER_SESSION, 200))
+      await Promise.resolve()
+    })
+    expect(networkGenerations).toEqual([])
+    expect(screen.getByText('Checking access…')).toBeTruthy()
+
+    await act(async () => {
+      resolveAccess(jsonResponse({ mode: 'private', authorizationGeneration: 3 }, 200))
+      await Promise.resolve()
+    })
+    expect(await screen.findByRole('region', { name: 'Home' })).toBeTruthy()
+    await waitFor(() => expect(networkGenerations).toEqual(['3']))
+  })
+
   it('renders the Home shell for an authenticated Owner', async () => {
     mockFetch({ '/api/public/v1/session': () => jsonResponse(OWNER_SESSION, 200) })
 

@@ -124,14 +124,31 @@ function RequireSession({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     if (siteAccessMode !== null) return
-    if (status.state === 'authenticated') {
-      const controller = new AbortController()
-      void ensureSiteAccessModeKnown(controller.signal).catch((caught) => {
-        if (caught instanceof DOMException && caught.name === 'AbortError') return
+    let active = true
+    const controller = new AbortController()
+    void ensureSiteAccessModeKnown(controller.signal)
+      .then((mode) => {
+        if (!active || controller.signal.aborted) return
+        if (mode !== null) {
+          setAccessUnavailable(false)
+          setSiteAccessMode(mode)
+        } else {
+          setAccessUnavailable(true)
+        }
       })
-      return () => controller.abort()
+      .catch((caught) => {
+        if (caught instanceof DOMException && caught.name === 'AbortError') return
+        if (!active || controller.signal.aborted) return
+        setAccessUnavailable(true)
+      })
+    return () => {
+      active = false
+      controller.abort()
     }
-    if (status.state !== 'guest') return
+  }, [siteAccessMode])
+
+  useEffect(() => {
+    if (status.state !== 'guest' || siteAccessMode !== null || !accessUnavailable) return
 
     let active = true
     let attempt = 0
@@ -171,13 +188,13 @@ function RequireSession({ children }: { children: ReactNode }) {
       }
     }
 
-    void probe()
+    scheduleRetry()
     return () => {
       active = false
       if (timerId !== null) window.clearTimeout(timerId)
       controller?.abort()
     }
-  }, [status.state, siteAccessMode])
+  }, [status.state, siteAccessMode, accessUnavailable])
 
   if (status.state === 'loading') {
     return <CheckingAccess />
@@ -201,6 +218,9 @@ function RequireSession({ children }: { children: ReactNode }) {
         replace
       />
     )
+  }
+  if (siteAccessMode === null && !accessUnavailable) {
+    return <CheckingAccess />
   }
   return children
 }
