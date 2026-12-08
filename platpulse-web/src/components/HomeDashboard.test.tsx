@@ -485,9 +485,9 @@ describe('Public Home dashboard', () => {
   const headChain = () => cardOf(nodeCardLink('Head Node')).querySelector('[data-slot="node-business-metrics"]') as HTMLElement
 
   it.each<{ height: number; reference: number; label: string; tone: string; toneClass: string }>([
-    { height: 120, reference: 120, label: 'At observed head', tone: 'success', toneClass: 'text-success' },
-    { height: 119, reference: 120, label: 'Behind 1 block', tone: 'warning', toneClass: 'text-warning-foreground dark:text-warning' },
-    { height: 110, reference: 120, label: 'Behind 10 blocks', tone: 'warning', toneClass: 'text-warning-foreground dark:text-warning' },
+    { height: 120, reference: 120, label: 'At observed head', tone: 'success', toneClass: 'text-success-text' },
+    { height: 119, reference: 120, label: 'Behind 1 block', tone: 'warning', toneClass: 'text-warning-text' },
+    { height: 110, reference: 120, label: 'Behind 10 blocks', tone: 'warning', toneClass: 'text-warning-text' },
     { height: 109, reference: 120, label: 'Behind 11 blocks', tone: 'error', toneClass: 'text-destructive' },
     { height: 125, reference: 120, label: 'Ahead 5 blocks', tone: 'ahead', toneClass: 'text-muted-foreground' },
   ])('reads the Block Height as $label only while the Server evidence supports it (#239)', ({ height, reference, label, tone, toneClass }) => {
@@ -692,7 +692,7 @@ describe('Public Home dashboard', () => {
     const diagnostic = card.querySelector('[data-slot="node-diagnostic"]')!
     expect(diagnostic.textContent).toBe('Observations stale')
     expect(diagnostic.getAttribute('data-tone')).toBe('warning')
-    expect(diagnostic.className).toContain('text-warning-foreground')
+    expect(diagnostic.className).toContain('text-warning-text')
     expect(diagnostic.className).not.toContain('text-destructive')
     expect(diagnostic.getAttribute('title')).toBe(reason)
     expect(card.getAttribute('data-tone')).toBe('warn')

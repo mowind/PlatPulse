@@ -36,11 +36,11 @@ export function LastReportAge({ timestamp, variant = 'stacked' }: { timestamp?: 
   // lines on one fact.
   if (variant === 'inline') {
     return <time data-slot="last-report-age" dateTime={iso} title={full}
-      className={cn('text-xs tabular-nums', future ? 'text-warning-foreground dark:text-warning' : 'text-muted-foreground')}
+      className={cn('text-xs tabular-nums', future ? 'text-warning-text' : 'text-muted-foreground')}
     >{future ? 'Future timestamp · check clock' : age}</time>
   }
   return <span data-slot="last-report-age" className="flex flex-col gap-0.5">
-    <span className={future ? 'text-warning-foreground dark:text-warning' : undefined}>{future ? 'Future timestamp · check clock' : age}</span>
+    <span className={future ? 'text-warning-text' : undefined}>{future ? 'Future timestamp · check clock' : age}</span>
     <time dateTime={iso} className="text-[11px] text-muted-foreground">{full}</time>
   </span>
 }
@@ -116,8 +116,8 @@ export function networkHeadComparison(node: NetworkObservation): { offset: strin
  *  alert or Attention rule. */
 export type HeadComparisonTone = 'success' | 'warning' | 'error' | 'ahead'
 export const HEAD_COMPARISON_TONE_CLASS: Record<HeadComparisonTone, string> = {
-  success: 'text-success',
-  warning: 'text-warning-foreground dark:text-warning',
+  success: 'text-success-text',
+  warning: 'text-warning-text',
   error: 'text-destructive',
   ahead: 'text-muted-foreground',
 }
@@ -180,7 +180,7 @@ export function ConsensusHeights({ node }: { node: HeadObservation & Pick<Public
       return <div key={label} className="min-w-0" role="group" aria-label={label + ' height'}>
         <div className="text-xs text-muted-foreground">{label}</div>
         <strong className="block break-words text-sm font-medium tabular-nums">{available && known ? height.toLocaleString() : 'Unknown'}</strong>
-        {status && available && <small className="block text-[11px] text-warning-foreground dark:text-warning">Last-good · {status}</small>}
+        {status && available && <small className="block text-[11px] text-warning-text">Last-good · {status}</small>}
         <small className="block text-[11px] text-muted-foreground">
           <span data-slot="height-offset">{comparable && known ? offsetLabel(height, node.currentHead as number, NODE_HEAD) : '—'}</span>
           {reason && !(status && available) && <span data-slot="height-offset-reason" className="block">{reason}</span>}

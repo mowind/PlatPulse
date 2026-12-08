@@ -124,8 +124,8 @@ describe('metricChartOption', () => {
     // for the fainter pair of stops: a flat window reads as a tint, not a slab.
     const memory = build({ series: [{ label: 'Process memory', color: METRIC_SERIES_COLORS.memory, area: true, areaOpacity: [0.08, 0.01], segments: [gap[1]] }] })
     expect((memory.series[0].areaStyle as { color: { colorStops: unknown[] } }).color.colorStops).toEqual([
-      { offset: 0, color: 'rgba(255, 107, 107, 0.08)' },
-      { offset: 1, color: 'rgba(255, 107, 107, 0.01)' },
+      { offset: 0, color: 'rgba(45, 212, 191, 0.08)' },
+      { offset: 1, color: 'rgba(45, 212, 191, 0.01)' },
     ])
   })
 
@@ -344,13 +344,13 @@ describe('metricChartOption', () => {
     expect(option.series[0].itemStyle).toEqual({ color: METRIC_SERIES_COLORS.transactions, borderRadius: [3, 3, 0, 0], opacity: 0.75 })
   })
 
-  it("keeps upstream's palette: one coral for the two curves, blue and violet for the network pair", () => {
-    // Memory is coral because upstream paints its RAM curve coral too; the two
-    // curves are told apart by the area gradient, never by a hue of their own.
+  it('keeps distinct hues for CPU vs Memory and aligns Upload with Host resources emerald', () => {
     expect(METRIC_SERIES_COLORS.cpu).toBe('#FF6B6B')
-    expect(METRIC_SERIES_COLORS.memory).toBe('#FF6B6B')
+    expect(METRIC_SERIES_COLORS.memory).toBe('#2DD4BF')
+    expect(METRIC_SERIES_COLORS.memory).not.toBe(METRIC_SERIES_COLORS.cpu)
     expect(METRIC_SERIES_COLORS.download).toBe('#60A5FA')
-    expect(METRIC_SERIES_COLORS.upload).toBe('#A78BFA')
+    expect(METRIC_SERIES_COLORS.upload).toBe('#10B981')
+    expect(METRIC_SERIES_COLORS.upload).not.toBe(METRIC_SERIES_COLORS.download)
     expect(METRIC_SERIES_COLORS.blockInterval).toBe('#FFB347')
     expect(METRIC_SERIES_COLORS.transactions).toBe('#A78BFA')
     expect(METRIC_SERIES_COLORS.inbound).toBe('#FF6B6B')

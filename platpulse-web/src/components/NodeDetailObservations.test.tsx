@@ -109,8 +109,8 @@ describe('Evidence-gated Observed Network Head offset', () => {
   })
   it('keeps one owner for the display tone the detail page paints', () => {
     expect(HEAD_COMPARISON_TONE_CLASS).toEqual({
-      success: 'text-success',
-      warning: 'text-warning-foreground dark:text-warning',
+      success: 'text-success-text',
+      warning: 'text-warning-text',
       error: 'text-destructive',
       ahead: 'text-muted-foreground',
     })

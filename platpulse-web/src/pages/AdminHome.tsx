@@ -256,7 +256,7 @@ function SummaryCards({ summary }: { summary: AdminOverview['summary'] }) {
           className={cn(
             'flex min-h-[6.5rem] min-w-0 flex-col justify-between gap-2 rounded-md p-3 text-foreground no-underline transition-all',
             SURFACE_CARD,
-            'hover:-translate-y-0.5 hover:shadow-[0_0_20px,0_0_0_1px] hover:shadow-emerald-600/10',
+            'hover:-translate-y-0.5 hover:ring-0 hover:shadow-[0_0_20px,0_0_0_1px] hover:shadow-emerald-600/10',
           )}
         >
           <span className="flex items-center justify-between gap-2">

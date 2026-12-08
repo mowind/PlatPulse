@@ -53,7 +53,7 @@ test('Radix selected paint, focus, keyboard and shared network scope', async ({ 
     }, dark)
     expect(colors.bg).toBe(expectedBackground)
     expect(colors.fg).not.toBe(colors.inactive)
-    const expectedColor = await page.evaluate(() => { const probe = document.createElement('span'); probe.className = 'text-emerald-600'; document.body.append(probe); const color = getComputedStyle(probe).color; probe.remove(); return color })
+    const expectedColor = await page.evaluate((isDark) => { const probe = document.createElement('span'); probe.className = isDark ? 'text-emerald-400' : 'text-emerald-700'; document.body.append(probe); const color = getComputedStyle(probe).color; probe.remove(); return color }, dark)
     expect(colors.fg).toBe(expectedColor)
     await expect(page.locator('[data-slot="summary-value"]').first()).toHaveText('1')
     await expect(page.locator('[data-slot="node-card"]')).toHaveCount(1)

@@ -21,7 +21,6 @@ export default function AppFooter() {
           </DataTooltip>
         </div>
         <div className="flex flex-wrap items-center gap-1">
-          <span className="opacity-50 text-xs text-muted-foreground">·</span>
           <span>Server-Agent-WebUI monitoring</span>
         </div>
       </div>

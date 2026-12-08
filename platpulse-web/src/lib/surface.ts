@@ -18,13 +18,17 @@
  *   info / charts  /50  the working surface
  *   disclosures    /40  collapsed, dimmest, least authoritative
  *
- * The separation is deliberately only five points of background opacity per
- * step; it must read as depth, not as differently coloured blocks.
+ * Beyond the top atmospheric wash, cards sit against plain light Slate-50 where
+ * borderless white at /50–/60 loses edge definition; a hairline ring and
+ * whisper light shadow define card bounds cleanly without drawing heavy boxes.
  */
-export const SURFACE_CARD_SUMMARY = 'bg-background/60'
-export const SURFACE_CARD_STATIC = 'bg-background/50'
-export const SURFACE_CARD_DISCLOSURE = 'bg-background/40'
-export const SURFACE_CARD_INTERACTIVE = 'bg-background/60 hover:bg-background'
+const SURFACE_HAIRLINE =
+  'ring-1 ring-border/55 shadow-[0_1px_2px_rgb(15_23_42/0.04)] dark:ring-white/[0.06] dark:shadow-none'
+
+export const SURFACE_CARD_SUMMARY = `bg-background/60 ${SURFACE_HAIRLINE}`
+export const SURFACE_CARD_STATIC = `bg-background/50 ${SURFACE_HAIRLINE}`
+export const SURFACE_CARD_DISCLOSURE = `bg-background/40 ${SURFACE_HAIRLINE}`
+export const SURFACE_CARD_INTERACTIVE = `bg-background/60 ${SURFACE_HAIRLINE} hover:bg-background`
 // Legacy recipe retained for pages outside the Node-detail migration.
 export const SURFACE_CARD = SURFACE_CARD_INTERACTIVE
 export const SURFACE_TOOLBAR = 'bg-background/60'

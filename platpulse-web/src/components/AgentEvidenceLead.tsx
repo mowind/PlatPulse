@@ -5,7 +5,7 @@ import { cn } from '../lib/utils'
  *  Critical lead and every group carry words). */
 export const EVIDENCE_TONE: Record<EvidenceTone, string> = {
   error: 'font-medium text-destructive',
-  warning: 'text-foreground',
+  warning: 'text-warning-text',
   neutral: 'text-muted-foreground',
 }
 

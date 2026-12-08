@@ -32,8 +32,8 @@ test('the chain block keeps one full-value Head line and three resource columns'
   // widest value at the tightest track gets the longest comparison, so a hint
   // that cannot share the height's line has to take its own right-aligned one.
   const headComparisonFixtures = [
-    { reference: 9_007_199_254_740_991, label: 'At observed head', tone: 'success', toneClass: 'text-success' },
-    { reference: 159_320_301, label: 'Behind 10 blocks', tone: 'warning', toneClass: 'text-warning-foreground dark:text-warning' },
+    { reference: 9_007_199_254_740_991, label: 'At observed head', tone: 'success', toneClass: 'text-success-text' },
+    { reference: 159_320_301, label: 'Behind 10 blocks', tone: 'warning', toneClass: 'text-warning-text' },
     { reference: 12, label: 'Ahead 159,320,279 blocks', tone: 'ahead', toneClass: 'text-muted-foreground' },
   ]
   await page.route('**/api/public/v1/networks*', async route => {

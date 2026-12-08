@@ -420,8 +420,9 @@ test.describe('Node Detail real latest-60-second six-chart closure (issue #150)'
             // hovering a series lightens it (ECharts lifts the colour under the
             // emphasis state), so the resting paint is the honest reading.
             const cardFor = (name: string) => metrics.getByRole('article').filter({ has: page.getByRole('heading', { level: 3, name }) })
-            // Process memory matches Emerald's RAM curve: the same coral the CPU uses,
-            // sharing the 0.25 -> 0.02 area gradient with Process CPU.
+            // Process CPU keeps Emerald's coral gradient (0.25 -> 0.02), while
+            // Process memory uses teal (#2DD4BF) with a softer 0.08 -> 0.01 tint
+            // so adjacent cards stay visually distinct without a solid fill.
             const gradientStops = (name: string) => cardFor(name)
               .locator('[data-slot="node-metric-chart"] svg linearGradient stop')
               .evaluateAll((stops) => stops.map((stop) => ({
@@ -431,18 +432,19 @@ test.describe('Node Detail real latest-60-second six-chart closure (issue #150)'
             const cpuStops = await gradientStops('Process CPU')
             const memoryStops = await gradientStops('Process memory')
             expect(cpuStops.map((stop) => stop.opacity), JSON.stringify(cpuStops)).toEqual(['0.25', '0.02'])
-            expect(memoryStops.map((stop) => stop.opacity), JSON.stringify(memoryStops)).toEqual(['0.25', '0.02'])
-            // Both curves are painted in one colour, and that colour is the coral:
-            // its red channel dominates while green and blue stay equal, which the
-            // teal the memory curve used to take (green above blue) never does. The
-            // channel values are read rather than spelled out because the renderer
-            // parses the declared colour before it writes the stop.
-            expect(memoryStops.map((stop) => stop.color), JSON.stringify(memoryStops)).toEqual(cpuStops.map((stop) => stop.color))
-            for (const stop of [...cpuStops, ...memoryStops]) {
+            expect(memoryStops.map((stop) => stop.opacity), JSON.stringify(memoryStops)).toEqual(['0.08', '0.01'])
+            expect(memoryStops.map((stop) => stop.color), JSON.stringify(memoryStops)).not.toEqual(cpuStops.map((stop) => stop.color))
+            for (const stop of cpuStops) {
               const channels = (stop.color.match(/[\d.]+/g) ?? []).map(Number)
               expect(channels, JSON.stringify(stop)).toHaveLength(3)
               expect(channels[1], JSON.stringify(stop)).toBe(channels[2])
               expect(channels[0] - channels[1], JSON.stringify(stop)).toBeGreaterThan(60)
+            }
+            for (const stop of memoryStops) {
+              const channels = (stop.color.match(/[\d.]+/g) ?? []).map(Number)
+              expect(channels, JSON.stringify(stop)).toHaveLength(3)
+              expect(channels[1] - channels[0], JSON.stringify(stop)).toBeGreaterThan(60)
+              expect(channels[2] - channels[0], JSON.stringify(stop)).toBeGreaterThan(60)
             }
             // The orange bars keep their colour and give up their weight, so a fast
             // cadence reads as a rhythm rather than as a slab of orange.
@@ -648,8 +650,8 @@ test.describe('Node Detail real latest-60-second six-chart closure (issue #150)'
             hovered.transform === 'none' || hovered.transform === 'matrix(1, 0, 0, 1, 0, 0)',
             'the six-chart deck never moves on hover',
           ).toBe(true)
-          expect(hovered.shadow, 'chart cards stay shadow-free').toBe(restingShadow)
-          await expect(chartCard).toHaveCSS('box-shadow', 'none')
+          expect(hovered.shadow, 'chart cards keep resting hairline without hover glow').toBe(restingShadow)
+          expect(restingShadow).not.toBe('none')
           await expect(chartCard).toHaveCSS('background-color', restingBackground)
           for (const card of await page.locator('[data-slot="node-summary-tile"], [data-slot="node-info-group"], [data-slot="disclosure"], [data-slot="linked-validator"]').all()) {
             await page.mouse.move(2, 2)
@@ -665,8 +667,8 @@ test.describe('Node Detail real latest-60-second six-chart closure (issue #150)'
           const panelResting = await observationPanel.evaluate((card) => getComputedStyle(card).boxShadow)
           await observationPanel.hover()
           await page.waitForTimeout(220)
-          expect(await observationPanel.evaluate((card) => getComputedStyle(card).boxShadow), 'observation panels stay shadow-free').toBe(panelResting)
-          await expect(observationPanel).toHaveCSS('box-shadow', 'none')
+          expect(await observationPanel.evaluate((card) => getComputedStyle(card).boxShadow), 'observation panels keep resting hairline without hover glow').toBe(panelResting)
+          expect(panelResting).not.toBe('none')
           await expect(observationPanel).toHaveCSS('transform', 'none')
 
 

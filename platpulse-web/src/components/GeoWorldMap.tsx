@@ -331,7 +331,7 @@ export default function GeoWorldMap({ overview, status, heading = PEER_COUNTRIES
             scopedPeerCount !== null
               ? 'max-w-[45%] md:max-w-[55%]'
               : 'max-w-[calc(100%-88px)] md:max-w-[80%]',
-            noticeTone === 'warning' && 'text-warning-foreground dark:text-warning',
+            noticeTone === 'warning' && 'text-warning-text',
             noticeTone === 'destructive' && 'text-destructive',
           )}
         >

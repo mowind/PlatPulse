@@ -1352,7 +1352,7 @@ describe('PAGE-ADMIN-AGENT-DETAIL', () => {
       fireEvent.click(within(metadataPanel()).getByRole('button', { name: 'Confirm save' }))
 
       const written = await within(metadataPanel()).findByText(/Saved\. The name and notes are Server-owned/)
-      expect(written.className).toContain('text-success')
+      expect(written.className).toContain('text-success-text')
       const notice = metadataPanel().querySelector('[data-slot="read-back-failed"]') as HTMLElement
       expect(notice).toBeTruthy()
       expect(notice.textContent).toMatch(/could not be read back/)

@@ -262,7 +262,8 @@ test.describe('Owner Overview (PAGE-ADMIN-OVERVIEW)', () => {
     await panel.hover()
     await page.waitForTimeout(250)
     const after = await panelStyle()
-    expect(after.boxShadow).toBe('none')
+    expect(before.boxShadow).not.toBe('none')
+    expect(after.boxShadow).toBe(before.boxShadow)
     expect(after.transform).toBe('none')
     expect(after.translate).toBe('none')
     expect(after.backgroundColor).toBe(before.backgroundColor)
@@ -282,9 +283,10 @@ test.describe('Owner Overview (PAGE-ADMIN-OVERVIEW)', () => {
           translate: style.translate,
         }
       })
-    expect((await linkStyle()).boxShadow).toBe('none')
+    const linkRestingShadow = (await linkStyle()).boxShadow
+    expect(linkRestingShadow).not.toBe('none')
     await link.hover()
-    await expect.poll(async () => (await linkStyle()).boxShadow).not.toBe('none')
+    await expect.poll(async () => (await linkStyle()).boxShadow).not.toBe(linkRestingShadow)
     // Tailwind v4 emits the standalone `translate` property; older output uses
     // `transform`. Accept either so the lift assertion is robust.
     await expect

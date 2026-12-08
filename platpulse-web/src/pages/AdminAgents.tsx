@@ -1449,7 +1449,7 @@ function MetadataPanel({
           </span>
         )}
         <span
-          className={message && !submitting ? 'mt-1 block text-sm text-success' : 'sr-only'}
+          className={message && !submitting ? 'mt-1 block text-sm text-success-text' : 'sr-only'}
           role="status"
         >
           {submitting ? 'Saving the name and notes…' : message}
@@ -1653,7 +1653,7 @@ function CredentialsPanel({
         </p>
       )}
       {message && (
-        <p className="mt-2 text-sm text-success" role="status">
+        <p className="mt-2 text-sm text-success-text" role="status">
           {message}
         </p>
       )}
@@ -2307,7 +2307,7 @@ function OneTimeSecret({ secret, label }: { secret: string; label: string }) {
       <Button type="button" onClick={() => void copySecret()}>
         Copy secret
       </Button>
-      {copied && <p className="text-sm text-success">Copied to clipboard.</p>}
+      {copied && <p className="text-sm text-success-text">Copied to clipboard.</p>}
       <p className="text-xs text-muted-foreground">
         This secret is shown exactly once and cannot be recovered. It never appears in URLs,
         browser history, logs, or the Audit trail. Copy it now and store it with the Agent
@@ -2539,7 +2539,7 @@ export function AdminAgentRecover() {
           <p className="mt-3 text-sm text-muted-foreground">
             Token id {result.token_id} · expires {formatObservedAt(result.expires_at)}.
           </p>
-          <p className="mt-2 text-sm text-warning">
+          <p className="mt-2 text-sm text-warning-text">
             When the Agent exchanges this token its Epoch advances from {result.agent_epoch} to{' '}
             {result.agent_epoch + 1}, every existing credential is revoked, and a fresh
             credential is issued — the same Agent identity is preserved, never duplicated.
@@ -2554,7 +2554,7 @@ export function AdminAgentRecover() {
       ) : (
         <CardX size="medium" className={CARD_SURFACE} header={<h2 className={ADMIN_SECTION_TITLE}>Create a recovery token</h2>}>
           <form onSubmit={submit} className="grid max-w-xl gap-3">
-            <div className="text-sm text-warning">
+            <div className="text-sm text-warning-text">
               <strong>What recovery does:</strong> advances the Agent Epoch, revokes every
               existing credential, and issues a fresh credential through the one-time token.
               It does not create a duplicate Agent and cannot be undone. Use it when credentials
@@ -2667,7 +2667,7 @@ export function AdminAgentRotate() {
               ? ' · overlap: ' + result.overlap_credential_ids.join(', ')
               : ''}
           </p>
-          <p className="mt-2 text-sm text-warning">
+          <p className="mt-2 text-sm text-warning-text">
             The Agent Epoch was not changed. Install the new credential on the Agent before
             the overlap expires; the previous credential stops working at that instant.
           </p>
@@ -2681,7 +2681,7 @@ export function AdminAgentRotate() {
       ) : (
         <CardX size="medium" className={CARD_SURFACE} header={<h2 className={ADMIN_SECTION_TITLE}>Rotate the Agent credential</h2>}>
           <form onSubmit={submit} className="grid max-w-xl gap-3">
-            <div className="text-sm text-warning">
+            <div className="text-sm text-warning-text">
               <strong>What rotation does:</strong> issues a fresh credential and keeps the
               previous one valid through an explicit overlap window (or revokes it immediately
               when chosen). The Agent Epoch is untouched and no duplicate Agent is created.
