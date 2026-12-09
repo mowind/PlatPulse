@@ -1,19 +1,24 @@
-import { cleanup, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { useLayoutEffect } from 'react'
 import { createMemoryRouter, RouterProvider } from 'react-router'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { applySiteAccessSettings, resetPublicCache, usePublicNodeMetrics } from '../api/public'
 import { client } from '../api/generated/client.gen'
 import { resetRealtimeCursors } from '../api/transport'
+import * as lazyRouteModule from '../lazyRoute'
 import { ThemeProvider } from '../theme/ThemeProvider'
 import HomeLayout, { useHomeRealtimeContext } from './HomeLayout'
 
+const authMock = vi.hoisted(() => ({
+  status: { state: 'authenticated', session: { role: 'viewer' } } as
+    | { state: 'guest' }
+    | { state: 'authenticated'; session: { role: 'viewer' | 'owner' } },
+  outage: false,
+  recheckSession: vi.fn(),
+}))
+
 vi.mock('../auth/AuthContext', () => ({
-  useAuth: () => ({
-    status: { state: 'authenticated', session: { role: 'viewer' } },
-    outage: false,
-    recheckSession: vi.fn(),
-  }),
+  useAuth: () => authMock,
 }))
 
 const TEST_ORIGIN = 'http://platpulse.test'
@@ -71,6 +76,8 @@ beforeEach(() => {
 afterEach(() => {
   cleanup()
   vi.unstubAllGlobals()
+  vi.restoreAllMocks()
+  authMock.status = { state: 'authenticated', session: { role: 'viewer' } }
   resetPublicCache(0)
   resetRealtimeCursors()
 })
@@ -104,5 +111,71 @@ describe('HomeLayout Site Access generation', () => {
     FakeEventSource.latest!.emit('invalidation', JSON.stringify({ resource: 'node', resourceId: NODE_ID, revision: 1, eventId: 1 }))
     await waitFor(() => expect(metricsGenerations.length).toBeGreaterThan(before))
     expect(metricsGenerations.at(-1)).toBe('3')
+  })
+})
+
+describe('HomeLayout admin chunk preloading', () => {
+  function stubMinimalHomeFetch() {
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const request = input instanceof Request ? input : new Request(String(input))
+      const url = request.url.replace(TEST_ORIGIN, '').split('?')[0]
+      if (url === '/api/public/v1/networks') return jsonResponse([])
+      return jsonResponse({ error: { code: 'not_found' } }, 404)
+    }))
+  }
+
+  it('does not preload admin routes for anonymous guests', () => {
+    authMock.status = { state: 'guest' }
+    stubMinimalHomeFetch()
+    const scheduleSpy = vi.spyOn(lazyRouteModule, 'schedulePreloadLazyRoutes')
+    const preloadSpy = vi.spyOn(lazyRouteModule, 'preloadLazyRoutes')
+
+    const router = createMemoryRouter(
+      [{ element: <HomeLayout />, children: [{ path: '/', element: <p>Home body</p> }] }],
+      { initialEntries: ['/'] },
+    )
+    render(<ThemeProvider><RouterProvider router={router} /></ThemeProvider>)
+
+    expect(scheduleSpy).not.toHaveBeenCalled()
+    expect(preloadSpy).not.toHaveBeenCalled()
+  })
+
+  it('preloads admin routes for authenticated Owners and on /admin link hover/focus', () => {
+    authMock.status = { state: 'authenticated', session: { role: 'owner' } }
+    stubMinimalHomeFetch()
+    const scheduleSpy = vi.spyOn(lazyRouteModule, 'schedulePreloadLazyRoutes').mockImplementation(() => {})
+    const preloadSpy = vi.spyOn(lazyRouteModule, 'preloadLazyRoutes').mockResolvedValue(undefined)
+
+    const router = createMemoryRouter(
+      [{ element: <HomeLayout />, children: [{ path: '/', element: <p>Home body</p> }] }],
+      { initialEntries: ['/'] },
+    )
+    render(<ThemeProvider><RouterProvider router={router} /></ThemeProvider>)
+
+    expect(scheduleSpy).toHaveBeenCalledWith(window, 'admin')
+    const adminLink = screen.getByRole('link', { name: 'Admin' })
+    fireEvent.pointerEnter(adminLink)
+    fireEvent.focus(adminLink)
+    expect(preloadSpy).toHaveBeenCalledWith('admin')
+  })
+
+  it('renders the brand text as h1 on Home (/) and a span on sub-routes', () => {
+    stubMinimalHomeFetch()
+
+    const homeRouter = createMemoryRouter(
+      [{ element: <HomeLayout />, children: [{ path: '/', element: <p>Home body</p> }] }],
+      { initialEntries: ['/'] },
+    )
+    const homeView = render(<ThemeProvider><RouterProvider router={homeRouter} /></ThemeProvider>)
+    expect(screen.getByRole('heading', { level: 1, name: 'PlatPulse' })).toBeTruthy()
+    homeView.unmount()
+
+    const nodeRouter = createMemoryRouter(
+      [{ element: <HomeLayout />, children: [{ path: '/nodes/:nodeId', element: <p>Node body</p> }] }],
+      { initialEntries: ['/nodes/n1'] },
+    )
+    render(<ThemeProvider><RouterProvider router={nodeRouter} /></ThemeProvider>)
+    expect(screen.queryByRole('heading', { level: 1 })).toBeNull()
+    expect(screen.getByRole('link', { name: 'PlatPulse' }).querySelector('span')?.textContent).toBe('PlatPulse')
   })
 })

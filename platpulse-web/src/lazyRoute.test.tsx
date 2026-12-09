@@ -100,4 +100,31 @@ describe('schedulePreloadLazyRoutes', () => {
     expect(raw.addEventListener).not.toHaveBeenCalled()
     expect(raw.requestIdleCallback).toHaveBeenCalledTimes(1)
   })
+
+  it('preloads only the requested route group when a group filter is given', async () => {
+    const adminFactory = vi.fn(() => Promise.resolve({ default: Page }))
+    const authFactory = vi.fn(() => Promise.resolve({ default: Page }))
+    const defaultFactory = vi.fn(() => Promise.resolve({ default: Page }))
+    lazyRoute(adminFactory, 'admin')
+    lazyRoute(authFactory, 'auth')
+    lazyRoute(defaultFactory)
+
+    await preloadLazyRoutes('admin')
+
+    expect(adminFactory).toHaveBeenCalledTimes(1)
+    expect(authFactory).not.toHaveBeenCalled()
+    expect(defaultFactory).not.toHaveBeenCalled()
+
+    const { target, idle } = fakeWindow('complete')
+    const lateAdminFactory = vi.fn(() => Promise.resolve({ default: Page }))
+    const lateAuthFactory = vi.fn(() => Promise.resolve({ default: Page }))
+    lazyRoute(lateAdminFactory, 'admin')
+    lazyRoute(lateAuthFactory, 'auth')
+
+    schedulePreloadLazyRoutes(target, 'admin')
+    idle.forEach((callback) => callback())
+
+    expect(lateAdminFactory).toHaveBeenCalledTimes(1)
+    expect(lateAuthFactory).not.toHaveBeenCalled()
+  })
 })

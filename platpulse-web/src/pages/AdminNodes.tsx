@@ -159,7 +159,7 @@ export default function AdminNodesList() {
   const { generation } = useAuth()
   const query = useAdminNodes(generation)
   const [search, setSearch] = useSearchParams()
-  const filters = readFilters(search)
+  const filters = useMemo(() => readFilters(search), [search])
   const sort = readSort(search)
   // Links into a Node detail carry this reading (filters and sort) in their
   // navigation state, so the detail can offer `Back to results`.

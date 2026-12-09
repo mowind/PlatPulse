@@ -1,4 +1,4 @@
-import { act, cleanup, render } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { EChartsOption } from 'echarts'
 import NodeMetricChart from './NodeMetricChart'
@@ -15,20 +15,31 @@ const instances: Array<{
   off: ReturnType<typeof vi.fn>
   dispose: ReturnType<typeof vi.fn>
   resize: ReturnType<typeof vi.fn>
+  dispatchAction: ReturnType<typeof vi.fn>
+  getZr: ReturnType<typeof vi.fn>
   handlers: Map<string, Handler>
+  zrHandlers: Map<string, Handler>
 }> = []
 
 vi.mock('./echartsCore', () => ({
   loadECharts: () => Promise.resolve({
     init: () => {
       const handlers = new Map<string, Handler>()
+      const zrHandlers = new Map<string, Handler>()
+      const zr = {
+        on: vi.fn((name: string, handler: Handler) => { zrHandlers.set(name, handler) }),
+        off: vi.fn((name: string) => { zrHandlers.delete(name) }),
+      }
       const instance = {
         handlers,
+        zrHandlers,
         setOption: vi.fn(),
         on: vi.fn((name: string, handler: Handler) => { handlers.set(name, handler) }),
         off: vi.fn((name: string) => { handlers.delete(name) }),
         dispose: vi.fn(),
         resize: vi.fn(),
+        dispatchAction: vi.fn(),
+        getZr: vi.fn(() => zr),
       }
       instances.push(instance)
       return instance
@@ -104,5 +115,65 @@ describe('NodeMetricChart legend selection', () => {
     await act(async () => {})
     expect(instances).toHaveLength(2)
     expect(lastLegend(1).selected).toBeUndefined()
+  })
+
+  it('calls setOption once on mount with sized container and skips identical prop rerenders', async () => {
+    const widthSpy = vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(400)
+    const heightSpy = vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(192)
+    try {
+      const stableSeries = series(0)
+      const props = {
+        label: 'Peer connections',
+        kind: 'bar' as const,
+        from: FROM,
+        to: FROM + 60_000,
+        series: stableSeries,
+        axis: AXIS,
+        valueFormat: formatPercentSample,
+        seconds: 60,
+        description: 'Peer connections',
+        showLegend: true,
+      }
+      const view = render(<NodeMetricChart {...props} />)
+      await act(async () => {})
+      expect(instances).toHaveLength(1)
+      expect(instances[0].setOption).toHaveBeenCalledTimes(1)
+
+      view.rerender(<NodeMetricChart {...props} />)
+      await act(async () => {})
+      expect(instances[0].setOption).toHaveBeenCalledTimes(1)
+    } finally {
+      widthSpy.mockRestore()
+      heightSpy.mockRestore()
+    }
+  })
+
+  it('hides tooltip on outside pointerdown or blank canvas tap and exposes keyboard legend controls outside aria-hidden', async () => {
+    const view = render(
+      <div>
+        <button type="button">Outside</button>
+        {chart(0)}
+      </div>,
+    )
+    await act(async () => {})
+    expect(instances).toHaveLength(1)
+
+    fireEvent.pointerDown(screen.getByRole('button', { name: 'Outside' }))
+    expect(instances[0].dispatchAction).toHaveBeenCalledWith({ type: 'hideTip' })
+
+    instances[0].dispatchAction.mockClear()
+    act(() => {
+      instances[0].zrHandlers.get('click')?.({})
+    })
+    expect(instances[0].dispatchAction).toHaveBeenCalledWith({ type: 'hideTip' })
+
+    expect(view.container.querySelector('[data-slot="node-metric-legend"]')).toBeNull()
+    const inboundToggle = screen.getByRole('button', { name: 'Toggle Inbound series' })
+    expect(inboundToggle.closest('[aria-hidden="true"]')).toBeNull()
+    expect(inboundToggle.getAttribute('aria-pressed')).toBe('true')
+
+    fireEvent.click(inboundToggle)
+    expect(inboundToggle.getAttribute('aria-pressed')).toBe('false')
+    expect(instances[0].dispatchAction).toHaveBeenCalledWith({ type: 'legendToggleSelect', name: 'Inbound' })
   })
 })

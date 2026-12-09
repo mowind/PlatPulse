@@ -107,6 +107,32 @@ export function NodePage() {
     setSearch(metricWindowSearch(search, next), { state: location.state })
   }
 
+  // An answer is drawn only for the window it answers: a newly selected window
+  // never shows the previous window's data, it shows its own loading state.
+  const metricHistory = metricsQuery.data && (metricsQuery.data.metricWindow?.window ?? 'live') === metricWindow
+    ? metricsQuery.data
+    : undefined
+  const chartSeries = useMemo(() => ({
+    cpu: [{ key: 'cpu' as const, label: 'Process CPU', points: metricHistory?.processCpuPercent ?? [], coverage: metricCoverage(metricHistory, 'processCpuPercent'), area: true }],
+    memory: [{ key: 'memory' as const, label: 'Process memory', points: metricHistory?.processMemoryPercent ?? [], coverage: metricCoverage(metricHistory, 'processMemoryPercent'), area: true, areaOpacity: [0.08, 0.01] as const }],
+    network: [
+      { key: 'download' as const, label: 'Download', points: metricHistory?.networkRxBytesPerSec ?? [], coverage: metricCoverage(metricHistory, 'networkRxBytesPerSec') },
+      { key: 'upload' as const, label: 'Upload', points: metricHistory?.networkTxBytesPerSec ?? [], coverage: metricCoverage(metricHistory, 'networkTxBytesPerSec') },
+    ],
+    peers: [
+      { key: 'inbound' as const, label: 'Inbound', points: metricHistory?.peerInboundCount ?? [], coverage: metricCoverage(metricHistory, 'peerInboundCount') },
+      { key: 'outbound' as const, label: 'Outbound', points: metricHistory?.peerOutboundCount ?? [], coverage: metricCoverage(metricHistory, 'peerOutboundCount') },
+    ],
+    blockInterval: [{ key: 'blockInterval' as const, label: 'Block interval', points: metricHistory?.blockIntervalMs ?? [], coverage: metricCoverage(metricHistory, 'blockIntervalMs') }],
+    transactions: [{ key: 'transactions' as const, label: 'Transactions / block', points: metricHistory?.transactionCount ?? [], coverage: metricCoverage(metricHistory, 'transactionCount') }],
+  }), [metricHistory])
+  const hostNetworkTx = nodeQuery.data?.hostNetworkTxBytesPerSec
+  const hostNetworkRx = nodeQuery.data?.hostNetworkRxBytesPerSec
+  const networkReadings = useMemo<MetricReading[]>(() => [
+    { label: 'Upload', value: formatMetricRate(hostNetworkTx), direction: 'up', color: METRIC_SERIES_COLORS.upload },
+    { label: 'Download', value: formatMetricRate(hostNetworkRx), direction: 'down', color: METRIC_SERIES_COLORS.download },
+  ], [hostNetworkTx, hostNetworkRx])
+
   if (resetting) return <section className={PAGE}><RealtimeNotice realtime={realtime} /><p role="status" className="mt-3 text-sm text-muted-foreground">Revalidating Node access…</p></section>
   if (nodeQuery.isPending) return <section className={cn(PAGE, 'relative min-h-32')}><RealtimeNotice realtime={realtime} /><Spinner label="Loading Node"><span className="text-sm text-muted-foreground">Loading Node…</span></Spinner></section>
   if (nodeQuery.error && !nodeQuery.data) return <section className={PAGE}><RealtimeNotice realtime={realtime} /><Alert variant="destructive" className="mt-3 rounded-md border-none bg-red-400/10"><AlertDescription>{nodeQuery.error instanceof Error ? nodeQuery.error.message : 'Unable to load Node'}</AlertDescription></Alert><Link className="mt-3 inline-flex min-h-11 min-w-11 items-center text-sm font-medium text-emerald-700 hover:underline dark:text-emerald-400" to={homeReturnHref(departure)} state={returnState}>Back to Home</Link></section>
@@ -125,11 +151,6 @@ export function NodePage() {
     ? latestBlockInterval(historyQuery.data)
     : { value: 'Unknown', detail: historyQuery.isPending ? 'Loading block history…' : 'Block history unavailable' }
   const blockIntervalDetail = historyQuery.isRefetchError ? blockInterval.detail + ' · Block history update failed' : blockInterval.detail
-  // An answer is drawn only for the window it answers: a newly selected window
-  // never shows the previous window's data, it shows its own loading state.
-  const metricHistory = metricsQuery.data && (metricsQuery.data.metricWindow?.window ?? 'live') === metricWindow
-    ? metricsQuery.data
-    : undefined
   const metricText = metricWindowText(metricWindow, metricWindowSeconds(metricHistory))
   // A background refresh failed but the last successful window is still held:
   // it keeps its own from/to and samples, and the page says it is retained
@@ -228,7 +249,7 @@ export function NodePage() {
           label="Process CPU"
           value={formatPercent(node.processCpuPercent)}
           detail={processStatusDetail(node.processState)}
-          series={[{ key: 'cpu', label: 'Process CPU', points: metricHistory?.processCpuPercent ?? [], coverage: metricCoverage(metricHistory, 'processCpuPercent'), area: true }]}
+          series={chartSeries.cpu}
           history={metricHistory}
           axis={CPU_AXIS}
           valueFormat={formatPercentSample}
@@ -240,7 +261,7 @@ export function NodePage() {
           label="Process memory"
           value={formatPercent(node.processMemoryPercent)}
           detail={processStatusDetail(node.processState)}
-          series={[{ key: 'memory', label: 'Process memory', points: metricHistory?.processMemoryPercent ?? [], coverage: metricCoverage(metricHistory, 'processMemoryPercent'), area: true, areaOpacity: [0.08, 0.01] }]}
+          series={chartSeries.memory}
           history={metricHistory}
           axis={MEMORY_AXIS}
           valueFormat={formatPercentSample}
@@ -252,14 +273,8 @@ export function NodePage() {
           label="Host network"
           // Emerald's network header: both current rates on one row, upload first,
           // each behind a compact direction chevron drawn in its curve's colour.
-          readings={[
-            { label: 'Upload', value: formatMetricRate(node.hostNetworkTxBytesPerSec), direction: 'up', color: METRIC_SERIES_COLORS.upload },
-            { label: 'Download', value: formatMetricRate(node.hostNetworkRxBytesPerSec), direction: 'down', color: METRIC_SERIES_COLORS.download },
-          ]}
-          series={[
-            { key: 'download', label: 'Download', points: metricHistory?.networkRxBytesPerSec ?? [], coverage: metricCoverage(metricHistory, 'networkRxBytesPerSec') },
-            { key: 'upload', label: 'Upload', points: metricHistory?.networkTxBytesPerSec ?? [], coverage: metricCoverage(metricHistory, 'networkTxBytesPerSec') },
-          ]}
+          readings={networkReadings}
+          series={chartSeries.network}
           showLegend
           history={metricHistory}
           // Both directions share one axis, scaled to the higher of the two peaks.
@@ -273,10 +288,7 @@ export function NodePage() {
           label="Peer connections"
           value={peerCount(node.peers)}
           detail={peerBreakdown(node.peers)}
-          series={[
-            { key: 'inbound', label: 'Inbound', points: metricHistory?.peerInboundCount ?? [], coverage: metricCoverage(metricHistory, 'peerInboundCount') },
-            { key: 'outbound', label: 'Outbound', points: metricHistory?.peerOutboundCount ?? [], coverage: metricCoverage(metricHistory, 'peerOutboundCount') },
-          ]}
+          series={chartSeries.peers}
           showLegend
           history={metricHistory}
           axis={PEER_AXIS}
@@ -291,7 +303,7 @@ export function NodePage() {
           countNoun={INTERVAL_NOUN}
           value={blockInterval.value}
           detail={blockIntervalDetail}
-          series={[{ key: 'blockInterval', label: 'Block interval', points: metricHistory?.blockIntervalMs ?? [], coverage: metricCoverage(metricHistory, 'blockIntervalMs') }]}
+          series={chartSeries.blockInterval}
           history={metricHistory}
           axis={BLOCK_INTERVAL_AXIS}
           valueFormat={formatMillisecondsSample}
@@ -304,7 +316,7 @@ export function NodePage() {
           kind="bar"
           countNoun={BLOCK_NOUN}
           value={formatNumber(node.latestBlockTransactionCount)}
-          series={[{ key: 'transactions', label: 'Transactions / block', points: metricHistory?.transactionCount ?? [], coverage: metricCoverage(metricHistory, 'transactionCount') }]}
+          series={chartSeries.transactions}
           history={metricHistory}
           axis={TRANSACTION_AXIS}
           valueFormat={formatCountSample}
@@ -611,15 +623,24 @@ function NodeMetricCard({ label, value, readings, detail, kind = 'line', series,
   // The window is the evidence: observations outside it are dropped and the
   // Server's own silence list decides where a run ends, so nothing is joined
   // across a stretch nobody observed and nothing is filled with a zero.
-  const segments = series.map((item) => (validWindow ? coverageSegments(item.points, fromMs, toMs, item.coverage?.gaps) : []))
-  const plots: MetricChartSeriesInput[] = series.map((item, index) => ({
-    label: item.label,
-    color: METRIC_SERIES_COLORS[item.key],
-    area: item.area,
-    areaOpacity: item.areaOpacity,
-    segments: segments[index] ?? [],
-  }))
-  const observations = segments.flat(2)
+  const { segments, plots, observations } = useMemo(() => {
+    const nextSegments = series.map((item) =>
+      validWindow ? coverageSegments(item.points, fromMs, toMs, item.coverage?.gaps) : [],
+    )
+    const nextPlots: MetricChartSeriesInput[] = series.map((item, index) => ({
+      label: item.label,
+      color: METRIC_SERIES_COLORS[item.key],
+      area: item.area,
+      areaOpacity: item.areaOpacity,
+      segments: nextSegments[index] ?? [],
+    }))
+    return {
+      segments: nextSegments,
+      plots: nextPlots,
+      observations: nextSegments.flat(2),
+    }
+  }, [series, validWindow, fromMs, toMs])
+  void segments
   // The accessible description states the same thing the curve does: which
   // directions, over which real window, and what the Server measured missing.
   // It is also the only place the coverage sentence is written down now: the
