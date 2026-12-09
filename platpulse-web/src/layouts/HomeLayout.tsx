@@ -22,6 +22,7 @@ import { Alert, AlertDescription } from '../components/ui/alert'
 import { DataTooltip } from '../components/ui/data-tooltip'
 import { buttonVariants } from '../components/ui/button'
 import { useIsScrolled } from '../hooks/use-is-scrolled'
+import { preloadLazyRoutes, schedulePreloadLazyRoutes } from '../lazyRoute'
 import { cn } from '../lib/utils'
 import platpulseMark from '../../../assets/platpulse-mark.png'
 
@@ -61,6 +62,9 @@ function HomeLayoutContent() {
   const navigate = useNavigate()
   const scrolled = useIsScrolled()
   const isOwner = status.state === 'authenticated' && status.session.role === 'owner'
+  useEffect(() => {
+    if (isOwner) schedulePreloadLazyRoutes(window, 'admin')
+  }, [isOwner])
   const [generation, setGeneration] = useState(getSiteAccessGeneration() ?? 0)
   const [resetting, setResetting] = useState(false)
   const authRef = useRef(status)
@@ -167,7 +171,9 @@ function HomeLayoutContent() {
         <div className="mx-auto flex h-14 max-w-[1280px] items-center justify-between px-4">
           <Link to="/" data-slot="app-brand" className="flex min-h-11 items-center gap-3" aria-label="PlatPulse">
             <img className="size-8 shrink-0 rounded-full" src={platpulseMark} alt="" />
-            <h3 className="m-0 text-lg font-semibold">PlatPulse</h3>
+            {here.pathname === '/'
+              ? <h1 className="m-0 text-lg font-semibold">PlatPulse</h1>
+              : <span className="m-0 text-lg font-semibold">PlatPulse</span>}
           </Link>
           <div className="flex items-center gap-2">
             <ThemeToggle />
@@ -182,6 +188,8 @@ function HomeLayoutContent() {
                   to="/admin"
                   aria-label="Admin"
                   data-slot="admin-action"
+                  onPointerEnter={() => void preloadLazyRoutes('admin').catch(() => {})}
+                  onFocus={() => void preloadLazyRoutes('admin').catch(() => {})}
                   className={cn(buttonVariants({ variant: 'ghost', size: 'icon-sm' }), 'border-[6px] border-transparent bg-clip-padding p-0')}
                 >
                   <EmeraldActionIcon name="setting" />

@@ -20,46 +20,46 @@ import { SURFACE_CARD_STATIC } from './lib/surface'
 import HomeDashboard from './components/HomeDashboard'
 import { useHomeRealtimeContext } from './layouts/HomeLayout'
 import { RouteErrorFallback, withSuspense } from './components/RouteFallback'
-import { lazyNamed, lazyRoute, preloadLazyRoutes } from './lazyRoute'
+import { lazyNamed, lazyRoute, preloadLazyRoutes, schedulePreloadLazyRoutes } from './lazyRoute'
 
 // Lazy-loaded routes (issue #275): Admin management pages, AdminLayout and LoginPage
 // are dynamically imported so the public Home screen does not download or parse
-// the ~27 admin route components upfront; main.tsx preloads them once the app
-// has started (see lazyRoute.tsx).
-const LoginPage = lazyRoute(() => import('./pages/LoginPage'))
-const AdminLayout = lazyRoute(() => import('./layouts/AdminLayout'))
-const AdminHome = lazyRoute(() => import('./pages/AdminHome'))
-const AdminAgentsList = lazyRoute(() => import('./pages/AdminAgents'))
-const AdminAgentDetail = lazyNamed(() => import('./pages/AdminAgents'), 'AdminAgentDetail')
-const AdminAgentEnroll = lazyNamed(() => import('./pages/AdminAgents'), 'AdminAgentEnroll')
-const AdminNodesList = lazyRoute(() => import('./pages/AdminNodes'))
-const AdminNodeDetail = lazyNamed(() => import('./pages/AdminNodes'), 'AdminNodeDetail')
-const AdminNodeInvestigation = lazyRoute(() => import('./pages/AdminNodeInvestigation'))
-const AdminNetworksList = lazyRoute(() => import('./pages/AdminNetworks'))
-const AdminNetworkDetailPage = lazyNamed(() => import('./pages/AdminNetworks'), 'AdminNetworkDetailPage')
-const AdminValidatorsList = lazyRoute(() => import('./pages/AdminValidators'))
-const AdminValidatorDetail = lazyNamed(() => import('./pages/AdminValidators'), 'AdminValidatorDetail')
-const AdminSessions = lazyRoute(() => import('./pages/AdminSessions'))
-const AdminAudit = lazyRoute(() => import('./pages/AdminAudit'))
-const AdminSettings = lazyRoute(() => import('./pages/AdminSettings'))
-const AdminIncidentsList = lazyRoute(() => import('./pages/AdminIncidents'))
-const AdminIncidentDetailPage = lazyNamed(() => import('./pages/AdminIncidents'), 'AdminIncidentDetailPage')
-const AdminRulesList = lazyRoute(() => import('./pages/AdminRules'))
-const AdminRuleDetailPage = lazyNamed(() => import('./pages/AdminRules'), 'AdminRuleDetailPage')
-const AdminSilencesList = lazyRoute(() => import('./pages/AdminSilences'))
-const AdminMaintenanceList = lazyRoute(() => import('./pages/AdminMaintenance'))
-const AdminOperationsList = lazyRoute(() => import('./pages/AdminOperations'))
-const AdminOperationDetailPage = lazyNamed(() => import('./pages/AdminOperations'), 'AdminOperationDetailPage')
-const AdminBackupsList = lazyRoute(() => import('./pages/AdminBackups'))
-const AdminBackupDetailPage = lazyNamed(() => import('./pages/AdminBackups'), 'AdminBackupDetailPage')
-const AdminDoctor = lazyRoute(() => import('./pages/AdminDoctor'))
-const AdminRetention = lazyRoute(() => import('./pages/AdminRetention'))
-const AdminNotifications = lazyRoute(() => import('./pages/AdminNotifications'))
-const AdminNotificationEvents = lazyRoute(() => import('./pages/AdminNotificationEvents'))
-const AdminNotificationEventDetailPage = lazyNamed(() => import('./pages/AdminNotificationEvents'), 'AdminNotificationEventDetailPage')
-const AdminNotificationDeliveries = lazyRoute(() => import('./pages/AdminNotificationDeliveries'))
-const AdminNotificationDeliveryDetailPage = lazyNamed(() => import('./pages/AdminNotificationDeliveries'), 'AdminNotificationDeliveryDetailPage')
-const AdminNotificationChannels = lazyRoute(() => import('./pages/AdminNotificationChannels'))
+// them upfront; Admin chunks are preloaded only when an authenticated Owner
+// session is confirmed or the Admin link is hovered/focused (see lazyRoute.tsx).
+const LoginPage = lazyRoute(() => import('./pages/LoginPage'), 'auth')
+const AdminLayout = lazyRoute(() => import('./layouts/AdminLayout'), 'admin')
+const AdminHome = lazyRoute(() => import('./pages/AdminHome'), 'admin')
+const AdminAgentsList = lazyRoute(() => import('./pages/AdminAgents'), 'admin')
+const AdminAgentDetail = lazyNamed(() => import('./pages/AdminAgents'), 'AdminAgentDetail', 'admin')
+const AdminAgentEnroll = lazyNamed(() => import('./pages/AdminAgents'), 'AdminAgentEnroll', 'admin')
+const AdminNodesList = lazyRoute(() => import('./pages/AdminNodes'), 'admin')
+const AdminNodeDetail = lazyNamed(() => import('./pages/AdminNodes'), 'AdminNodeDetail', 'admin')
+const AdminNodeInvestigation = lazyRoute(() => import('./pages/AdminNodeInvestigation'), 'admin')
+const AdminNetworksList = lazyRoute(() => import('./pages/AdminNetworks'), 'admin')
+const AdminNetworkDetailPage = lazyNamed(() => import('./pages/AdminNetworks'), 'AdminNetworkDetailPage', 'admin')
+const AdminValidatorsList = lazyRoute(() => import('./pages/AdminValidators'), 'admin')
+const AdminValidatorDetail = lazyNamed(() => import('./pages/AdminValidators'), 'AdminValidatorDetail', 'admin')
+const AdminSessions = lazyRoute(() => import('./pages/AdminSessions'), 'admin')
+const AdminAudit = lazyRoute(() => import('./pages/AdminAudit'), 'admin')
+const AdminSettings = lazyRoute(() => import('./pages/AdminSettings'), 'admin')
+const AdminIncidentsList = lazyRoute(() => import('./pages/AdminIncidents'), 'admin')
+const AdminIncidentDetailPage = lazyNamed(() => import('./pages/AdminIncidents'), 'AdminIncidentDetailPage', 'admin')
+const AdminRulesList = lazyRoute(() => import('./pages/AdminRules'), 'admin')
+const AdminRuleDetailPage = lazyNamed(() => import('./pages/AdminRules'), 'AdminRuleDetailPage', 'admin')
+const AdminSilencesList = lazyRoute(() => import('./pages/AdminSilences'), 'admin')
+const AdminMaintenanceList = lazyRoute(() => import('./pages/AdminMaintenance'), 'admin')
+const AdminOperationsList = lazyRoute(() => import('./pages/AdminOperations'), 'admin')
+const AdminOperationDetailPage = lazyNamed(() => import('./pages/AdminOperations'), 'AdminOperationDetailPage', 'admin')
+const AdminBackupsList = lazyRoute(() => import('./pages/AdminBackups'), 'admin')
+const AdminBackupDetailPage = lazyNamed(() => import('./pages/AdminBackups'), 'AdminBackupDetailPage', 'admin')
+const AdminDoctor = lazyRoute(() => import('./pages/AdminDoctor'), 'admin')
+const AdminRetention = lazyRoute(() => import('./pages/AdminRetention'), 'admin')
+const AdminNotifications = lazyRoute(() => import('./pages/AdminNotifications'), 'admin')
+const AdminNotificationEvents = lazyRoute(() => import('./pages/AdminNotificationEvents'), 'admin')
+const AdminNotificationEventDetailPage = lazyNamed(() => import('./pages/AdminNotificationEvents'), 'AdminNotificationEventDetailPage', 'admin')
+const AdminNotificationDeliveries = lazyRoute(() => import('./pages/AdminNotificationDeliveries'), 'admin')
+const AdminNotificationDeliveryDetailPage = lazyNamed(() => import('./pages/AdminNotificationDeliveries'), 'AdminNotificationDeliveryDetailPage', 'admin')
+const AdminNotificationChannels = lazyRoute(() => import('./pages/AdminNotificationChannels'), 'admin')
 
 if (import.meta.env.MODE === 'test') {
   await preloadLazyRoutes()
@@ -228,6 +228,12 @@ function RequireSession({ children }: { children: ReactNode }) {
 function RequireOwner({ children }: { children: ReactNode }) {
   const { status, accessLost, hadSession } = useAuth()
   const location = useLocation()
+
+  useEffect(() => {
+    if (status.state === 'authenticated' && status.session.role === 'owner') {
+      schedulePreloadLazyRoutes(window, 'admin')
+    }
+  }, [status])
 
   if (status.state === 'loading') {
     return <CheckingAccess />

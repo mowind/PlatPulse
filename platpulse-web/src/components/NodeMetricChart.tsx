@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useRef, useState } from 'react'
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { ECharts } from 'echarts/core'
 import { cn } from '../lib/utils'
 import { useIsDark } from '../lib/useIsDark'
@@ -100,9 +100,11 @@ export default function NodeMetricChart({
   const container = useRef<HTMLDivElement>(null)
   const chart = useRef<ECharts | null>(null)
   const optionRef = useRef<ReturnType<typeof metricChartOption> | null>(null)
+  const appliedOptionRef = useRef<ReturnType<typeof metricChartOption> | null>(null)
   // Kept outside React state: a legend click is already painted by ECharts, so it
   // only needs remembering for the next full option replacement.
   const legendSelection = useRef<MetricLegendSelection>({})
+  const [legendState, setLegendState] = useState<MetricLegendSelection>({})
   const [width, setWidth] = useState(0)
   const [height, setHeight] = useState(0)
   // A chart that could not load says so. Leaving the plot silently blank would
@@ -137,6 +139,17 @@ export default function NodeMetricChart({
   )
   optionRef.current = option
 
+  // Measure before paint so the initial async loadECharts() init receives the
+  // settled container dimensions and calls setOption once rather than twice.
+  useLayoutEffect(() => {
+    const element = container.current
+    if (!hasSamples || !element) return
+    const nextWidth = Math.round(element.clientWidth)
+    const nextHeight = Math.round(element.clientHeight)
+    setWidth((prev) => (prev === nextWidth ? prev : nextWidth))
+    setHeight((prev) => (prev === nextHeight ? prev : nextHeight))
+  }, [hasSamples])
+
   // The instance is created once per mounted plot and only updated afterwards,
   // so a refetch or a theme switch never rebuilds the chart element.
   useEffect(() => {
@@ -144,28 +157,55 @@ export default function NodeMetricChart({
     if (!hasSamples || !element) return undefined
     let disposed = false
     let instance: ECharts | null = null
+    let zr: ReturnType<ECharts['getZr']> | null = null
     let observer: ResizeObserver | null = null
+    const dismissOutside = (event: PointerEvent) => {
+      if (event.target instanceof Node && !element.contains(event.target)) {
+        instance?.dispatchAction?.({ type: 'hideTip' })
+      }
+    }
+    const onBlankClick = (event: { target?: unknown }) => {
+      if (!event?.target) {
+        instance?.dispatchAction?.({ type: 'hideTip' })
+      }
+    }
+    document.addEventListener('pointerdown', dismissOutside)
     loadECharts()
       .then((core) => {
         if (disposed || !container.current) return
         instance = core.init(container.current, undefined, { renderer: 'svg' })
         chart.current = instance
-        if (optionRef.current) instance.setOption(withLegendSelection(optionRef.current, legendSelection.current), { notMerge: true })
+        const initialOption = optionRef.current
+        if (initialOption) {
+          appliedOptionRef.current = initialOption
+          instance.setOption(withLegendSelection(initialOption, legendSelection.current), { notMerge: true })
+        }
         instance.on('legendselectchanged', (event) => {
           const selected = (event as { selected?: Record<string, boolean> }).selected
-          if (selected) legendSelection.current = { ...selected }
+          if (selected) {
+            const next = { ...selected }
+            legendSelection.current = next
+            setLegendState(next)
+          }
         })
+        zr = instance.getZr?.() ?? null
+        zr?.on('click', onBlankClick)
         observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver((entries) => {
           const box = entries[0]?.contentRect
           if (box) {
-            setWidth(Math.round(box.width))
-            setHeight(Math.round(box.height))
+            const nextWidth = Math.round(box.width)
+            const nextHeight = Math.round(box.height)
+            setWidth((prev) => (prev === nextWidth ? prev : nextWidth))
+            setHeight((prev) => (prev === nextHeight ? prev : nextHeight))
           }
+          instance?.dispatchAction?.({ type: 'hideTip' })
           instance?.resize()
         })
         observer?.observe(container.current)
-        setWidth(Math.round(container.current.clientWidth))
-        setHeight(Math.round(container.current.clientHeight))
+        const measuredWidth = Math.round(container.current.clientWidth)
+        const measuredHeight = Math.round(container.current.clientHeight)
+        setWidth((prev) => (prev === measuredWidth ? prev : measuredWidth))
+        setHeight((prev) => (prev === measuredHeight ? prev : measuredHeight))
       })
       .catch(() => {
         // A chart that cannot load leaves the card's value, its accessible
@@ -176,15 +216,36 @@ export default function NodeMetricChart({
       })
     return () => {
       disposed = true
+      document.removeEventListener('pointerdown', dismissOutside)
+      zr?.off?.('click', onBlankClick)
       observer?.disconnect()
       instance?.off('legendselectchanged')
       instance?.dispose()
       chart.current = null
+      appliedOptionRef.current = null
     }
   }, [hasSamples])
 
+  const toggleSeries = (name: string) => {
+    const next: MetricLegendSelection = {
+      ...legendSelection.current,
+      [name]: !(legendSelection.current[name] !== false),
+    }
+    legendSelection.current = next
+    setLegendState(next)
+    if (typeof chart.current?.dispatchAction === 'function') {
+      chart.current.dispatchAction({ type: 'legendToggleSelect', name })
+    } else if (optionRef.current) {
+      const nextOption = withLegendSelection(optionRef.current, next)
+      appliedOptionRef.current = nextOption
+      chart.current?.setOption(nextOption, { notMerge: true })
+    }
+  }
+
   useEffect(() => {
-    chart.current?.setOption(withLegendSelection(option, legendSelection.current), { notMerge: true })
+    if (!chart.current || appliedOptionRef.current === option) return
+    appliedOptionRef.current = option
+    chart.current.setOption(withLegendSelection(option, legendSelection.current), { notMerge: true })
   }, [option])
 
   return (
@@ -205,6 +266,25 @@ export default function NodeMetricChart({
           : <p data-slot="node-metric-chart-empty" className="m-0 flex h-full items-center justify-center text-[13px] text-muted-foreground">{emptyMessage}</p>}
         {failed && <p data-slot="node-metric-chart-error" className="absolute inset-0 m-0 flex items-center justify-center text-[13px] text-muted-foreground">{label + ' chart unavailable'}</p>}
       </div>
+      {showLegend && hasSamples && series.length > 1 && (
+        <div data-slot="node-metric-legend-controls" className="flex flex-wrap gap-1">
+          {series.map((entry) => {
+            const visible = legendState[entry.label] !== false
+            return (
+              <button
+                key={entry.label}
+                type="button"
+                aria-pressed={visible}
+                aria-label={`Toggle ${entry.label} series`}
+                onClick={() => toggleSeries(entry.label)}
+                className="size-0 overflow-hidden border-0 p-0 focus-visible:mt-1 focus-visible:inline-flex focus-visible:h-auto focus-visible:min-h-11 focus-visible:w-auto focus-visible:min-w-11 focus-visible:items-center focus-visible:overflow-visible focus-visible:rounded-md focus-visible:border focus-visible:border-border focus-visible:bg-card focus-visible:px-3 focus-visible:py-2 focus-visible:text-xs focus-visible:font-medium focus-visible:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              >
+                {`Toggle ${entry.label} series`}
+              </button>
+            )
+          })}
+        </div>
+      )}
       <p id={descriptionId} className="sr-only">{description}</p>
     </div>
   )

@@ -1,9 +1,11 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from 'react'
+import { createPortal } from 'react-dom'
 
 import { cn } from '../../lib/utils'
 
 /** The clearance a floating surface keeps from the viewport's own edges. */
 const VIEWPORT_MARGIN = 16
+const TRIGGER_GAP = 8
 
 /**
  * The small surface a toolbar control opens, anchored under that control (#232).
@@ -40,6 +42,7 @@ export function ToolbarPopover({
   returnFocusRef,
   className,
   align = 'start',
+  portal = false,
   children,
 }: {
   /** Whether the surface is showing. */
@@ -55,14 +58,15 @@ export function ToolbarPopover({
   className?: string
   /** Which edge of the trigger the surface hangs from: its start (the default) or its end. */
   align?: 'start' | 'end'
+  /** Render the floating surface into document.body so overflow-clipping ancestors cannot crop it. */
+  portal?: boolean
   children: ReactNode
 }) {
   const wrapperRef = useRef<HTMLDivElement | null>(null)
   const surfaceRef = useRef<HTMLDivElement | null>(null)
-  // The correction in force, kept beside the state so that a re-measure reads
-  // the surface's unshifted position instead of its own last answer.
   const appliedShift = useRef(0)
   const [shift, setShift] = useState(0)
+  const [coords, setCoords] = useState<{ top: number; left: number }>({ top: 0, left: 0 })
 
   useLayoutEffect(() => {
     if (!open) {
@@ -73,8 +77,21 @@ export function ToolbarPopover({
     const place = () => {
       const surface = surfaceRef.current
       if (surface === null) return
-      const rect = surface.getBoundingClientRect()
       const viewport = document.documentElement.clientWidth
+      if (portal) {
+        const wrapper = wrapperRef.current
+        if (wrapper === null) return
+        const triggerRect = wrapper.getBoundingClientRect()
+        const surfaceRect = surface.getBoundingClientRect()
+        const top = triggerRect.bottom + TRIGGER_GAP
+        const rawLeft = align === 'end' ? triggerRect.right - surfaceRect.width : triggerRect.left
+        const left = viewport > 0
+          ? Math.max(VIEWPORT_MARGIN, Math.min(rawLeft, viewport - VIEWPORT_MARGIN - surfaceRect.width))
+          : rawLeft
+        setCoords((prev) => (prev.top === top && prev.left === left ? prev : { top, left }))
+        return
+      }
+      const rect = surface.getBoundingClientRect()
       const left = rect.left - appliedShift.current
       const next =
         left + rect.width > viewport - VIEWPORT_MARGIN
@@ -87,8 +104,12 @@ export function ToolbarPopover({
     }
     place()
     window.addEventListener('resize', place)
-    return () => window.removeEventListener('resize', place)
-  }, [open])
+    if (portal) window.addEventListener('scroll', place, true)
+    return () => {
+      window.removeEventListener('resize', place)
+      if (portal) window.removeEventListener('scroll', place, true)
+    }
+  }, [open, align, portal])
 
   useEffect(() => {
     if (!open) return
@@ -98,7 +119,12 @@ export function ToolbarPopover({
     // to the control that opened it.
     const onPointerDown = (event: PointerEvent) => {
       const wrapper = wrapperRef.current
-      if (wrapper !== null && event.target instanceof Node && wrapper.contains(event.target)) return
+      const surface = surfaceRef.current
+      if (
+        event.target instanceof Node &&
+        ((wrapper !== null && wrapper.contains(event.target)) ||
+          (surface !== null && surface.contains(event.target)))
+      ) return
       onClose()
     }
     const onKeyDown = (event: KeyboardEvent) => {
@@ -114,25 +140,29 @@ export function ToolbarPopover({
     }
   }, [onClose, open, returnFocusRef])
 
+  const inlineStyle = align === 'end' ? { transform: `translateX(${shift}px)` } : { left: shift }
+  const surface = open ? (
+    <div
+      ref={surfaceRef}
+      role="dialog"
+      aria-label={label}
+      data-slot="toolbar-popover"
+      className={cn(
+        'z-30 max-w-[calc(100vw-2rem)] rounded-md border bg-popover p-3 text-popover-foreground shadow-[0_0_20px,0_0_0_1px] shadow-emerald-600/10 dark:shadow-emerald-500/10',
+        portal ? 'fixed' : 'absolute top-full mt-2',
+        !portal && align === 'end' && 'right-0',
+        className,
+      )}
+      style={portal ? { top: coords.top, left: coords.left } : inlineStyle}
+    >
+      {children}
+    </div>
+  ) : null
+
   return (
     <div ref={wrapperRef} className="relative flex-none">
       {trigger}
-      {open && (
-        <div
-          ref={surfaceRef}
-          role="dialog"
-          aria-label={label}
-          data-slot="toolbar-popover"
-          className={cn(
-            'absolute top-full z-30 mt-2 max-w-[calc(100vw-2rem)] rounded-md border bg-popover p-3 text-popover-foreground shadow-[0_0_20px,0_0_0_1px] shadow-emerald-600/10 dark:shadow-emerald-500/10',
-            align === 'end' && 'right-0',
-            className,
-          )}
-          style={align === 'end' ? { transform: `translateX(${shift}px)` } : { left: shift }}
-        >
-          {children}
-        </div>
-      )}
+      {surface && (portal && typeof document !== 'undefined' ? createPortal(surface, document.body) : surface)}
     </div>
   )
 }

@@ -381,11 +381,8 @@ export function readableShare(share: number): string | null {
 }
 
 export function ResyncCue({ node }: { node: PublicNode }) {
+  const [open, setOpen] = useState(false)
   const [, refreshAge] = useState(0)
-  useEffect(() => {
-    const timer = window.setInterval(() => refreshAge((tick) => tick + 1), 15_000)
-    return () => window.clearInterval(timer)
-  }, [])
 
   const current = validHeight(node.currentHead) ? node.currentHead : null
   const target = validHeight(node.historicalHighWatermark) ? node.historicalHighWatermark : null
@@ -393,9 +390,16 @@ export function ResyncCue({ node }: { node: PublicNode }) {
   const percent = progress === null ? null : progress.approximate ? APPROXIMATE_TARGET_LABEL : progress.rounded
   const timestamp = node.resyncLastProgressAt
   const date = validProgressDate(timestamp)
+  const hasDate = date !== null
+
+  useEffect(() => {
+    if (!open || !hasDate) return
+    const timer = window.setInterval(() => refreshAge((tick) => tick + 1), 15_000)
+    return () => window.clearInterval(timer)
+  }, [open, hasDate])
 
   return (
-    <Dialog>
+    <Dialog open={open} onOpenChange={setOpen}>
       <DialogTrigger asChild>
         <button
           type="button"

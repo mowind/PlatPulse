@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { cloneElement, isValidElement, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import type * as React from 'react'
 
 import { cn } from '../../lib/utils'
@@ -59,12 +59,17 @@ export function DataTooltip({
   children?: React.ReactNode
 }) {
   const rootRef = useRef<HTMLElement | null>(null)
+  const tooltipRef = useRef<HTMLSpanElement | null>(null)
+  const appliedShiftX = useRef(0)
   const [open, setOpen] = useState(false)
   const [hoverOpen, setHoverOpen] = useState(false)
+  const [shiftX, setShiftX] = useState(0)
   const lastTouchOpenAt = useRef(0)
   const stopNextClick = useRef(false)
+  const tooltipId = useId()
 
   const hasTooltip = Boolean(content || contentNode)
+  const isVisible = hasTooltip && (open || hoverOpen)
 
   useEffect(() => {
     if (!open && !hoverOpen) return
@@ -93,15 +98,57 @@ export function DataTooltip({
     setHoverOpen(false)
   }, [hasTooltip])
 
+  useLayoutEffect(() => {
+    if (!isVisible) {
+      appliedShiftX.current = 0
+      setShiftX(0)
+      return
+    }
+    const clamp = () => {
+      const tip = tooltipRef.current
+      const viewport = document.documentElement.clientWidth
+      if (!tip || viewport <= 0) return
+      const rect = tip.getBoundingClientRect()
+      const left = rect.left - appliedShiftX.current
+      const margin = 8
+      const next =
+        left + rect.width > viewport - margin
+          ? viewport - margin - rect.width - left
+          : left < margin
+            ? margin - left
+            : 0
+      appliedShiftX.current = next
+      setShiftX((prev) => (prev === next ? prev : next))
+    }
+    clamp()
+    window.addEventListener('resize', clamp)
+    return () => window.removeEventListener('resize', clamp)
+  }, [isVisible, placement, content, contentNode])
+
   const sizeStyle: React.CSSProperties = {}
   if (width != null) sizeStyle.width = typeof width === 'number' ? width + 'px' : width
   if (height != null) sizeStyle.height = typeof height === 'number' ? height + 'px' : height
+  if (shiftX !== 0) sizeStyle.transform = `translateX(${shiftX}px)`
+
+  let triggerNode = children
+  let wrapperDescribedBy: string | undefined = isVisible ? tooltipId : undefined
+  if (isValidElement<{ 'aria-describedby'?: string }>(children)) {
+    const existing = children.props['aria-describedby']
+    if (isVisible) {
+      const merged = [existing, tooltipId].filter(Boolean).join(' ')
+      triggerNode = cloneElement(children, { 'aria-describedby': merged })
+      wrapperDescribedBy = undefined
+    } else {
+      wrapperDescribedBy = undefined
+    }
+  }
 
   return (
     <As
       ref={rootRef}
       data-slot="data-tooltip"
       data-state={open ? 'open' : 'closed'}
+      aria-describedby={wrapperDescribedBy}
       className={cn('group/data-tooltip relative inline-block', className)}
       onPointerDownCapture={(event: React.PointerEvent) => {
         if (!hasTooltip || !touch) return
@@ -126,12 +173,14 @@ export function DataTooltip({
         stopNextClick.current = false
       }}
     >
-      {children}
-      {hasTooltip && (open || hoverOpen) && (
+      {triggerNode}
+      {isVisible && (
         <span
+          ref={tooltipRef}
+          id={tooltipId}
           role="tooltip"
           className={cn(
-            'pointer-events-none absolute z-20 hidden rounded bg-foreground/80 p-1 text-[10px] leading-none text-background shadow-lg group-hover/data-tooltip:block group-focus-within/data-tooltip:block whitespace-normal break-words',
+            'pointer-events-none absolute z-20 hidden max-w-[calc(100vw-1rem)] rounded bg-foreground/80 p-1 text-[10px] leading-none text-background shadow-lg group-hover/data-tooltip:block group-focus-within/data-tooltip:block whitespace-normal break-words',
             open && 'block',
             PLACEMENT[placement],
             contentClassName,

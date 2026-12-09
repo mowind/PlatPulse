@@ -46,7 +46,12 @@ export function InfoHint({ label, children, align = 'start', inline = true }: {
   // never lingers (and a later Escape elsewhere never pulls focus back here).
   const onBlur = (event: FocusEvent<HTMLDivElement>) => {
     const next = event.relatedTarget
-    if (next instanceof Node && event.currentTarget.contains(next)) return
+    if (
+      next instanceof Node &&
+      (event.currentTarget.contains(next) ||
+        trigger.current?.contains(next) ||
+        content.current?.contains(next))
+    ) return
     setOpen(false)
   }
   return (
@@ -56,6 +61,7 @@ export function InfoHint({ label, children, align = 'start', inline = true }: {
         onClose={close}
         label={label}
         align={align}
+        portal
         returnFocusRef={trigger}
         className="w-64 whitespace-normal text-left text-xs font-normal normal-case leading-5 tracking-normal"
         trigger={(

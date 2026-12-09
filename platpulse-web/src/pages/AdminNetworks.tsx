@@ -618,7 +618,7 @@ function IdentityTuplePanel({
   // This Network's write, whichever editor instance sent it.
   const write = useNetworkTupleWrite(generation, networkKey)
   // Re-renders once to move the focus when nothing else changes.
-  const [, setFocusTick] = useState(0)
+  const [focusTick, setFocusTick] = useState(0)
   const panelRef = useRef<HTMLDivElement>(null)
   const formRef = useRef<HTMLFormElement>(null)
   const firstFieldRef = useRef<HTMLInputElement>(null)
@@ -627,6 +627,10 @@ function IdentityTuplePanel({
   const readAgainRef = useRef<HTMLButtonElement>(null)
   const checkRef = useRef<HTMLButtonElement>(null)
   const focusNext = useRef<'field' | 'edit' | 'prompt' | null>(null)
+  const requestFocus = (target: 'field' | 'edit' | 'prompt') => {
+    focusNext.current = target
+    setFocusTick((tick) => tick + 1)
+  }
   useEffect(() => {
     const target = focusNext.current
     if (!target) return
@@ -637,7 +641,7 @@ function IdentityTuplePanel({
       { field: firstFieldRef, edit: editRef, prompt: promptRef }[target].current ??
       (target === 'edit' ? firstFieldRef.current : null)
     element?.focus()
-  })
+  }, [focusTick])
 
   // The Server tuple moved while this round was open: the draft is kept, and
   // a confirmation given against the earlier tuple no longer stands. Our own
@@ -679,7 +683,7 @@ function IdentityTuplePanel({
     setConfirmed(null)
     setMessage(null)
     setError(null)
-    focusNext.current = 'field'
+    requestFocus('field')
   }
 
   function cancel() {
@@ -688,7 +692,7 @@ function IdentityTuplePanel({
     setConfirmed(null)
     setMessage(null)
     setError(null)
-    focusNext.current = 'edit'
+    requestFocus('edit')
   }
 
   function setField(key: keyof TupleFields, value: string) {
@@ -707,7 +711,7 @@ function IdentityTuplePanel({
     setMessage(null)
     setError(null)
     setConfirmed(tupleUpdate(edit.fields))
-    focusNext.current = 'prompt'
+    requestFocus('prompt')
   }
 
   /** Whether the keyboard is still on this panel (or nowhere), so a result
@@ -745,7 +749,7 @@ function IdentityTuplePanel({
     if (!alive.current) return
     switch (outcome.kind) {
       case 'applied':
-        if (focusIsOurs()) focusNext.current = 'edit'
+        if (focusIsOurs()) requestFocus('edit')
         setMessage('Updated ' + outcome.response.displayName + '.')
         setEdit(null)
         setConfirmed(null)
@@ -760,7 +764,7 @@ function IdentityTuplePanel({
       case 'uncertain':
         // Not a failure to report: the outcome is unknown and stated beside
         // the editor. The draft stays; the confirmation cannot be sent again.
-        if (focusIsOurs()) focusNext.current = 'field'
+        if (focusIsOurs()) requestFocus('field')
         setConfirmed(null)
         break
       case 'superseded':
@@ -776,8 +780,7 @@ function IdentityTuplePanel({
     if (alive.current) setReading(false)
     // The notice (and this button) leave on success: keep the keyboard here.
     if (!result.isError && document.activeElement === readAgainRef.current) {
-      focusNext.current = 'edit'
-      setFocusTick((tick) => tick + 1)
+      requestFocus('edit')
     }
   }
 
@@ -789,8 +792,7 @@ function IdentityTuplePanel({
     if (!alive.current || !hadFocus || writeHeld()) return
     // The notice and its button left: keep the keyboard in this panel.
     if (!focusIsOurs()) return
-    focusNext.current = 'edit'
-    setFocusTick((tick) => tick + 1)
+    requestFocus('edit')
   }
 
   const holdReason =
@@ -959,7 +961,7 @@ function IdentityTuplePanel({
                   disabled={submitting}
                   onClick={() => {
                     setConfirmed(null)
-                    focusNext.current = 'field'
+                    requestFocus('field')
                   }}
                 >
                   Keep editing

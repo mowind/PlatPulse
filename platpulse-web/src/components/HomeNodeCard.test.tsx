@@ -1,5 +1,5 @@
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/react'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { MemoryRouter } from 'react-router'
 import { HomeNodeCard } from './HomeNodeCard'
 import type { PublicNetwork, PublicNode } from '../api/generated'
@@ -166,5 +166,37 @@ describe('HomeNodeCard Disclosures and Dialog', () => {
     expect(cards[1]?.className).toContain('ring-amber-500/30')
     expect(cards[1]?.className).toContain('dark:ring-amber-400/25')
     expect(cards[1]?.className).not.toContain('dark:ring-white/[0.06]')
+  })
+
+  it('starts the 15s resync age interval only while the resync dialog is open and has a progress date', async () => {
+    vi.useFakeTimers()
+    const setIntervalSpy = vi.spyOn(window, 'setInterval')
+    const clearIntervalSpy = vi.spyOn(window, 'clearInterval')
+    try {
+      render(
+        <MemoryRouter>
+          <HomeNodeCard
+            network={mockNetwork}
+            node={{
+              ...mockResyncingNode,
+              resyncLastProgressAt: '2026-10-25T00:00:00Z',
+            }}
+            linkState={linkState}
+          />
+        </MemoryRouter>,
+      )
+
+      expect(setIntervalSpy).not.toHaveBeenCalled()
+
+      fireEvent.click(screen.getByRole('button', { name: /Resync state:/ }))
+      expect(screen.getByRole('dialog')).toBeTruthy()
+      expect(setIntervalSpy).toHaveBeenCalledTimes(1)
+
+      fireEvent.keyDown(document, { key: 'Escape' })
+      expect(clearIntervalSpy).toHaveBeenCalled()
+    } finally {
+      vi.restoreAllMocks()
+      vi.useRealTimers()
+    }
   })
 })
