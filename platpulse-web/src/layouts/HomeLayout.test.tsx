@@ -159,6 +159,36 @@ describe('HomeLayout admin chunk preloading', () => {
     expect(preloadSpy).toHaveBeenCalledWith('admin')
   })
 
+  it('swallows rejected chunk preloads on /admin hover/focus without emitting unhandled rejections', async () => {
+    authMock.status = { state: 'authenticated', session: { role: 'owner' } }
+    stubMinimalHomeFetch()
+    vi.spyOn(lazyRouteModule, 'schedulePreloadLazyRoutes').mockImplementation(() => {})
+    vi.spyOn(lazyRouteModule, 'preloadLazyRoutes').mockRejectedValue(new Error('chunk network error'))
+
+    const unhandled: unknown[] = []
+    const onUnhandled = (event: PromiseRejectionEvent) => {
+      event.preventDefault()
+      unhandled.push(event.reason)
+    }
+    window.addEventListener('unhandledrejection', onUnhandled)
+    try {
+      const router = createMemoryRouter(
+        [{ element: <HomeLayout />, children: [{ path: '/', element: <p>Home body</p> }] }],
+        { initialEntries: ['/'] },
+      )
+      render(<ThemeProvider><RouterProvider router={router} /></ThemeProvider>)
+
+      const adminLink = screen.getByRole('link', { name: 'Admin' })
+      fireEvent.pointerEnter(adminLink)
+      fireEvent.focus(adminLink)
+      await Promise.resolve()
+      await Promise.resolve()
+      expect(unhandled).toEqual([])
+    } finally {
+      window.removeEventListener('unhandledrejection', onUnhandled)
+    }
+  })
+
   it('renders the brand text as h1 on Home (/) and a span on sub-routes', () => {
     stubMinimalHomeFetch()
 

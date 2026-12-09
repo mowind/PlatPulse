@@ -623,7 +623,7 @@ function NodeMetricCard({ label, value, readings, detail, kind = 'line', series,
   // The window is the evidence: observations outside it are dropped and the
   // Server's own silence list decides where a run ends, so nothing is joined
   // across a stretch nobody observed and nothing is filled with a zero.
-  const { segments, plots, observations } = useMemo(() => {
+  const { plots, observations } = useMemo(() => {
     const nextSegments = series.map((item) =>
       validWindow ? coverageSegments(item.points, fromMs, toMs, item.coverage?.gaps) : [],
     )
@@ -635,12 +635,10 @@ function NodeMetricCard({ label, value, readings, detail, kind = 'line', series,
       segments: nextSegments[index] ?? [],
     }))
     return {
-      segments: nextSegments,
       plots: nextPlots,
       observations: nextSegments.flat(2),
     }
   }, [series, validWindow, fromMs, toMs])
-  void segments
   // The accessible description states the same thing the curve does: which
   // directions, over which real window, and what the Server measured missing.
   // It is also the only place the coverage sentence is written down now: the

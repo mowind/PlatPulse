@@ -188,8 +188,8 @@ function HomeLayoutContent() {
                   to="/admin"
                   aria-label="Admin"
                   data-slot="admin-action"
-                  onPointerEnter={() => void preloadLazyRoutes('admin')}
-                  onFocus={() => void preloadLazyRoutes('admin')}
+                  onPointerEnter={() => void preloadLazyRoutes('admin').catch(() => {})}
+                  onFocus={() => void preloadLazyRoutes('admin').catch(() => {})}
                   className={cn(buttonVariants({ variant: 'ghost', size: 'icon-sm' }), 'border-[6px] border-transparent bg-clip-padding p-0')}
                 >
                   <EmeraldActionIcon name="setting" />
