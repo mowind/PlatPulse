@@ -1058,7 +1058,7 @@ fn resolve_validator_provider(
     }
     crate::validator::validate_provider_deployments(&networks).map_err(invalid)?;
     let timezone = section.timezone.clone().unwrap_or_else(|| "UTC".to_owned());
-    if timezone.parse::<chrono_tz::Tz>().is_err() {
+    if crate::validator::parse_timezone(&timezone).is_err() {
         return Err(ConfigError::InvalidValidatorTimezone { path, timezone });
     }
     Ok(Some(ValidatorProviderConfig {

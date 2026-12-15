@@ -2,8 +2,8 @@
 
 use crate::auth::format_rfc3339;
 use crate::database::ServerDatabase;
-use chrono::{DateTime, Datelike, TimeZone, Utc};
-use chrono_tz::Tz;
+use jiff::civil::Date;
+use jiff::tz::TimeZone;
 use sqlx::{Any, Transaction};
 use std::collections::BTreeSet;
 use time::OffsetDateTime;
@@ -55,6 +55,14 @@ pub struct ValidatorMonthlyAggregateRecord {
     pub updated_at: String,
 }
 
+/// Parse a configured IANA timezone identifier, preserving exact case matching.
+pub(crate) fn parse_timezone(timezone: &str) -> Result<TimeZone, ValidatorError> {
+    TimeZone::get(timezone)
+        .ok()
+        .filter(|zone| zone.iana_name() == Some(timezone))
+        .ok_or_else(|| ValidatorError::InvalidTimezone(timezone.to_owned()))
+}
+
 /// Convert the observation's provider time when available, otherwise the
 /// Server receipt time, into the configured IANA calendar day and month.
 /// Provider time makes delayed observations deterministic across refresh
@@ -64,20 +72,16 @@ pub fn analytics_period(
     received_at: &str,
     timezone: &str,
 ) -> Result<(String, String, String), ValidatorError> {
-    let timezone = timezone
-        .parse::<Tz>()
-        .map_err(|_| ValidatorError::InvalidTimezone(timezone.to_owned()))?;
+    let zone = parse_timezone(timezone)?;
     let timestamp = observation
         .provider_timestamp
         .as_deref()
         .unwrap_or(received_at);
     let parsed = parse_timestamp(timestamp)?;
-    let utc = DateTime::<Utc>::from_timestamp(parsed.unix_timestamp(), parsed.nanosecond())
-        .ok_or_else(|| ValidatorError::InvalidTimezone(timezone.to_string()))?;
-    let local = utc.with_timezone(&timezone);
+    let local = local_date_naive(&zone, parsed)?;
     Ok((
-        local.format("%Y-%m-%d").to_string(),
-        local.format("%Y-%m").to_string(),
+        local.to_string(),
+        format!("{:04}-{:02}", local.year(), local.month()),
         format_rfc3339(parsed),
     ))
 }
@@ -264,8 +268,19 @@ fn local_date_error(value: &str) -> ValidatorError {
     ValidatorError::InvalidTrendWindow(format!("local date must be YYYY-MM-DD: {value}"))
 }
 
-fn parse_local_date(value: &str) -> Result<chrono::NaiveDate, ValidatorError> {
-    chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d").map_err(|_| local_date_error(value))
+fn parse_local_date(value: &str) -> Result<Date, ValidatorError> {
+    if value.len() != 10 {
+        return Err(local_date_error(value));
+    }
+    value.parse::<Date>().map_err(|_| local_date_error(value))
+}
+
+fn days_between(from: Date, to: Date) -> Result<i64, ValidatorError> {
+    from.until(to)
+        .map(|span| i64::from(span.get_days()))
+        .map_err(|_| {
+            ValidatorError::InvalidTrendWindow("trend date range is out of bounds".to_owned())
+        })
 }
 
 /// UTC instant a configured local calendar date starts at, in an IANA zone.
@@ -275,38 +290,28 @@ fn parse_local_date(value: &str) -> Result<chrono::NaiveDate, ValidatorError> {
 /// local midnight itself. Such a day starts at the first instant that really
 /// exists, so a boundary is never silently moved onto the previous UTC day and
 /// no snapshot is ever re-bucketed into a neighbouring calendar date.
-fn local_midnight(zone: &Tz, date: chrono::NaiveDate) -> Result<OffsetDateTime, ValidatorError> {
-    for hour in 0..=2u32 {
-        let Some(naive) = date.and_hms_opt(hour, 0, 0) else {
-            continue;
-        };
-        match zone.from_local_datetime(&naive) {
-            // The earliest of an ambiguous pair starts the longer day; this is
-            // also the instant the Server bucket rule would use.
-            chrono::LocalResult::Single(value) | chrono::LocalResult::Ambiguous(value, _) => {
-                return OffsetDateTime::from_unix_timestamp(value.timestamp()).map_err(|_| {
-                    ValidatorError::InvalidTrendWindow(format!(
-                        "local date {date} is outside the supported range"
-                    ))
-                });
-            }
-            chrono::LocalResult::None => continue,
-        }
-    }
-    Err(ValidatorError::InvalidTrendWindow(format!(
-        "configured timezone has no local midnight for {date}"
-    )))
+fn local_midnight(zone: &TimeZone, date: Date) -> Result<OffsetDateTime, ValidatorError> {
+    let zoned = zone
+        .to_ambiguous_zoned(date.at(0, 0, 0, 0))
+        .compatible()
+        .map_err(|_| {
+            ValidatorError::InvalidTrendWindow(format!(
+                "configured timezone has no local midnight for {date}"
+            ))
+        })?;
+    OffsetDateTime::from_unix_timestamp(zoned.timestamp().as_second()).map_err(|_| {
+        ValidatorError::InvalidTrendWindow(format!(
+            "local date {date} is outside the supported range"
+        ))
+    })
 }
 
-fn local_date_naive(
-    zone: &Tz,
-    instant: OffsetDateTime,
-) -> Result<chrono::NaiveDate, ValidatorError> {
-    let utc = DateTime::<Utc>::from_timestamp(instant.unix_timestamp(), instant.nanosecond())
-        .ok_or_else(|| {
+fn local_date_naive(zone: &TimeZone, instant: OffsetDateTime) -> Result<Date, ValidatorError> {
+    let timestamp = jiff::Timestamp::new(instant.unix_timestamp(), instant.nanosecond() as i32)
+        .map_err(|_| {
             ValidatorError::InvalidTrendWindow("instant is outside the supported range".to_owned())
         })?;
-    Ok(utc.with_timezone(zone).date_naive())
+    Ok(timestamp.to_zoned(zone.clone()).date())
 }
 
 /// UTC instants that bound one configured local calendar date: the first
@@ -317,12 +322,10 @@ pub fn local_day_bounds(
     timezone: &str,
     local_date: &str,
 ) -> Result<(String, String), ValidatorError> {
-    let zone = timezone
-        .parse::<Tz>()
-        .map_err(|_| ValidatorError::InvalidTimezone(timezone.to_owned()))?;
+    let zone = parse_timezone(timezone)?;
     let date = parse_local_date(local_date)?;
     let start = local_midnight(&zone, date)?;
-    let next = date.succ_opt().ok_or_else(|| {
+    let next = date.tomorrow().map_err(|_| {
         ValidatorError::InvalidTrendWindow(format!("local date {local_date} has no next day"))
     })?;
     let end = local_midnight(&zone, next)?;
@@ -331,12 +334,8 @@ pub fn local_day_bounds(
 
 /// The configured local calendar date one instant falls in.
 pub fn local_date_at(timezone: &str, instant: OffsetDateTime) -> Result<String, ValidatorError> {
-    let zone = timezone
-        .parse::<Tz>()
-        .map_err(|_| ValidatorError::InvalidTimezone(timezone.to_owned()))?;
-    Ok(local_date_naive(&zone, instant)?
-        .format("%Y-%m-%d")
-        .to_string())
+    let zone = parse_timezone(timezone)?;
+    Ok(local_date_naive(&zone, instant)?.to_string())
 }
 
 /// The configured local day and the month it belongs to for one instant, as
@@ -347,22 +346,20 @@ pub fn local_period_at(
     timezone: &str,
     instant: OffsetDateTime,
 ) -> Result<(String, String), ValidatorError> {
-    let zone = timezone
-        .parse::<Tz>()
-        .map_err(|_| ValidatorError::InvalidTimezone(timezone.to_owned()))?;
+    let zone = parse_timezone(timezone)?;
     let date = local_date_naive(&zone, instant)?;
     Ok((
-        date.format("%Y-%m-%d").to_string(),
-        date.format("%Y-%m").to_string(),
+        date.to_string(),
+        format!("{:04}-{:02}", date.year(), date.month()),
     ))
 }
 
 /// Provider delay for one stored row, or None when the observation carried no
 /// usable Provider timestamp. Never 0 for an unknown delay.
 fn observed_delay_seconds(received_at: &str, provider_timestamp: &str) -> Option<i64> {
-    let received = DateTime::parse_from_rfc3339(received_at).ok()?;
-    let stamped = DateTime::parse_from_rfc3339(provider_timestamp).ok()?;
-    Some((received - stamped).num_seconds())
+    let received = parse_timestamp(received_at).ok()?;
+    let stamped = parse_timestamp(provider_timestamp).ok()?;
+    Some((received - stamped).whole_seconds())
 }
 
 /// Node associations of one Validator that still resolve to a Node row.
@@ -412,10 +409,7 @@ pub async fn load_daily_trend(
     query: &ValidatorTrendQuery,
     now: OffsetDateTime,
 ) -> Result<ValidatorTrendPage, ValidatorError> {
-    let zone = query
-        .timezone
-        .parse::<Tz>()
-        .map_err(|_| ValidatorError::InvalidTimezone(query.timezone.clone()))?;
+    let zone = parse_timezone(&query.timezone)?;
     let requested_to = match query.to.as_deref() {
         Some(value) => parse_timestamp(value)?,
         None => now,
@@ -431,22 +425,22 @@ pub async fn load_daily_trend(
     }
     let requested_from_date = local_date_naive(&zone, requested_from)?;
     let requested_to_date = local_date_naive(&zone, requested_to)?;
-    let requested_days = (requested_to_date - requested_from_date).num_days() + 1;
+    let requested_days = days_between(requested_from_date, requested_to_date)? + 1;
     // An exclusive cursor: asking for the days older than one local date never
     // re-answers the day the caller already holds.
     let to_date = match query.before.as_deref() {
         Some(value) => parse_local_date(value)?
-            .pred_opt()
-            .ok_or_else(|| local_date_error(value))?
+            .yesterday()
+            .map_err(|_| local_date_error(value))?
             .min(requested_to_date),
         None => requested_to_date,
     };
     let mut from_date = requested_from_date;
     let mut clamped = false;
-    if to_date >= from_date && (to_date - from_date).num_days() >= TREND_MAX_WINDOW_DAYS {
+    if to_date >= from_date && days_between(from_date, to_date)? >= TREND_MAX_WINDOW_DAYS {
         from_date = to_date
-            .checked_sub_days(chrono::Days::new((TREND_MAX_WINDOW_DAYS - 1) as u64))
-            .ok_or_else(|| {
+            .checked_sub(jiff::Span::new().days(TREND_MAX_WINDOW_DAYS - 1))
+            .map_err(|_| {
                 ValidatorError::InvalidTrendWindow("trend window start is out of range".to_owned())
             })?;
         clamped = true;
@@ -464,8 +458,8 @@ pub async fn load_daily_trend(
         )
         .bind(&query.validator_id)
         .bind(&query.timezone)
-        .bind(from_date.format("%Y-%m-%d").to_string())
-        .bind(to_date.format("%Y-%m-%d").to_string())
+        .bind(from_date.to_string())
+        .bind(to_date.to_string())
         .bind(limit + 1)
         .fetch_all(db.pool())
         .await?
@@ -475,7 +469,7 @@ pub async fn load_daily_trend(
         rows.truncate(limit as usize);
     }
     rows.reverse();
-    let observed: BTreeSet<chrono::NaiveDate> = rows
+    let observed: BTreeSet<Date> = rows
         .iter()
         .map(|row| parse_local_date(&row.local_date))
         .collect::<Result<_, _>>()?;
@@ -492,7 +486,7 @@ pub async fn load_daily_trend(
     let answered_days = if to_date < from_date {
         0
     } else {
-        (to_date - answered_from_date).num_days() + 1
+        days_between(answered_from_date, to_date)? + 1
     };
     let mut points = Vec::with_capacity(rows.len());
     for row in &rows {
@@ -532,24 +526,24 @@ pub async fn load_daily_trend(
         let mut cursor = answered_from_date;
         while cursor <= to_date {
             if observed.contains(&cursor) {
-                let Some(next) = cursor.succ_opt() else { break };
+                let Ok(next) = cursor.tomorrow() else { break };
                 cursor = next;
                 continue;
             }
             let start = cursor;
             let mut last = cursor;
-            while let Some(next) = last.succ_opt() {
+            while let Ok(next) = last.tomorrow() {
                 if next > to_date || observed.contains(&next) {
                     break;
                 }
                 last = next;
             }
             gaps.push(ValidatorTrendGap {
-                from_local_date: start.format("%Y-%m-%d").to_string(),
-                to_local_date: last.format("%Y-%m-%d").to_string(),
-                days: (last - start).num_days() + 1,
+                from_local_date: start.to_string(),
+                to_local_date: last.to_string(),
+                days: days_between(start, last)? + 1,
             });
-            let Some(next) = last.succ_opt() else { break };
+            let Ok(next) = last.tomorrow() else { break };
             cursor = next;
         }
     }
@@ -557,19 +551,19 @@ pub async fn load_daily_trend(
     if answered_days > 0 {
         let mut cursor = answered_from_date;
         while cursor <= to_date {
-            let (year, month) = (Datelike::year(&cursor), Datelike::month(&cursor));
-            let month_first = chrono::NaiveDate::from_ymd_opt(year, month, 1).ok_or_else(|| {
+            let (year, month) = (cursor.year(), cursor.month());
+            let month_first = Date::new(year, month, 1).map_err(|_| {
                 ValidatorError::InvalidTrendWindow("month start is out of range".to_owned())
             })?;
             let next_month = if month == 12 {
-                chrono::NaiveDate::from_ymd_opt(year + 1, 1, 1)
+                Date::new(year + 1, 1, 1)
             } else {
-                chrono::NaiveDate::from_ymd_opt(year, month + 1, 1)
+                Date::new(year, month + 1, 1)
             }
-            .ok_or_else(|| {
+            .map_err(|_| {
                 ValidatorError::InvalidTrendWindow("month end is out of range".to_owned())
             })?;
-            let month_last = next_month.pred_opt().ok_or_else(|| {
+            let month_last = next_month.yesterday().map_err(|_| {
                 ValidatorError::InvalidTrendWindow("month end is out of range".to_owned())
             })?;
             let first = observed.range(month_first..=month_last).next().copied();
@@ -579,19 +573,11 @@ pub async fn load_daily_trend(
                 .copied();
             months.push(ValidatorTrendMonth {
                 month_key: format!("{year:04}-{month:02}"),
-                month_start: local_day_bounds(
-                    &query.timezone,
-                    &month_first.format("%Y-%m-%d").to_string(),
-                )?
-                .0,
-                month_end: local_day_bounds(
-                    &query.timezone,
-                    &next_month.format("%Y-%m-%d").to_string(),
-                )?
-                .0,
+                month_start: local_day_bounds(&query.timezone, &month_first.to_string())?.0,
+                month_end: local_day_bounds(&query.timezone, &next_month.to_string())?.0,
                 observed_days: observed.range(month_first..=month_last).count() as i64,
-                first_local_date: first.map(|date| date.format("%Y-%m-%d").to_string()),
-                last_local_date: last.map(|date| date.format("%Y-%m-%d").to_string()),
+                first_local_date: first.map(|date| date.to_string()),
+                last_local_date: last.map(|date| date.to_string()),
             });
             cursor = next_month;
         }
@@ -604,8 +590,8 @@ pub async fn load_daily_trend(
         )
         .bind(&query.validator_id)
         .bind(&query.timezone)
-        .bind(answered_from_date.format("%Y-%m-%d").to_string())
-        .bind(to_date.format("%Y-%m-%d").to_string())
+        .bind(answered_from_date.to_string())
+        .bind(to_date.to_string())
         .fetch_all(db.pool())
         .await?;
         for (timezone, count) in foreign {
@@ -628,10 +614,10 @@ pub async fn load_daily_trend(
         timezone: query.timezone.clone(),
         requested_from: format_rfc3339(requested_from),
         requested_to: format_rfc3339(requested_to),
-        requested_from_local_date: requested_from_date.format("%Y-%m-%d").to_string(),
-        requested_to_local_date: requested_to_date.format("%Y-%m-%d").to_string(),
-        answered_from_local_date: answered_from_date.format("%Y-%m-%d").to_string(),
-        answered_to_local_date: to_date.format("%Y-%m-%d").to_string(),
+        requested_from_local_date: requested_from_date.to_string(),
+        requested_to_local_date: requested_to_date.to_string(),
+        answered_from_local_date: answered_from_date.to_string(),
+        answered_to_local_date: to_date.to_string(),
         requested_days,
         clamped,
         expected_days: answered_days,

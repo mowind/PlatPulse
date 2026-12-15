@@ -3343,9 +3343,13 @@ fn local_date(timezone: &str, instant: OffsetDateTime) -> Result<String, sqlx::E
 
 /// How many local days a pair of local dates covers, inclusive.
 fn local_days_between(from: &str, to: &str) -> Option<i64> {
-    let from = chrono::NaiveDate::parse_from_str(from, "%Y-%m-%d").ok()?;
-    let to = chrono::NaiveDate::parse_from_str(to, "%Y-%m-%d").ok()?;
-    Some(to.signed_duration_since(from).num_days() + 1)
+    if from.len() != 10 || to.len() != 10 {
+        return None;
+    }
+    let from: jiff::civil::Date = from.parse().ok()?;
+    let to: jiff::civil::Date = to.parse().ok()?;
+    let span = from.until(to).ok()?;
+    Some(i64::from(span.get_days()) + 1)
 }
 
 /// How one recorded Validator link reads in a note.

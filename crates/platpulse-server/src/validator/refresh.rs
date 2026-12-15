@@ -1,7 +1,7 @@
 //! Provider refresh: applies detail and ranking results to the insight tables.
 
+use super::analytics::parse_timezone;
 use crate::database::ServerDatabase;
-use chrono_tz::Tz;
 use sha2::{Digest, Sha256};
 use sqlx::{Any, Transaction};
 use std::collections::BTreeMap;
@@ -131,9 +131,7 @@ pub(crate) async fn refresh_all_fenced(
     timezone: &str,
     validators_fence: Option<&crate::http::write_fence::KeyedFence>,
 ) -> Result<RefreshSummary, ValidatorError> {
-    timezone
-        .parse::<Tz>()
-        .map_err(|_| ValidatorError::InvalidTimezone(timezone.to_owned()))?;
+    parse_timezone(timezone)?;
     let validators = sqlx::query_as::<_, (String, String, String)>(
         "SELECT validator_id, network_key, validator_node_id FROM validators ORDER BY validator_id",
     )
