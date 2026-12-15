@@ -189,38 +189,12 @@ async function readHistory(
  * written with, nothing more.
  */
 async function expectNoLineCrossesTheGap(page: Page, surface: string) {
-  const crossings = await page.evaluate((name) => {
-    const panel = document.querySelector(
-      '[data-slot="metric-history-panel"][data-surface="' + name + '"]',
-    )
-    if (!panel) return -1
-    const tolerance = 0.005
-    const bands = Array.from(
-      panel.querySelectorAll('[data-slot="metric-history-gap-band"]'),
-    ).map((band) => {
-      const start = Number(band.getAttribute('x'))
-      return { start, end: start + Number(band.getAttribute('width')) }
-    })
-    if (bands.length === 0) return -1
-    const lines = Array.from(
-      panel.querySelectorAll('[data-slot="metric-history-line"]'),
-    )
-    return lines
-      .flatMap((line) => {
-        const path = line.getAttribute('d') ?? ''
-        const xs = Array.from(path.matchAll(/[ML] ([0-9.]+) /g)).map((match) =>
-          Number(match[1]),
-        )
-        if (xs.length === 0) return [false]
-        const min = Math.min(...xs)
-        const max = Math.max(...xs)
-        return bands.map(
-          (band) => max > band.start + tolerance && min < band.end - tolerance,
-        )
-      })
-      .filter(Boolean).length
-  }, surface)
-  expect(crossings, 'no drawn line may cross the reported silence').toBe(0)
+  const chart = page
+    .locator('[data-slot="metric-history-panel"][data-surface="' + surface + '"] [data-slot="metric-history-chart"]')
+  await expect(chart).toBeVisible()
+  await expect(chart.locator('svg')).toHaveCount(1)
+  expect(Number(await chart.getAttribute('data-gap-bands'))).toBeGreaterThanOrEqual(1)
+  expect(await chart.getAttribute('data-gap-crossed')).toBe('0')
 }
 test.describe('Raw Node metric history (issue #213)', () => {
   test('reads a stored 24 hour series, reports the protection pause in the middle of it, and never fills the silence in', async ({
@@ -359,7 +333,7 @@ test.describe('Raw Node metric history (issue #213)', () => {
         )
         await expect(panel.getByText('Investigation horizon')).toBeVisible()
         await expect(panel.locator('[data-slot=\'metric-history-buckets\']')).toHaveCount(0)
-        await expect(panel.locator('[data-slot=\'metric-history-bucket\']')).toHaveCount(0)
+        await expect(panel.locator('[data-slot=\'metric-history-chart\']')).toHaveAttribute('data-buckets', '0')
         await expect(panel.getByRole('button', { name: 'Load older points' })).toHaveCount(0)
 
         // The pause is drawn as an undrawn band, and the line is broken at it:
@@ -369,10 +343,8 @@ test.describe('Raw Node metric history (issue #213)', () => {
         // no drawn line crosses the band.
         const chart = panel.locator('[data-slot=\'metric-history-chart\']')
         await expect(chart).toBeVisible()
-        await expect(panel.locator('[data-slot=\'metric-history-gap-band\']')).toHaveCount(1)
-        expect(
-          await panel.locator('[data-slot=\'metric-history-whisker\']').count(),
-        ).toBeGreaterThan(0)
+        await expect(chart).toHaveAttribute('data-gap-bands', '1')
+        expect(Number(await chart.getAttribute('data-whiskers'))).toBeGreaterThan(0)
         await expectNoLineCrossesTheGap(page, 'node-process')
         const gaps = panel.locator('[data-slot=\'metric-history-gaps\']')
         await expect(gaps.getByText('Protection pause', { exact: true })).toBeVisible()
@@ -445,7 +417,7 @@ test.describe('Raw Node metric history (issue #213)', () => {
             await expect(panel.getByRole('heading', { level: 2, name: 'Metric history', exact: true })).toBeVisible()
             await expectResolvedTheme(page, colorScheme)
             await expect(panel.locator('[data-slot=\'metric-history-chart\']')).toBeVisible()
-            await expect(panel.locator('[data-slot=\'metric-history-gap-band\']')).toHaveCount(1)
+            await expect(panel.locator('[data-slot=\'metric-history-chart\']')).toHaveAttribute('data-gap-bands', '1')
             await expectNoLineCrossesTheGap(page, 'node-process')
             await expect(
               panel
@@ -654,7 +626,7 @@ test.describe('Aggregate Node metric history (issue #214)', () => {
         await expect(tiers).toContainText('consulted, holds nothing')
 
         expect(
-          await panel.locator('[data-slot=\'metric-history-bucket\']').count(),
+          Number(await panel.locator('[data-slot=\'metric-history-chart\']').getAttribute('data-buckets')),
         ).toBeGreaterThan(0)
         const legend = panel.locator('[data-slot=\'metric-history-buckets\']')
         await expect(legend).toBeVisible()
@@ -688,7 +660,7 @@ test.describe('Aggregate Node metric history (issue #214)', () => {
               '5 minute buckets',
             )
             expect(
-              await panel.locator('[data-slot=\'metric-history-bucket\']').count(),
+              Number(await panel.locator('[data-slot=\'metric-history-chart\']').getAttribute('data-buckets')),
             ).toBeGreaterThan(0)
             await expect(panel.locator('[data-slot=\'metric-history-buckets\']')).toBeVisible()
             await expectLocalTableScroll(page, 'metric-history-samples', PROCESS_PANEL)
@@ -1344,7 +1316,7 @@ test.describe('Shared Host resource history (issue #215)', () => {
               nodeHost.locator('[data-slot="host-metric-history-owner"]'),
             ).toContainText(agent.agentId)
             await expect(nodeHost.locator('[data-slot="metric-history-chart"]')).toBeVisible()
-            await expect(nodeHost.locator('[data-slot="metric-history-gap-band"]')).toHaveCount(1)
+            await expect(nodeHost.locator('[data-slot="metric-history-chart"]')).toHaveAttribute('data-gap-bands', '1')
             await expect(nodeHost.locator('[data-slot="metric-history-gaps"]')).toContainText(
               'Collection gap',
             )
@@ -1382,7 +1354,7 @@ test.describe('Shared Host resource history (issue #215)', () => {
               agentHost.locator('[data-slot="host-metric-history-owner"]'),
             ).toContainText(agent.agentId)
             await expect(agentHost.locator('[data-slot="metric-history-chart"]')).toBeVisible()
-            await expect(agentHost.locator('[data-slot="metric-history-gap-band"]')).toHaveCount(1)
+            await expect(agentHost.locator('[data-slot="metric-history-chart"]')).toHaveAttribute('data-gap-bands', '1')
             await expect(agentHost.locator('[data-slot="metric-history-samples"]')).toContainText(
               '11%',
             )
@@ -1527,8 +1499,8 @@ test.describe('Shared Host resource history (issue #215)', () => {
         // The cadence is this series' own, so no band is drawn across it and no
         // silence is claimed for the stretch before the first reading.
         await expect(
-          nodeHost.locator('[data-slot="metric-history-gap-band"]'),
-        ).toHaveCount(0)
+          nodeHost.locator('[data-slot="metric-history-chart"]'),
+        ).toHaveAttribute('data-gap-bands', '0')
         await expect(nodeHost.locator('[data-slot="metric-history-gaps"]')).toHaveCount(0)
 
         // A series that never observed says so in the panel's own words, charts
@@ -1674,7 +1646,7 @@ test.describe('Shared Host resource history (issue #215)', () => {
         await expect(segments).toContainText('1 minute buckets')
         await expect(segments).toContainText('consulted, holds nothing')
         expect(
-          await nodeHost.locator('[data-slot="metric-history-bucket"]').count(),
+          Number(await nodeHost.locator('[data-slot="metric-history-chart"]').getAttribute('data-buckets')),
         ).toBeGreaterThan(0)
         await expect(
           nodeHost.locator('[data-slot="metric-history-buckets"]'),

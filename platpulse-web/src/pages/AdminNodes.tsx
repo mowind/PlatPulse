@@ -602,6 +602,13 @@ function NodeFiltersBar({
  * Retired lifecycle, stay visible on the row because they change what the
  * other columns mean.
  */
+function nodeHealthLabel(health: string): string {
+  if (health === 'healthy') return 'Healthy'
+  if (health === 'unhealthy') return 'Unhealthy'
+  if (health === 'unknown') return 'Unknown'
+  return health.length > 0 ? health.charAt(0).toUpperCase() + health.slice(1) : 'Unknown'
+}
+
 function NodeListRow({
   node,
   expanded,
@@ -683,7 +690,7 @@ function NodeListRow({
           </div>
         </th>
         <td data-label="Health" className={cn(ADMIN_TD, 'min-w-0')}>
-          <StatusBadge status={node.health} tone={healthTone(node.health)} />
+          <StatusBadge status={nodeHealthLabel(node.health)} tone={healthTone(node.health)} />
           {healthException && (
             <small className={cn('mt-1 block [overflow-wrap:anywhere]', ADMIN_SECONDARY)}>
               {node.health_reason}
@@ -697,7 +704,9 @@ function NodeListRow({
           )}
         </td>
         <td data-label="Head / Sync" className={cn(ADMIN_TD, 'min-w-0')}>
-          <span className="font-medium tabular-nums">{node.current_head ?? 'Unknown'}</span>
+          <span className="font-medium tabular-nums">
+            {node.current_head == null ? 'Unknown' : node.current_head.toLocaleString('en-US')}
+          </span>
           {resyncException && (
             <small className={cn('mt-0.5 block', ADMIN_SECONDARY)}>Resync {node.resync_state}</small>
           )}
@@ -1117,7 +1126,7 @@ function NodeDetailHeader({
       <DetailDimensions label="Current Node and Agent dimensions">
         <DetailDimension label="Health">
           <span className="flex flex-wrap items-center gap-2">
-            <StatusBadge status={node.health} tone={healthTone(node.health)} />
+            <StatusBadge status={nodeHealthLabel(node.health)} tone={healthTone(node.health)} />
             {node.health !== 'healthy' && <span className={ADMIN_SECONDARY}>{node.health_reason}</span>}
           </span>
         </DetailDimension>
@@ -1136,7 +1145,9 @@ function NodeDetailHeader({
           <StatusBadge status={lifecycle.label} tone={lifecycle.tone} />
         </DetailDimension>
         <DetailDimension label="Current head">
-          <span className="font-medium tabular-nums">{node.current_head ?? 'Unknown'}</span>
+          <span className="font-medium tabular-nums">
+            {node.current_head == null ? 'Unknown' : node.current_head.toLocaleString('en-US')}
+          </span>
         </DetailDimension>
         <DetailDimension label="Agent Spool backlog">
           {backlog ? (
@@ -1640,8 +1651,8 @@ function HealthPanel({ node }: { node: AdminNodeDetailDto }) {
             )}
           </DetailItem>
           <DetailItem label="Current head">
-            <span className="font-bold leading-none tracking-tight">
-              {node.current_head ?? 'Unknown'}
+            <span className="font-bold leading-none tracking-tight tabular-nums">
+              {node.current_head == null ? 'Unknown' : node.current_head.toLocaleString('en-US')}
             </span>
           </DetailItem>
           <DetailItem label="Last-good head">

@@ -12,10 +12,8 @@ import { CHANNEL_TEST_REFUSALS, mutationOutcome } from '../api/mutationOutcome'
 import { useAuth } from '../auth/AuthContext'
 import { StatusBadge } from '../components/StatusBadge'
 import { Button } from '../components/ui/button'
-import { CardX } from '../components/ui/card-x'
 import { Empty } from '../components/ui/empty'
 import {
-  CARD_SURFACE,
   DetailItem,
   DetailList,
   FormFeedbackNote,
@@ -27,7 +25,13 @@ import {
   shortId,
   type FormFeedback,
 } from './notificationShared'
-import { ADMIN_PAGE_TITLE } from '../components/AdminPage'
+import {
+  ADMIN_ROW,
+  ADMIN_TD,
+  ADMIN_TH,
+  AdminPageHeader,
+  AdminPanel,
+} from '../components/AdminPage'
 
 export default function AdminNotificationChannels() {
   const { generation, status } = useAuth()
@@ -82,15 +86,14 @@ export default function AdminNotificationChannels() {
   return (
     <div className="space-y-6">
       <div className="space-y-3">
-        <h1 className={ADMIN_PAGE_TITLE}>Notification Channels</h1>
-        <p className="text-sm text-muted-foreground">
-          Masked channel status and the controlled test command. The Server redacts the destination and the provider
-          reference; channel enablement, the chat id, and the token file remain operator configuration.
-        </p>
+        <AdminPageHeader
+          title="Notification Channels"
+          description="Masked channel status and the controlled test command. The Server redacts the destination and the provider reference; channel enablement, the chat id, and the token file remain operator configuration."
+        />
         <NotificationSectionNav />
       </div>
 
-      <CardX size="medium" className={CARD_SURFACE} title="Configured channels">
+      <AdminPanel title="Configured channels" flush={Boolean(channels.data && channels.data.length > 0)}>
         {!channels.data && channels.isPending && (
           <p role="status" className="text-sm">
             <StatusBadge status="Starting" tone="neutral" /> Loading the configured channels…
@@ -117,49 +120,49 @@ export default function AdminNotificationChannels() {
             <table data-stack data-slot="notification-channels-table" className="w-full text-sm">
               <caption className="sr-only">Notification channels</caption>
               <thead>
-                <tr className="border-b">
-                  <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                <tr className="border-b border-border/60">
+                  <th scope="col" className={ADMIN_TH}>
                     Channel
                   </th>
-                  <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                  <th scope="col" className={ADMIN_TH}>
                     Enabled
                   </th>
-                  <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                  <th scope="col" className={ADMIN_TH}>
                     Destination
                   </th>
-                  <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                  <th scope="col" className={ADMIN_TH}>
                     Provider reference
                   </th>
-                  <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                  <th scope="col" className={ADMIN_TH}>
                     Max attempts
                   </th>
-                  <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                  <th scope="col" className={ADMIN_TH}>
                     Retry base
                   </th>
                 </tr>
               </thead>
               <tbody>
                 {channels.data.map((channel) => (
-                  <tr key={channel.channelId} className="border-b border-border/60 align-top">
-                    <th scope="row" data-label="Channel" className="min-w-0 px-3 py-3 text-left font-normal">
+                  <tr key={channel.channelId} className={ADMIN_ROW}>
+                    <th scope="row" data-label="Channel" className={ADMIN_TD + ' min-w-0 text-left font-normal'}>
                       {channel.channelId}
                     </th>
-                    <td data-label="Enabled" className="min-w-0 px-3 py-3">
+                    <td data-label="Enabled" className={ADMIN_TD + ' min-w-0'}>
                       <StatusBadge
                         status={channel.enabled ? 'Enabled' : 'Disabled'}
                         tone={channel.enabled ? 'ok' : 'neutral'}
                       />
                     </td>
-                    <td data-label="Destination" className="min-w-0 px-3 py-3 font-mono text-xs">
+                    <td data-label="Destination" className={ADMIN_TD + ' min-w-0 font-mono text-xs'}>
                       {channel.destination}
                     </td>
-                    <td data-label="Provider reference" className="min-w-0 px-3 py-3">
+                    <td data-label="Provider reference" className={ADMIN_TD + ' min-w-0'}>
                       {channel.providerRef}
                     </td>
-                    <td data-label="Max attempts" className="min-w-0 px-3 py-3">
+                    <td data-label="Max attempts" className={ADMIN_TD + ' min-w-0'}>
                       {String(channel.maxAttempts)}
                     </td>
-                    <td data-label="Retry base" className="min-w-0 px-3 py-3">
+                    <td data-label="Retry base" className={ADMIN_TD + ' min-w-0'}>
                       {String(channel.retryBaseSeconds)} s
                     </td>
                   </tr>
@@ -168,9 +171,9 @@ export default function AdminNotificationChannels() {
             </table>
           </div>
         )}
-      </CardX>
+      </AdminPanel>
 
-      <CardX size="medium" className={CARD_SURFACE} title="Controlled test">
+      <AdminPanel title="Controlled test">
         <div className="space-y-3">
           <p className="text-sm text-muted-foreground">
             Sends one test notification through the configured Telegram channel. The Server deduplicates by request id
@@ -258,7 +261,7 @@ export default function AdminNotificationChannels() {
             />
           )}
         </div>
-      </CardX>
+      </AdminPanel>
 
       <NotificationRequestPanel />
     </div>

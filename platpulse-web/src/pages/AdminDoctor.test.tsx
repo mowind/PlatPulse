@@ -195,7 +195,7 @@ describe('PAGE-ADMIN-DOCTOR (diagnostics)', () => {
     // The Owner-only surface names the backend, its server version, and the
     // connection identity the Server actually uses.
     const version = await screen.findByText('Server version')
-    const card = version.closest('[data-slot="card-x"]')
+    const card = version.closest('[data-slot="admin-panel"]')
     expect(card).not.toBeNull()
     const text = card?.textContent ?? ''
     expect(text).toContain('PostgreSQL')

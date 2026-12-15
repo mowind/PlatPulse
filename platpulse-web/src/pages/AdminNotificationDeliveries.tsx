@@ -13,11 +13,9 @@ import { DELIVERY_RETRY_REFUSALS, mutationOutcome } from '../api/mutationOutcome
 import { useAuth } from '../auth/AuthContext'
 import { StatusBadge, formatObservedAt } from '../components/StatusBadge'
 import { Button } from '../components/ui/button'
-import { CardX } from '../components/ui/card-x'
 import { Empty } from '../components/ui/empty'
 import { Select } from '../components/ui/input'
 import {
-  CARD_SURFACE,
   DetailItem,
   DetailList,
   FormFeedbackNote,
@@ -30,7 +28,16 @@ import {
   shortId,
   type FormFeedback,
 } from './notificationShared'
-import { ADMIN_PAGE_TITLE } from '../components/AdminPage'
+import {
+  ADMIN_ROW,
+  ADMIN_SECONDARY,
+  ADMIN_TD,
+  ADMIN_TH,
+  AdminPageHeader,
+  AdminPanel,
+  AdminToolbar,
+  AdminToolbarField,
+} from '../components/AdminPage'
 
 /** The Server's fixed delivery-state vocabulary. */
 const DELIVERY_STATES = [
@@ -68,46 +75,46 @@ function AttemptsTable({ attempts }: { attempts: AttemptRow[] }) {
       <table data-stack data-slot="notification-attempts-table" className="w-full text-sm">
         <caption className="sr-only">Delivery attempts</caption>
         <thead>
-          <tr className="border-b">
-            <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+          <tr className="border-b border-border/60">
+            <th scope="col" className={ADMIN_TH}>
               Attempt
             </th>
-            <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+            <th scope="col" className={ADMIN_TH}>
               Attempted at
             </th>
-            <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+            <th scope="col" className={ADMIN_TH}>
               Outcome
             </th>
-            <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+            <th scope="col" className={ADMIN_TH}>
               Provider result
             </th>
-            <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+            <th scope="col" className={ADMIN_TH}>
               Error kind
             </th>
-            <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+            <th scope="col" className={ADMIN_TH}>
               Retry after
             </th>
           </tr>
         </thead>
         <tbody>
           {attempts.map((attempt) => (
-            <tr key={attempt.attemptId} className="border-b border-border/60 align-top">
-              <th scope="row" data-label="Attempt" className="min-w-0 px-3 py-3 text-left font-normal">
+            <tr key={attempt.attemptId} className={ADMIN_ROW}>
+              <th scope="row" data-label="Attempt" className={ADMIN_TD + ' min-w-0 text-left font-normal'}>
                 {String(attempt.attemptNumber)}
               </th>
-              <td data-label="Attempted at" className="min-w-0 px-3 py-3">
+              <td data-label="Attempted at" className={ADMIN_TD + ' min-w-0'}>
                 {formatObservedAt(attempt.attemptedAt)}
               </td>
-              <td data-label="Outcome" className="min-w-0 px-3 py-3">
+              <td data-label="Outcome" className={ADMIN_TD + ' min-w-0'}>
                 {attempt.outcome}
               </td>
-              <td data-label="Provider result" className="min-w-0 px-3 py-3 break-words">
+              <td data-label="Provider result" className={ADMIN_TD + ' min-w-0 break-words'}>
                 {attempt.providerResult}
               </td>
-              <td data-label="Error kind" className="min-w-0 px-3 py-3">
+              <td data-label="Error kind" className={ADMIN_TD + ' min-w-0'}>
                 {attempt.errorKind ?? 'None'}
               </td>
-              <td data-label="Retry after" className="min-w-0 px-3 py-3">
+              <td data-label="Retry after" className={ADMIN_TD + ' min-w-0'}>
                 {attempt.retryAfterSeconds == null ? 'None' : String(attempt.retryAfterSeconds) + ' s'}
               </td>
             </tr>
@@ -159,7 +166,7 @@ function RetryPanel({ delivery }: { delivery: DeliveryRow }) {
   }
 
   return (
-    <CardX size="medium" className={CARD_SURFACE} title="Retry command">
+    <AdminPanel title="Retry command">
       <div className="space-y-3">
         <p className="text-sm text-muted-foreground">
           A retry queues one new provider attempt for this delivery. The Server accepts a retry only from
@@ -209,7 +216,7 @@ function RetryPanel({ delivery }: { delivery: DeliveryRow }) {
           />
         )}
       </div>
-    </CardX>
+    </AdminPanel>
   )
 }
 
@@ -240,21 +247,18 @@ export default function AdminNotificationDeliveries() {
   return (
     <div className="space-y-6">
       <div className="space-y-3">
-        <h1 className={ADMIN_PAGE_TITLE}>Notification Deliveries</h1>
-        <p className="text-sm text-muted-foreground">
-          The Server's per-channel delivery rows are the only record of what happened after a notification was
-          accepted. Provider results and accumulated attempts are preserved; suppressed and cancelled rows are
-          terminal.
-        </p>
+        <AdminPageHeader
+          title="Notification Deliveries"
+          description="The Server's per-channel delivery rows are the only record of what happened after a notification was accepted. Provider results and accumulated attempts are preserved; suppressed and cancelled rows are terminal."
+        />
         <NotificationSectionNav />
       </div>
 
-      <div className="flex flex-wrap items-end gap-2">
-        <label className="text-xs font-medium tracking-wider text-muted-foreground" htmlFor="delivery-state-filter">
-          State
+      <AdminToolbar label="Notification delivery filters">
+        <AdminToolbarField label="State" htmlFor="delivery-state-filter">
           <Select
             id="delivery-state-filter"
-            className="mt-1 min-h-11"
+            className="min-h-11"
             value={state}
             onChange={(event) => setParam('state', event.target.value === 'all' ? null : event.target.value)}
           >
@@ -265,24 +269,22 @@ export default function AdminNotificationDeliveries() {
               </option>
             ))}
           </Select>
-        </label>
-        <label className="text-xs font-medium tracking-wider text-muted-foreground" htmlFor="delivery-channel-filter">
-          Channel
+        </AdminToolbarField>
+        <AdminToolbarField label="Channel" htmlFor="delivery-channel-filter">
           <Select
             id="delivery-channel-filter"
-            className="mt-1 min-h-11"
+            className="min-h-11"
             value={channel}
             onChange={(event) => setParam('channel', event.target.value === 'all' ? null : event.target.value)}
           >
             <option value="all">all</option>
             <option value="telegram">telegram</option>
           </Select>
-        </label>
-        <label className="text-xs font-medium tracking-wider text-muted-foreground" htmlFor="delivery-limit-filter">
-          Page size
+        </AdminToolbarField>
+        <AdminToolbarField label="Page size" htmlFor="delivery-limit-filter">
           <Select
             id="delivery-limit-filter"
-            className="mt-1 min-h-11"
+            className="min-h-11"
             value={String(limit)}
             onChange={(event) => setParam('limit', event.target.value)}
           >
@@ -292,7 +294,7 @@ export default function AdminNotificationDeliveries() {
               </option>
             ))}
           </Select>
-        </label>
+        </AdminToolbarField>
         {before.length > 0 && (
           <Button variant="outline" size="sm" className="min-h-11" onClick={() => setParam('before', null)}>
             Back to newest
@@ -307,7 +309,7 @@ export default function AdminNotificationDeliveries() {
         >
           Older deliveries
         </Button>
-      </div>
+      </AdminToolbar>
 
       {!deliveries.data && deliveries.isPending && (
         <p role="status" className="text-sm">
@@ -328,73 +330,71 @@ export default function AdminNotificationDeliveries() {
         </p>
       )}
       {deliveries.data && deliveries.data.items.length === 0 && (
-        <CardX size="medium" className={CARD_SURFACE}>
+        <AdminPanel title="Notification deliveries" count={0}>
           <Empty description="No notification deliveries match the current filters." />
-        </CardX>
+        </AdminPanel>
       )}
       {deliveries.data && deliveries.data.items.length > 0 && (
-        <CardX
-          size="medium"
-          className={CARD_SURFACE}
-          contentClassName="p-0"
-          segmented
-          title={'Notification deliveries · ' + String(deliveries.data.items.length)}
+        <AdminPanel
+          title="Notification deliveries"
+          count={deliveries.data.items.length}
+          flush
         >
           <div className="overflow-x-auto">
             <table data-stack data-slot="notification-deliveries-table" className="w-full text-sm">
               <caption className="sr-only">Notification deliveries</caption>
               <thead>
-                <tr className="border-b">
-                  <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                <tr className="border-b border-border/60">
+                  <th scope="col" className={ADMIN_TH}>
                     Delivery
                   </th>
-                  <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                  <th scope="col" className={ADMIN_TH}>
                     Channel
                   </th>
-                  <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                  <th scope="col" className={ADMIN_TH}>
                     Destination
                   </th>
-                  <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                  <th scope="col" className={ADMIN_TH}>
                     State
                   </th>
-                  <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                  <th scope="col" className={ADMIN_TH}>
                     Attempts
                   </th>
-                  <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                  <th scope="col" className={ADMIN_TH}>
                     Next attempt
                   </th>
-                  <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                  <th scope="col" className={ADMIN_TH}>
                     Last result
                   </th>
                 </tr>
               </thead>
               <tbody>
                 {deliveries.data.items.map((delivery) => (
-                  <tr key={delivery.deliveryId} className="border-b border-border/60 align-top">
-                    <th scope="row" data-label="Delivery" className="min-w-0 px-3 py-3 text-left font-normal">
+                  <tr key={delivery.deliveryId} className={ADMIN_ROW}>
+                    <th scope="row" data-label="Delivery" className={ADMIN_TD + ' min-w-0 text-left font-normal'}>
                       <Link className="inline-flex min-h-11 items-center underline underline-offset-4" to={'/admin/notifications/deliveries/' + delivery.deliveryId}>
                         {shortId(delivery.deliveryId)}
                       </Link>
-                      <span className="block text-xs text-muted-foreground">
+                      <span className={'block ' + ADMIN_SECONDARY}>
                         {formatObservedAt(delivery.updatedAt)}
                       </span>
                     </th>
-                    <td data-label="Channel" className="min-w-0 px-3 py-3">
+                    <td data-label="Channel" className={ADMIN_TD + ' min-w-0'}>
                       {delivery.channelKind}
                     </td>
-                    <td data-label="Destination" className="min-w-0 px-3 py-3 font-mono text-xs">
+                    <td data-label="Destination" className={ADMIN_TD + ' min-w-0 font-mono text-xs'}>
                       {delivery.destination}
                     </td>
-                    <td data-label="State" className="min-w-0 px-3 py-3">
+                    <td data-label="State" className={ADMIN_TD + ' min-w-0'}>
                       <StatusBadge status={delivery.state} tone={deliveryStateTone(delivery.state)} />
                     </td>
-                    <td data-label="Attempts" className="min-w-0 px-3 py-3">
+                    <td data-label="Attempts" className={ADMIN_TD + ' min-w-0'}>
                       {String(delivery.attemptCount)}
                     </td>
-                    <td data-label="Next attempt" className="min-w-0 px-3 py-3">
+                    <td data-label="Next attempt" className={ADMIN_TD + ' min-w-0'}>
                       {delivery.nextAttemptAt ? formatObservedAt(delivery.nextAttemptAt) : 'None'}
                     </td>
-                    <td data-label="Last result" className="min-w-0 px-3 py-3 break-words">
+                    <td data-label="Last result" className={ADMIN_TD + ' min-w-0 break-words'}>
                       {delivery.lastResult ?? 'None'}
                     </td>
                   </tr>
@@ -402,7 +402,7 @@ export default function AdminNotificationDeliveries() {
               </tbody>
             </table>
           </div>
-        </CardX>
+        </AdminPanel>
       )}
     </div>
   )
@@ -419,15 +419,17 @@ export function AdminNotificationDeliveryDetailPage() {
   if (notFound) {
     return (
       <div className="space-y-6">
-        <h1 className={ADMIN_PAGE_TITLE}>Notification Delivery not found</h1>
-        <p className="text-sm text-muted-foreground">
-          The Server has no notification delivery with this id. It may have been pruned, or the link is stale.
-        </p>
-        <Link
-          className="inline-flex min-h-11 items-center text-sm font-medium underline-offset-4 hover:underline"
-          to="/admin/notifications/deliveries">
-          Back to notification deliveries
-        </Link>
+        <AdminPageHeader
+          title="Notification Delivery not found"
+          description="The Server has no notification delivery with this id. It may have been pruned, or the link is stale."
+          actions={
+            <Link
+              className="inline-flex min-h-11 items-center text-sm font-medium underline-offset-4 hover:underline"
+              to="/admin/notifications/deliveries">
+              Back to notification deliveries
+            </Link>
+          }
+        />
       </div>
     )
   }
@@ -436,16 +438,16 @@ export function AdminNotificationDeliveryDetailPage() {
 
   return (
     <div className="space-y-6">
-      <div className="space-y-3">
-        <h1 className={ADMIN_PAGE_TITLE}>
-          Notification Delivery {shortId(deliveryId)}
-        </h1>
-        <Link
-          className="inline-flex min-h-11 items-center text-sm font-medium underline-offset-4 hover:underline"
-          to="/admin/notifications/deliveries">
-          Back to notification deliveries
-        </Link>
-      </div>
+      <AdminPageHeader
+        title={'Notification Delivery ' + shortId(deliveryId)}
+        actions={
+          <Link
+            className="inline-flex min-h-11 items-center text-sm font-medium underline-offset-4 hover:underline"
+            to="/admin/notifications/deliveries">
+            Back to notification deliveries
+          </Link>
+        }
+      />
 
       {!detail && query.isPending && (
         <p role="status" className="text-sm">
@@ -467,7 +469,7 @@ export function AdminNotificationDeliveryDetailPage() {
               Failed to refresh; showing the last successful notification delivery.
             </p>
           )}
-          <CardX size="medium" className={CARD_SURFACE} title="Delivery">
+          <AdminPanel title="Delivery">
             <div className="space-y-3">
               <DetailList>
                 <DetailItem label="Delivery id">
@@ -506,19 +508,17 @@ export function AdminNotificationDeliveryDetailPage() {
                 are never returned to the browser.
               </p>
             </div>
-          </CardX>
+          </AdminPanel>
 
           <RetryPanel delivery={detail} />
 
-          <CardX
-            size="medium"
-            className={CARD_SURFACE}
-            contentClassName="p-0"
-            segmented
-            title={'Attempts · ' + String(detail.attempts.length)}
+          <AdminPanel
+            title="Attempts"
+            count={detail.attempts.length}
+            flush={detail.attempts.length > 0}
           >
             <AttemptsTable attempts={detail.attempts} />
-          </CardX>
+          </AdminPanel>
         </>
       )}
     </div>

@@ -29,12 +29,10 @@ import {
 import { useAuth } from "../auth/AuthContext";
 import { StatusBadge, formatObservedAt } from "../components/StatusBadge";
 import { Button } from "../components/ui/button";
-import { CardX } from "../components/ui/card-x";
 import { Disclosure } from "../components/ui/disclosure";
 import { Empty } from "../components/ui/empty";
 import { Input, Select } from "../components/ui/input";
 import { cn } from "../lib/utils";
-import { SURFACE_CARD_STATIC } from "../lib/surface";
 import {
   NODE_METRIC_SERIES,
   formatHistoryDuration,
@@ -76,11 +74,18 @@ import type {
   InvestigationSourceResponse,
   InvestigationWindowResponse,
 } from "../api/generated";
-import { ADMIN_PAGE_TITLE, ADMIN_SECTION_TITLE } from '../components/AdminPage'
+import {
+  ADMIN_PANEL_SURFACE,
+  ADMIN_ROW,
+  ADMIN_TD,
+  ADMIN_TH,
+  AdminPageHeader,
+  AdminPanel,
+} from '../components/AdminPage'
 
-const CARD_SURFACE = cn("rounded-md border-none", SURFACE_CARD_STATIC);
-const TH = "px-3 py-2 text-left text-xs font-medium text-muted-foreground";
-const TD = "px-3 py-2 align-top";
+const CARD_SURFACE = ADMIN_PANEL_SURFACE;
+const TH = ADMIN_TH;
+const TD = ADMIN_TD;
 const PAGE_LINK =
   "inline-flex min-h-11 min-w-11 items-center font-medium underline-offset-4 hover:underline";
 const SCOPE = "min-w-0 break-words";
@@ -199,11 +204,7 @@ function WindowControl({
   const presets = resolved?.supportedPresets ?? [];
 
   return (
-    <CardX
-      size="medium"
-      className={CARD_SURFACE}
-      header={<h2 className={ADMIN_SECTION_TITLE}>Window</h2>}
-    >
+    <AdminPanel title="Window">
       <p className="text-sm text-muted-foreground">
         One window answers every family below. The window is held in this link,
         so a refreshed or shared address reads the same stretch rather than
@@ -324,24 +325,16 @@ function WindowControl({
           anything.
         </p>
       )}
-    </CardX>
+    </AdminPanel>
   );
 }
 
 /** What the Server holds for the Node itself, before any window is read. */
 function NodeFactsCard({ answer }: { answer: AdminInvestigation }) {
   return (
-    <CardX
-      size="medium"
-      className={CARD_SURFACE}
-      header={
-        <>
-          <h2 className={ADMIN_SECTION_TITLE}>
-            {answer.displayName || "This Node"}
-          </h2>
-          <StatusBadge status={answer.lifecycle} tone="neutral" />
-        </>
-      }
+    <AdminPanel
+      title={answer.displayName || "This Node"}
+      actions={<StatusBadge status={answer.lifecycle} tone="neutral" />}
     >
       <Facts>
         <Fact label="Node">
@@ -376,7 +369,7 @@ function NodeFactsCard({ answer }: { answer: AdminInvestigation }) {
           ))}
         </ul>
       )}
-    </CardX>
+    </AdminPanel>
   );
 }
 
@@ -399,16 +392,9 @@ function OccurrenceCard({
   const openedFromOccurrence =
     answer.window.custom && answer.window.requestedFrom === occurrence;
   return (
-    <CardX
-      size="medium"
-      className={CARD_SURFACE}
-      header={
-        <>
-          <h2 className={ADMIN_SECTION_TITLE}>The located occurrence</h2>
-          <StatusBadge status="Located" tone="neutral" />
-        </>
-      }
-      contentClassName="min-w-0"
+    <AdminPanel
+      title="The located occurrence"
+      actions={<StatusBadge status="Located" tone="neutral" />}
     >
       <p
         className="text-sm text-muted-foreground"
@@ -467,7 +453,7 @@ function OccurrenceCard({
               return (
                 <tr
                   key={source.key}
-                  className="border-b border-border/60 last:border-0"
+                  className={ADMIN_ROW}
                 >
                   <td className={TD}>
                     <span className="font-medium">{source.label}</span>
@@ -520,7 +506,7 @@ function OccurrenceCard({
           </tbody>
         </table>
       </div>
-    </CardX>
+    </AdminPanel>
   );
 }
 
@@ -559,7 +545,7 @@ function GrainTable({ grains }: { grains: InvestigationGrainResponse[] }) {
           {grains.map((grain) => (
             <tr
               key={grain.grain}
-              className="border-b border-border/60 last:border-0"
+              className={cn(ADMIN_ROW, 'last:border-0')}
             >
               <td className={TD}>
                 <span className="font-medium">{grainLabel(grain)}</span>
@@ -635,7 +621,7 @@ function BoundaryTable({ source }: { source: InvestigationSourceResponse }) {
           {source.boundaries.map((boundary) => (
             <tr
               key={boundary.kind + boundary.at}
-              className="border-b border-border/60 last:border-0"
+              className={cn(ADMIN_ROW, 'last:border-0')}
             >
               <td className={TD}>
                 <span className="font-medium">{boundary.kindLabel}</span>
@@ -719,7 +705,7 @@ function RelatedSubjectTable({
                 related.role +
                 related.from
               }
-              className="border-b border-border/60 last:border-0"
+              className={cn(ADMIN_ROW, 'last:border-0')}
             >
               <td className={TD}>
                 <span className="font-medium">
@@ -806,7 +792,7 @@ function CollectorTable({ source }: { source: InvestigationSourceResponse }) {
               key={
                 component.scope + component.scopeKey + component.componentKey
               }
-              className="border-b border-border/60 last:border-0"
+              className={cn(ADMIN_ROW, 'last:border-0')}
             >
               <td className={cn(TD, SCOPE)}>
                 <span className="font-mono text-xs">
@@ -1061,18 +1047,9 @@ function SourceEvidence({
 function CoverageCard({ answer }: { answer: AdminInvestigation }) {
   const occurrence = null;
   return (
-    <CardX
-      size="medium"
-      className={CARD_SURFACE}
-      header={
-        <>
-          <h2 className={ADMIN_SECTION_TITLE}>Coverage of this window</h2>
-          <StatusBadge
-            status={answer.sources.length + " families"}
-            tone="neutral"
-          />
-        </>
-      }
+    <AdminPanel
+      title="Coverage of this window"
+      count={answer.sources.length + " families"}
     >
       <p className="text-sm text-muted-foreground">
         A verdict is what the Server can answer for this stretch, never whether
@@ -1120,7 +1097,7 @@ function CoverageCard({ answer }: { answer: AdminInvestigation }) {
             {answer.sources.map((source) => (
               <tr
                 key={source.key}
-                className="border-b border-border/60 last:border-0"
+                className={cn(ADMIN_ROW, 'last:border-0')}
               >
                 <td className={cn(TD, SCOPE)}>
                   <span className="font-medium">{source.label}</span>
@@ -1174,7 +1151,7 @@ function CoverageCard({ answer }: { answer: AdminInvestigation }) {
           />
         ))}
       </div>
-    </CardX>
+    </AdminPanel>
   );
 }
 
@@ -1317,19 +1294,15 @@ function PeerReceiptPanel({
     setCursor({ window: identity, before: next });
 
   return (
-    <CardX
-      size="medium"
-      className={CARD_SURFACE}
-      header={
-        <>
-          <h2 className={ADMIN_SECTION_TITLE}>Peer receipt evidence</h2>
-          {range && (
-            <StatusBadge
-              status={range.coverage}
-              tone={coverageTone(range.coverage)}
-            />
-          )}
-        </>
+    <AdminPanel
+      title="Peer receipt evidence"
+      actions={
+        range && (
+          <StatusBadge
+            status={range.coverage}
+            tone={coverageTone(range.coverage)}
+          />
+        )
       }
     >
       <p className="text-sm text-muted-foreground">
@@ -1532,7 +1505,7 @@ function PeerReceiptPanel({
                       {range.buckets.map((bucket) => (
                         <tr
                           key={bucket.bucket_start}
-                          className="border-b border-border/60 last:border-0"
+                          className={ADMIN_ROW}
                         >
                           <td className={TD}>
                             <span className="font-medium">
@@ -1621,7 +1594,7 @@ function PeerReceiptPanel({
           )}
         </>
       )}
-    </CardX>
+    </AdminPanel>
   );
 }
 
@@ -1710,36 +1683,40 @@ export default function AdminNodeInvestigation() {
 
   return (
     <section className="w-full min-w-0 space-y-4">
-      <div className="space-y-1">
-        <h1 className={ADMIN_PAGE_TITLE}>
-          {answer?.displayName
-            ? "Investigation of " + answer.displayName
-            : "Node investigation"}
-          <span className="mt-0.5 block text-xs font-medium text-muted-foreground break-all">
-            {nodeId}
-          </span>
-        </h1>
-        <p className="text-sm text-muted-foreground">
-          <Link className={PAGE_LINK} to="/admin/nodes">
-            All Nodes
-          </Link>{" "}
-          ·{" "}
-          <Link
-            className={PAGE_LINK}
-            to={"/admin/nodes/" + encodeURIComponent(nodeId)}
-          >
-            This Node
-          </Link>{" "}
-          ·{" "}
-          <Link className={PAGE_LINK} to={incidentsHref}>
-            {answer
-              ? "Incidents for this Node in this window"
-              : "Incidents for this Node"}
-          </Link>{" "}
-          · One window, every family of evidence, read from the Server's own
-          records.
-        </p>
-      </div>
+      <AdminPageHeader
+        title={
+          <>
+            {answer?.displayName
+              ? "Investigation of " + answer.displayName
+              : "Node investigation"}
+            <span className="mt-0.5 block text-xs font-medium text-muted-foreground break-all">
+              {nodeId}
+            </span>
+          </>
+        }
+        description={
+          <>
+            <Link className={PAGE_LINK} to="/admin/nodes">
+              All Nodes
+            </Link>{" "}
+            ·{" "}
+            <Link
+              className={PAGE_LINK}
+              to={"/admin/nodes/" + encodeURIComponent(nodeId)}
+            >
+              This Node
+            </Link>{" "}
+            ·{" "}
+            <Link className={PAGE_LINK} to={incidentsHref}>
+              {answer
+                ? "Incidents for this Node in this window"
+                : "Incidents for this Node"}
+            </Link>{" "}
+            · One window, every family of evidence, read from the Server's own
+            records.
+          </>
+        }
+      />
       {!notFound && !purged && (
         <>
           {query.isRefetchError && answer && (

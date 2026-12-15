@@ -272,12 +272,12 @@ test('keeps Login, Home, and Admin readable in both themes', async ({ page }) =>
   // A failed dark-theme sign-in stays readable and operable before the
   // successful redirect.
   await page.getByLabel('Username').fill('admin')
-  await page.getByLabel('Password').fill('not-the-password')
+  await page.getByLabel('Password', { exact: true }).fill('not-the-password')
   await page.getByRole('button', { name: 'Sign in' }).click()
   await expect(page.getByRole('alert')).toContainText('Invalid username or password')
   await expectReadable(page, '[data-slot="form-error"]')
 
-  await page.getByLabel('Password').fill(E2E_PASSWORD)
+  await page.getByLabel('Password', { exact: true }).fill(E2E_PASSWORD)
   await page.getByRole('button', { name: 'Sign in' }).click()
   await expect(page.getByRole('region', { name: 'Home' })).toBeVisible()
   await expectReadable(page, '[data-slot="app-brand"]')

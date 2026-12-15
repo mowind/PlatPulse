@@ -14,7 +14,7 @@ import {
 } from '../api/admin'
 import type { GeoRefreshStatus, GeoStatusDiagnostic } from '../api/generated'
 import { useAuth } from '../auth/AuthContext'
-import { StatusBadge } from '../components/StatusBadge'
+import { StatusBadge, formatObservedAt } from '../components/StatusBadge'
 import { Alert, AlertDescription } from '../components/ui/alert'
 import { Button } from '../components/ui/button'
 import { CardX } from '../components/ui/card-x'
@@ -233,7 +233,7 @@ function HistoryWindowSettings({ generation, csrfToken }: SettingsSectionProps) 
               <div className="flex min-w-0 gap-1">
                 <dt className="shrink-0">Last updated</dt>
                 <dd className="m-0 min-w-0 tabular-nums [overflow-wrap:anywhere]">
-                  {currentWindow.updatedAt}
+                  {formatObservedAt(currentWindow.updatedAt)}
                   {currentWindow.updatedBy ? ' by ' + currentWindow.updatedBy : ''}
                 </dd>
               </div>
@@ -583,10 +583,10 @@ function GeoProviderSettings({ generation, csrfToken }: SettingsSectionProps) {
                   {' '}{candidate.label}
                 </label>
                 {candidate.sends_peer_addresses && (
-                  <small className="pl-7 text-xs text-foreground">{/* pl-7 aligns under the label text, past the radio */}<strong className="font-semibold text-warning-text">Privacy:</strong> Sends observed Peer public IPs to a third party.</small>
+                  <small className="pl-[3.25rem] text-xs text-foreground">{/* Align under radio label past min-w-11 target */}<strong className="font-semibold text-warning-text">Privacy:</strong> Sends observed Peer public IPs to a third party.</small>
                 )}
                 {candidate.unavailable_reason && (
-                  <small className="pl-7 text-xs text-muted-foreground"> {candidate.unavailable_reason}</small>
+                  <small className="pl-[3.25rem] text-xs text-muted-foreground"> {candidate.unavailable_reason}</small>
                 )}
               </div>
             ))}
@@ -621,12 +621,12 @@ function GeoProviderSettings({ generation, csrfToken }: SettingsSectionProps) {
             </div>
             <div className={DETAIL_ROW_WIDE}>
               <dt className={LABEL}>Last success</dt>
-              <dd className={DETAIL_DD}>{current.last_success_at ?? 'None yet'}</dd>
+              <dd className={DETAIL_DD}>{current.last_success_at ? formatObservedAt(current.last_success_at) : 'None yet'}</dd>
             </div>
             {current.rate_limited_until && (
               <div className={DETAIL_ROW_WIDE}>
                 <dt className={LABEL}>Rate limited until</dt>
-                <dd className={DETAIL_DD}>{current.rate_limited_until}</dd>
+                <dd className={DETAIL_DD}>{formatObservedAt(current.rate_limited_until)}</dd>
               </div>
             )}
           </dl>
@@ -769,8 +769,8 @@ function GeoRefreshRunStatus({
           <dt className={LABEL}>Peer records referencing them</dt>
           <dd className={DETAIL_DD}>{refresh.peer_records_in_scope}</dd>
         </div>
-        <div className={DETAIL_ROW}><dt className={LABEL}>Started</dt><dd className={DETAIL_DD}>{refresh.started_at}</dd></div>
-        {refresh.finished_at && <div className={DETAIL_ROW}><dt className={LABEL}>Finished</dt><dd className={DETAIL_DD}>{refresh.finished_at}</dd></div>}
+        <div className={DETAIL_ROW}><dt className={LABEL}>Started</dt><dd className={DETAIL_DD}>{formatObservedAt(refresh.started_at)}</dd></div>
+        {refresh.finished_at && <div className={DETAIL_ROW}><dt className={LABEL}>Finished</dt><dd className={DETAIL_DD}>{formatObservedAt(refresh.finished_at)}</dd></div>}
       </dl>
       {refresh.provider_label !== currentProviderLabel && (
         <p className="text-xs text-muted-foreground" role="note">

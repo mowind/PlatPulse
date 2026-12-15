@@ -7,9 +7,9 @@ import { useAuth } from '../auth/AuthContext'
 import { DetailItem, DetailList } from '../components/DetailList'
 import { StatusBadge, formatObservedAt } from '../components/StatusBadge'
 import { Button } from '../components/ui/button'
-import { CardX } from '../components/ui/card-x'
 import { Input } from '../components/ui/input'
-import { SURFACE_CARD_STATIC, SURFACE_TOOLBAR } from '../lib/surface'
+import { ADMIN_PANEL_SURFACE, AdminPanel } from '../components/AdminPage'
+import { SURFACE_TOOLBAR } from '../lib/surface'
 import { cn } from '../lib/utils'
 
 /**
@@ -19,7 +19,7 @@ import { cn } from '../lib/utils'
  * about request-level dedup versus external delivery guarantees.
  */
 
-export const CARD_SURFACE = cn('rounded-md border-none', SURFACE_CARD_STATIC)
+export const CARD_SURFACE = ADMIN_PANEL_SURFACE
 
 export function shortId(value: string): string {
   if (value.length <= 12) return value
@@ -188,7 +188,7 @@ export function NotificationRequestPanel({
   }
 
   return (
-    <CardX size="medium" className={CARD_SURFACE} title={title}>
+    <AdminPanel title={title}>
       <div className="space-y-3">
         <p className="text-sm text-muted-foreground">
           A request id identifies one Server command. Re-using the same id returns the recorded result instead of
@@ -240,6 +240,6 @@ export function NotificationRequestPanel({
         )}
         {query.data && <RequestResult result={query.data} />}
       </div>
-    </CardX>
+    </AdminPanel>
   )
 }

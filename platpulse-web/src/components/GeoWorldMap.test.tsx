@@ -27,8 +27,8 @@ const mocks = vi.hoisted(() => ({
 // The shared on-demand loader (./echartsCore) registers every chart type the
 // app draws: a mock that omits one makes the loader's dynamic import reject.
 vi.mock('echarts/core', () => ({ init: mocks.init, registerMap: mocks.registerMap, use: mocks.use }))
-vi.mock('echarts/charts', () => ({ MapChart: {}, ScatterChart: {}, LineChart: {}, BarChart: {} }))
-vi.mock('echarts/components', () => ({ GeoComponent: {}, TooltipComponent: {}, GridComponent: {}, AxisPointerComponent: {}, LegendComponent: {} }))
+vi.mock('echarts/charts', () => ({ MapChart: {}, ScatterChart: {}, LineChart: {}, BarChart: {}, CustomChart: {} }))
+vi.mock('echarts/components', () => ({ GeoComponent: {}, TooltipComponent: {}, GridComponent: {}, AxisPointerComponent: {}, LegendComponent: {}, MarkAreaComponent: {} }))
 vi.mock('echarts/renderers', () => ({ CanvasRenderer: {}, SVGRenderer: {} }))
 
 import GeoWorldMap from './GeoWorldMap'

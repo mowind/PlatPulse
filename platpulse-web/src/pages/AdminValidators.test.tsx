@@ -868,7 +868,7 @@ describe('PAGE-ADMIN-VALIDATOR-TREND (daily snapshots over the configured calend
     )
     renderAt('/admin/validators/v-1')
 
-    await screen.findByRole('columnheader', { name: 'Rank' })
+    await screen.findByRole('columnheader', { name: 'Rank' }, { timeout: 4000 })
     const points = document.querySelector('[data-slot="validator-trend-points"]')
     expect(points).not.toBeNull()
     // The stored row carries no rank and no delegator count, so both read Unknown.

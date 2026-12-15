@@ -15,7 +15,6 @@ import { BACKUP_VERIFY_REFUSALS, mutationOutcome } from '../api/mutationOutcome'
 import { useAuth } from '../auth/AuthContext'
 import { StatusBadge, formatObservedAt } from '../components/StatusBadge'
 import { Button } from '../components/ui/button'
-import { CardX } from '../components/ui/card-x'
 import { Empty } from '../components/ui/empty'
 import {
   BACKUP_SURFACE_SCOPE_NOTE,
@@ -28,7 +27,6 @@ import {
   readVerification,
 } from './backupShared'
 import {
-  CARD_SURFACE,
   DetailItem,
   DetailList,
   FormFeedbackNote,
@@ -42,8 +40,14 @@ import {
   shortId,
   type FormFeedback,
 } from './operationsShared'
-import { ADMIN_PAGE_TITLE } from '../components/AdminPage'
-import { cn } from '../lib/utils'
+import {
+  ADMIN_ROW,
+  ADMIN_SECONDARY,
+  ADMIN_TD,
+  ADMIN_TH,
+  AdminPageHeader,
+  AdminPanel,
+} from '../components/AdminPage'
 
 /**
  * PAGE-ADMIN-BACKUPS / PAGE-ADMIN-BACKUP-DETAIL (webui.md §15.12, issue #209).
@@ -76,13 +80,10 @@ export default function AdminBackupsList() {
 
   return (
     <section className="w-full min-w-0 space-y-4">
-      <div className="space-y-3">
-        <h1 className={ADMIN_PAGE_TITLE}>Backups</h1>
-        <p className="text-sm text-muted-foreground">
-          Every backup artifact the Server has recorded, with the manifest metadata and verification state it
-          wrote. Backups are created offline; nothing on this page creates, restores, or deletes one.
-        </p>
-      </div>
+      <AdminPageHeader
+        title="Backups"
+        description="Every backup artifact the Server has recorded, with the manifest metadata and verification state it wrote. Backups are created offline; nothing on this page creates, restores, or deletes one."
+      />
 
       {!backups.data && backups.isPending && (
         <p role="status" className="flex flex-wrap items-center gap-2 text-sm">
@@ -103,45 +104,39 @@ export default function AdminBackupsList() {
         </p>
       )}
       {backups.data && rows.length === 0 && (
-        <CardX size="medium" className={CARD_SURFACE}>
+        <AdminPanel title="Recorded backup artifacts" count={0}>
           <Empty description={emptyDescription} />
-        </CardX>
+        </AdminPanel>
       )}
       {backups.data && rows.length > 0 && (
-        <CardX
-          size="medium"
-          className={CARD_SURFACE}
-          contentClassName="p-0"
-          segmented
-          title={'Recorded backup artifacts · ' + String(rows.length)}
-        >
+        <AdminPanel title="Recorded backup artifacts" count={rows.length} flush>
           <div className="overflow-x-auto">
             <table data-stack data-slot="backups-table" className="w-full text-sm">
               <caption className="sr-only">Recorded backup artifacts</caption>
               <thead>
-                <tr className="border-b">
-                  <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                <tr className="border-b border-border/60">
+                  <th scope="col" className={ADMIN_TH}>
                     Artifact
                   </th>
-                  <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                  <th scope="col" className={ADMIN_TH}>
                     Created
                   </th>
-                  <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                  <th scope="col" className={ADMIN_TH}>
                     Size
                   </th>
-                  <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                  <th scope="col" className={ADMIN_TH}>
                     Schema
                   </th>
-                  <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                  <th scope="col" className={ADMIN_TH}>
                     Data window
                   </th>
-                  <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                  <th scope="col" className={ADMIN_TH}>
                     Server
                   </th>
-                  <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                  <th scope="col" className={ADMIN_TH}>
                     Creating task
                   </th>
-                  <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                  <th scope="col" className={ADMIN_TH}>
                     Verification
                   </th>
                 </tr>
@@ -153,7 +148,7 @@ export default function AdminBackupsList() {
               </tbody>
             </table>
           </div>
-        </CardX>
+        </AdminPanel>
       )}
       {backups.data && rows.length > 0 && (
         <p className="text-xs text-muted-foreground">
@@ -170,33 +165,33 @@ export default function AdminBackupsList() {
 function ArtifactRow({ artifact }: { artifact: BackupArtifactSummary }) {
   const reading = readVerification(artifact.verification)
   return (
-    <tr className="border-b border-border/60 align-top">
-      <th scope="row" data-label="Artifact" className="min-w-0 px-3 py-3 text-left font-normal">
+    <tr className={ADMIN_ROW}>
+      <th scope="row" data-label="Artifact" className={ADMIN_TD + ' min-w-0 text-left font-normal'}>
         <Link
           className="inline-flex min-h-11 items-center break-all font-mono text-xs underline underline-offset-4"
           to={'/admin/backups/' + artifact.artifactId}
         >
           {artifact.filename}
         </Link>
-        <span className="block font-mono text-xs text-muted-foreground">{shortId(artifact.artifactId)}</span>
+        <span className={'block font-mono ' + ADMIN_SECONDARY}>{shortId(artifact.artifactId)}</span>
       </th>
-      <td data-label="Created" className="min-w-0 px-3 py-3">
+      <td data-label="Created" className={ADMIN_TD + ' min-w-0'}>
         {formatObservedAt(artifact.createdAt)}
-        <span className="block text-xs text-muted-foreground">{recordedAge(artifact.createdAt) + ' ago'}</span>
+        <span className={'block ' + ADMIN_SECONDARY}>{recordedAge(artifact.createdAt) + ' ago'}</span>
       </td>
-      <td data-label="Size" className="min-w-0 px-3 py-3">
+      <td data-label="Size" className={ADMIN_TD + ' min-w-0'}>
         {formatArtifactBytes(artifact.bytes)}
       </td>
-      <td data-label="Schema" className="min-w-0 px-3 py-3">
+      <td data-label="Schema" className={ADMIN_TD + ' min-w-0'}>
         {String(artifact.schemaVersion)}
       </td>
-      <td data-label="Data window" className="min-w-0 px-3 py-3 text-xs">
+      <td data-label="Data window" className={ADMIN_TD + ' min-w-0 text-xs'}>
         {formatDataRange(artifact)}
       </td>
-      <td data-label="Server version" className="min-w-0 px-3 py-3 font-mono text-xs">
+      <td data-label="Server version" className={ADMIN_TD + ' min-w-0 font-mono text-xs'}>
         {artifact.serverVersion}
       </td>
-      <td data-label="Creating task" className="min-w-0 px-3 py-3 text-xs">
+      <td data-label="Creating task" className={ADMIN_TD + ' min-w-0 text-xs'}>
         {artifact.createOperationId ? (
           <Link
             className="inline-flex min-h-11 items-center font-mono text-xs underline underline-offset-4"
@@ -208,10 +203,10 @@ function ArtifactRow({ artifact }: { artifact: BackupArtifactSummary }) {
           NOT_RECORDED
         )}
       </td>
-      <td data-label="Verification" className="min-w-0 px-3 py-3">
+      <td data-label="Verification" className={ADMIN_TD + ' min-w-0'}>
         <span data-slot="backup-verification-state" className="block min-w-0">
           <StatusBadge status={reading.label} tone={reading.tone} />
-          <span className="mt-1 block text-xs text-muted-foreground">
+          <span className={'mt-1 block ' + ADMIN_SECONDARY}>
             {artifact.verifiedAt
               ? 'Last checked ' + recordedAge(artifact.verifiedAt) + ' ago'
               : 'No verification outcome recorded'}
@@ -234,14 +229,15 @@ export function AdminBackupDetailPage() {
   if (notFound) {
     return (
       <section className="w-full min-w-0 space-y-3">
-        <h1 className={ADMIN_PAGE_TITLE}>Backup artifact not found</h1>
-        <p className="text-sm text-muted-foreground">
-          The Server has no recorded artifact with this id. Artifacts are recorded when an offline backup run
-          writes one into the configured backup directory, and this page never creates one.
-        </p>
-        <Link className="inline-flex min-h-11 items-center underline underline-offset-4" to="/admin/backups">
-          Back to Backups
-        </Link>
+        <AdminPageHeader
+          title="Backup artifact not found"
+          description="The Server has no recorded artifact with this id. Artifacts are recorded when an offline backup run writes one into the configured backup directory, and this page never creates one."
+          actions={
+            <Link className="inline-flex min-h-11 items-center underline underline-offset-4" to="/admin/backups">
+              Back to Backups
+            </Link>
+          }
+        />
       </section>
     )
   }
@@ -249,7 +245,7 @@ export function AdminBackupDetailPage() {
   if (!backup.data) {
     return (
       <section className="w-full min-w-0 space-y-3">
-        <h1 className={ADMIN_PAGE_TITLE}>Backup artifact</h1>
+        <AdminPageHeader title="Backup artifact" />
         <p
           role={backup.isError ? 'alert' : 'status'}
           className="flex flex-wrap items-center gap-2 text-sm"
@@ -275,16 +271,15 @@ export function AdminBackupDetailPage() {
 
   return (
     <section className="w-full min-w-0 space-y-4">
-      <div className="space-y-3">
-        <h1 className={cn(ADMIN_PAGE_TITLE, 'break-all font-mono')}>{artifact.filename}</h1>
-        <p className="text-sm text-muted-foreground">
-          The manifest metadata the Server recorded for this artifact, and the outcome of the last verification
-          that ran against it. Restoring is a separate, deliberate operation that this page does not perform.
-        </p>
-        <Link className="inline-flex min-h-11 items-center underline underline-offset-4" to="/admin/backups">
-          Back to Backups
-        </Link>
-      </div>
+      <AdminPageHeader
+        title={<span className="break-all font-mono">{artifact.filename}</span>}
+        description="The manifest metadata the Server recorded for this artifact, and the outcome of the last verification that ran against it. Restoring is a separate, deliberate operation that this page does not perform."
+        actions={
+          <Link className="inline-flex min-h-11 items-center underline underline-offset-4" to="/admin/backups">
+            Back to Backups
+          </Link>
+        }
+      />
 
       {backup.isRefetchError && (
         <p role="alert" className="text-sm">
@@ -292,7 +287,7 @@ export function AdminBackupDetailPage() {
         </p>
       )}
 
-      <CardX size="medium" className={CARD_SURFACE} title="Recorded artifact">
+      <AdminPanel title="Recorded artifact">
         <DetailList>
           <DetailItem label="Artifact id">
             <span className="font-mono text-xs break-all">{artifact.artifactId}</span>
@@ -323,7 +318,7 @@ export function AdminBackupDetailPage() {
             )}
           </DetailItem>
         </DetailList>
-      </CardX>
+      </AdminPanel>
 
       {/* Keyed by identity: another artifact or another session must never
           inherit the accepted task and feedback of the one before it. */}
@@ -435,7 +430,7 @@ function VerificationCard({
   }
 
   return (
-    <CardX size="medium" className={CARD_SURFACE} title="Verification">
+    <AdminPanel title="Verification">
       <div className="space-y-3">
         <div data-slot="backup-verification" className="space-y-2">
           <p className="flex flex-wrap items-center gap-2 text-sm">
@@ -528,6 +523,6 @@ function VerificationCard({
 
         <FormFeedbackNote feedback={feedback} />
       </div>
-    </CardX>
+    </AdminPanel>
   )
 }

@@ -5,17 +5,24 @@ import type { NotificationEventItem } from '../api/generated'
 import { useAuth } from '../auth/AuthContext'
 import { StatusBadge, formatObservedAt } from '../components/StatusBadge'
 import { Button } from '../components/ui/button'
-import { CardX } from '../components/ui/card-x'
 import { Empty } from '../components/ui/empty'
 import { Select } from '../components/ui/input'
 import {
-  CARD_SURFACE,
   NotificationSectionNav,
   deliveryStateTone,
   errorMessage,
   shortId,
 } from './notificationShared'
-import { ADMIN_PAGE_TITLE } from '../components/AdminPage'
+import {
+  ADMIN_ROW,
+  ADMIN_SECONDARY,
+  ADMIN_TD,
+  ADMIN_TH,
+  AdminPageHeader,
+  AdminPanel,
+  AdminToolbar,
+  AdminToolbarField,
+} from '../components/AdminPage'
 
 const EVENT_KINDS = ['all', 'incident', 'test'] as const
 
@@ -74,20 +81,18 @@ export default function AdminNotificationEvents() {
   return (
     <div className="space-y-6">
       <div className="space-y-3">
-        <h1 className={ADMIN_PAGE_TITLE}>Notification Events</h1>
-        <p className="text-sm text-muted-foreground">
-          Every event the Server recorded, including the suppression decision and the Delivery rows it produced. A
-          suppressed delivery is terminal and never retryable.
-        </p>
+        <AdminPageHeader
+          title="Notification Events"
+          description="Every event the Server recorded, including the suppression decision and the Delivery rows it produced. A suppressed delivery is terminal and never retryable."
+        />
         <NotificationSectionNav />
       </div>
 
-      <div className="flex flex-wrap items-end gap-2">
-        <label className="text-xs font-medium tracking-wider text-muted-foreground" htmlFor="event-kind-filter">
-          Event kind
+      <AdminToolbar label="Notification event filters">
+        <AdminToolbarField label="Event kind" htmlFor="event-kind-filter">
           <Select
             id="event-kind-filter"
-            className="mt-1 min-h-11"
+            className="min-h-11"
             value={kind}
             onChange={(event) => setParam('kind', event.target.value === 'all' ? null : event.target.value)}
           >
@@ -97,12 +102,11 @@ export default function AdminNotificationEvents() {
               </option>
             ))}
           </Select>
-        </label>
-        <label className="text-xs font-medium tracking-wider text-muted-foreground" htmlFor="event-limit-filter">
-          Page size
+        </AdminToolbarField>
+        <AdminToolbarField label="Page size" htmlFor="event-limit-filter">
           <Select
             id="event-limit-filter"
-            className="mt-1 min-h-11"
+            className="min-h-11"
             value={String(limit)}
             onChange={(event) => setParam('limit', event.target.value)}
           >
@@ -112,7 +116,7 @@ export default function AdminNotificationEvents() {
               </option>
             ))}
           </Select>
-        </label>
+        </AdminToolbarField>
         {before.length > 0 && (
           <Button variant="outline" size="sm" className="min-h-11" onClick={() => setParam('before', null)}>
             Back to newest
@@ -127,7 +131,7 @@ export default function AdminNotificationEvents() {
         >
           Older events
         </Button>
-      </div>
+      </AdminToolbar>
 
       {!events.data && events.isPending && (
         <p role="status" className="text-sm">
@@ -148,70 +152,68 @@ export default function AdminNotificationEvents() {
         </p>
       )}
       {events.data && events.data.items.length === 0 && (
-        <CardX size="medium" className={CARD_SURFACE}>
+        <AdminPanel title="Notification events" count={0}>
           <Empty description="No notification events match the current filters. Events appear here when the Server records an incident notification or a controlled test." />
-        </CardX>
+        </AdminPanel>
       )}
       {events.data && events.data.items.length > 0 && (
-        <CardX
-          size="medium"
-          className={CARD_SURFACE}
-          contentClassName="p-0"
-          segmented
-          title={'Notification events · ' + String(events.data.items.length)}
+        <AdminPanel
+          title="Notification events"
+          count={events.data.items.length}
+          flush
         >
           <div className="overflow-x-auto">
             <table data-stack data-slot="notification-events-table" className="w-full text-sm">
               <caption className="sr-only">Notification events</caption>
               <thead>
-                <tr className="border-b">
-                  <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                <tr className="border-b border-border/60">
+                  <th scope="col" className={ADMIN_TH}>
                     Created
                   </th>
-                  <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                  <th scope="col" className={ADMIN_TH}>
                     Kind
                   </th>
-                  <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                  <th scope="col" className={ADMIN_TH}>
                     Severity
                   </th>
-                  <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                  <th scope="col" className={ADMIN_TH}>
                     Subject
                   </th>
-                  <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                  <th scope="col" className={ADMIN_TH}>
                     Summary
                   </th>
-                  <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                  <th scope="col" className={ADMIN_TH}>
                     Deliveries
                   </th>
                 </tr>
               </thead>
               <tbody>
                 {events.data.items.map((event) => (
-                  <tr key={event.eventId} className="border-b border-border/60 align-top">
-                    <th scope="row" data-label="Created" className="min-w-0 px-3 py-3 text-left font-normal">
+                  <tr key={event.eventId} className={ADMIN_ROW}>
+                    <th scope="row" data-label="Created" className={ADMIN_TD + ' min-w-0 text-left font-normal'}>
                       <Link className="inline-flex min-h-11 items-center underline underline-offset-4" to={'/admin/notifications/events/' + event.eventId}>
                         {shortId(event.eventId)}
                       </Link>
-                      <span className="block text-xs text-muted-foreground">
+                      <span className={'block ' + ADMIN_SECONDARY}>
                         {formatObservedAt(event.createdAt)}
                       </span>
                     </th>
-                    <td data-label="Kind" className="min-w-0 px-3 py-3">
+                    <td data-label="Kind" className={ADMIN_TD + ' min-w-0'}>
                       {event.eventKind}
                     </td>
-                    <td data-label="Severity" className="min-w-0 px-3 py-3">
+                    <td data-label="Severity" className={ADMIN_TD + ' min-w-0'}>
                       <StatusBadge
                         status={event.severity}
                         tone={event.severity === 'critical' ? 'error' : undefined}
                       />
                     </td>
-                    <td data-label="Subject" className="min-w-0 px-3 py-3">
+                    <td data-label="Subject" className={ADMIN_TD + ' min-w-0'}>
                       {eventSubject(event)}
                     </td>
-                    <td data-label="Summary" className="min-w-0 px-3 py-3 break-words">
+                    <td data-label="Summary" className={ADMIN_TD + ' min-w-0 break-words'}>
                       {event.summary}
                     </td>
-                    <td data-label="Deliveries" className="min-w-0 px-3 py-3">
+                    <td data-label="Deliveries" className={ADMIN_TD + ' min-w-0'}>
                       <DeliveriesCell event={event} />
                     </td>
                   </tr>
@@ -219,7 +221,7 @@ export default function AdminNotificationEvents() {
               </tbody>
             </table>
           </div>
-        </CardX>
+        </AdminPanel>
       )}
     </div>
   )
@@ -236,15 +238,17 @@ export function AdminNotificationEventDetailPage() {
   if (notFound) {
     return (
       <div className="space-y-6">
-        <h1 className={ADMIN_PAGE_TITLE}>Notification Event not found</h1>
-        <p className="text-sm text-muted-foreground">
-          The Server has no notification event with this id. It may have been pruned, or the link is stale.
-        </p>
-        <Link
-          className="inline-flex min-h-11 items-center text-sm font-medium underline-offset-4 hover:underline"
-          to="/admin/notifications/events">
-          Back to notification events
-        </Link>
+        <AdminPageHeader
+          title="Notification Event not found"
+          description="The Server has no notification event with this id. It may have been pruned, or the link is stale."
+          actions={
+            <Link
+              className="inline-flex min-h-11 items-center text-sm font-medium underline-offset-4 hover:underline"
+              to="/admin/notifications/events">
+              Back to notification events
+            </Link>
+          }
+        />
       </div>
     )
   }
@@ -253,16 +257,16 @@ export function AdminNotificationEventDetailPage() {
 
   return (
     <div className="space-y-6">
-      <div className="space-y-3">
-        <h1 className={ADMIN_PAGE_TITLE}>
-          Notification Event {shortId(eventId)}
-        </h1>
-        <Link
-          className="inline-flex min-h-11 items-center text-sm font-medium underline-offset-4 hover:underline"
-          to="/admin/notifications/events">
-          Back to notification events
-        </Link>
-      </div>
+      <AdminPageHeader
+        title={'Notification Event ' + shortId(eventId)}
+        actions={
+          <Link
+            className="inline-flex min-h-11 items-center text-sm font-medium underline-offset-4 hover:underline"
+            to="/admin/notifications/events">
+            Back to notification events
+          </Link>
+        }
+      />
 
       {!event && query.isPending && (
         <p role="status" className="text-sm">
@@ -284,7 +288,7 @@ export function AdminNotificationEventDetailPage() {
               Failed to refresh; showing the last successful notification event.
             </p>
           )}
-          <CardX size="medium" className={CARD_SURFACE} title="Event">
+          <AdminPanel title="Event">
             <dl className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div className="min-w-0">
                 <dt className="text-xs font-medium tracking-wider text-muted-foreground">Event id</dt>
@@ -331,14 +335,12 @@ export function AdminNotificationEventDetailPage() {
                 <dd className="mt-0.5 min-w-0 break-words text-sm">{event.summary}</dd>
               </div>
             </dl>
-          </CardX>
+          </AdminPanel>
 
-          <CardX
-            size="medium"
-            className={CARD_SURFACE}
-            contentClassName="p-0"
-            segmented
-            title={'Deliveries · ' + String(event.deliveries.length)}
+          <AdminPanel
+            title="Deliveries"
+            count={event.deliveries.length}
+            flush={event.deliveries.length > 0}
           >
             {event.deliveries.length === 0 ? (
               <Empty description="This event produced no Delivery rows. A channel may be unconfigured, or the delivery was suppressed before any handoff." />
@@ -347,48 +349,48 @@ export function AdminNotificationEventDetailPage() {
                 <table data-stack data-slot="notification-event-deliveries-table" className="w-full text-sm">
                   <caption className="sr-only">Deliveries for this notification event</caption>
                   <thead>
-                    <tr className="border-b">
-                      <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                    <tr className="border-b border-border/60">
+                      <th scope="col" className={ADMIN_TH}>
                         Delivery
                       </th>
-                      <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                      <th scope="col" className={ADMIN_TH}>
                         Channel
                       </th>
-                      <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                      <th scope="col" className={ADMIN_TH}>
                         Destination
                       </th>
-                      <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                      <th scope="col" className={ADMIN_TH}>
                         State
                       </th>
-                      <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                      <th scope="col" className={ADMIN_TH}>
                         Attempts
                       </th>
-                      <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                      <th scope="col" className={ADMIN_TH}>
                         Last result
                       </th>
                     </tr>
                   </thead>
                   <tbody>
                     {event.deliveries.map((delivery) => (
-                      <tr key={delivery.deliveryId} className="border-b border-border/60 align-top">
-                        <th scope="row" data-label="Delivery" className="min-w-0 px-3 py-3 text-left font-normal">
+                      <tr key={delivery.deliveryId} className={ADMIN_ROW}>
+                        <th scope="row" data-label="Delivery" className={ADMIN_TD + ' min-w-0 text-left font-normal'}>
                           <Link className="inline-flex min-h-11 items-center underline underline-offset-4" to={'/admin/notifications/deliveries/' + delivery.deliveryId}>
                             {shortId(delivery.deliveryId)}
                           </Link>
                         </th>
-                        <td data-label="Channel" className="min-w-0 px-3 py-3">
+                        <td data-label="Channel" className={ADMIN_TD + ' min-w-0'}>
                           {delivery.channelKind}
                         </td>
-                        <td data-label="Destination" className="min-w-0 px-3 py-3 font-mono text-xs">
+                        <td data-label="Destination" className={ADMIN_TD + ' min-w-0 font-mono text-xs'}>
                           {delivery.destination}
                         </td>
-                        <td data-label="State" className="min-w-0 px-3 py-3">
+                        <td data-label="State" className={ADMIN_TD + ' min-w-0'}>
                           <StatusBadge status={delivery.state} tone={deliveryStateTone(delivery.state)} />
                         </td>
-                        <td data-label="Attempts" className="min-w-0 px-3 py-3">
+                        <td data-label="Attempts" className={ADMIN_TD + ' min-w-0'}>
                           {String(delivery.attemptCount)}
                         </td>
-                        <td data-label="Last result" className="min-w-0 px-3 py-3 break-words">
+                        <td data-label="Last result" className={ADMIN_TD + ' min-w-0 break-words'}>
                           {delivery.lastResult ?? 'None'}
                         </td>
                       </tr>
@@ -397,7 +399,7 @@ export function AdminNotificationEventDetailPage() {
                 </table>
               </div>
             )}
-          </CardX>
+          </AdminPanel>
         </>
       )}
     </div>

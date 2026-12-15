@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react'
 import { useEffect, useState } from 'react'
-import { createBrowserRouter, Navigate, useLocation } from 'react-router'
+import { createBrowserRouter, Link, Navigate, useLocation } from 'react-router'
 import { RouterProvider } from 'react-router/dom'
 import HomeLayout from './layouts/HomeLayout'
 import { NodePage } from './pages/HomePages'
@@ -15,8 +15,11 @@ import {
   usePublicRewardWallet,
   type SiteAccessMode,
 } from './api/public'
+import { Alert, AlertDescription } from './components/ui/alert'
 import { CardX } from './components/ui/card-x'
+import { Spinner } from './components/ui/spinner'
 import { SURFACE_CARD_STATIC } from './lib/surface'
+import { cn } from './lib/utils'
 import HomeDashboard from './components/HomeDashboard'
 import { useHomeRealtimeContext } from './layouts/HomeLayout'
 import { RouteErrorFallback, withSuspense } from './components/RouteFallback'
@@ -74,8 +77,9 @@ if (import.meta.env.MODE === 'test') {
  */
 function CheckingAccess() {
   return (
-    <main className="mx-auto max-w-[1280px] p-4">
-      <p role="status" className="text-sm text-muted-foreground">
+    <main className="mx-auto flex min-h-[50vh] max-w-[1280px] flex-col items-center justify-center gap-3 p-4">
+      <Spinner className="static bg-transparent backdrop-blur-none" />
+      <p className="text-sm text-muted-foreground">
         Checking access…
       </p>
     </main>
@@ -90,10 +94,18 @@ function CheckingAccess() {
  */
 function ServerUnavailable() {
   return (
-    <main className="mx-auto max-w-[1280px] p-4">
-      <p role="status" className="text-sm text-muted-foreground">
-        The Server is temporarily unavailable. Retrying automatically.
-      </p>
+    <main className="mx-auto flex min-h-[50vh] max-w-[1280px] items-center justify-center p-4">
+      <CardX
+        bordered={false}
+        data-slot="server-unavailable-card"
+        className={cn('w-full max-w-md p-4', SURFACE_CARD_STATIC)}
+      >
+        <Alert variant="warning" role="status">
+          <AlertDescription>
+            The Server is temporarily unavailable. Retrying automatically.
+          </AlertDescription>
+        </Alert>
+      </CardX>
     </main>
   )
 }
@@ -275,6 +287,20 @@ function OwnerRequiredPanel() {
         <p className="mt-2 text-sm text-muted-foreground">
           This session cannot view Admin data. Sign in with an Owner account to continue.
         </p>
+        <div className="mt-4 flex flex-wrap gap-3">
+          <Link
+            to="/"
+            className="inline-flex min-h-11 items-center rounded-md border border-border px-3 py-2 text-sm font-medium hover:bg-accent"
+          >
+            Return to Home
+          </Link>
+          <Link
+            to="/login"
+            className="inline-flex min-h-11 items-center rounded-md bg-primary px-3 py-2 text-sm font-medium text-primary-foreground hover:bg-primary/90"
+          >
+            Sign in as Owner
+          </Link>
+        </div>
       </CardX>
     </section>
   )

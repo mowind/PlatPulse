@@ -20,7 +20,7 @@ test.describe('Private Home login', () => {
   test('a wrong password shows a readable error', async ({ page }) => {
     await page.goto('/login')
     await page.getByLabel('Username').fill('admin')
-    await page.getByLabel('Password').fill('not-the-password')
+    await page.getByLabel('Password', { exact: true }).fill('not-the-password')
     await page.getByRole('button', { name: 'Sign in' }).click()
     await expect(page.getByRole('alert')).toContainText('Invalid username or password')
     await expect(
@@ -56,7 +56,7 @@ test.describe('Private Home login', () => {
     await expect(page.getByRole('button', { name: /^Theme: Dark/ })).toBeVisible()
 
     await page.getByLabel('Username').fill('admin')
-    await page.getByLabel('Password').fill(E2E_PASSWORD)
+    await page.getByLabel('Password', { exact: true }).fill(E2E_PASSWORD)
     await page.getByRole('button', { name: 'Sign in' }).click()
     await expect(page.getByRole('region', { name: 'Home' })).toBeVisible()
     await expect
@@ -71,12 +71,12 @@ test.describe('Private Home login', () => {
 
     // Tab moves username → password with a visible focus indicator.
     await page.keyboard.press('Tab')
-    await expect(page.getByLabel('Password')).toBeFocused()
+    await expect(page.getByLabel('Password', { exact: true })).toBeFocused()
     await expectFocusedElementHasVisibleFocus(page)
 
     // Enter submits the form.
     await page.getByLabel('Username').fill('admin')
-    await page.getByLabel('Password').fill(E2E_PASSWORD)
+    await page.getByLabel('Password', { exact: true }).fill(E2E_PASSWORD)
     await page.keyboard.press('Enter')
     await expect(page).toHaveURL(/\/$/)
     await expect(page.getByRole('region', { name: 'Home' })).toBeVisible()
@@ -92,7 +92,7 @@ test.describe('Private Home login', () => {
     await expectNoHorizontalOverflow(page)
 
     await page.getByLabel('Username').fill('admin')
-    await page.getByLabel('Password').fill(E2E_PASSWORD)
+    await page.getByLabel('Password', { exact: true }).fill(E2E_PASSWORD)
     await page.getByRole('button', { name: 'Sign in' }).click()
     await expect(page.getByRole('region', { name: 'Home' })).toBeVisible()
     await expectNoHorizontalOverflow(page)

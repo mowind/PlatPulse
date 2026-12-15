@@ -1004,6 +1004,7 @@ describe('App shell with private Home', () => {
       await vi.advanceTimersByTimeAsync(0)
     })
     expect(screen.getByText('The Server is temporarily unavailable. Retrying automatically.')).toBeTruthy()
+    expect(document.querySelector('[data-slot="server-unavailable-card"]')).not.toBeNull()
     expect(screen.queryByRole('heading', { level: 1, name: 'Sign in to PlatPulse' })).toBeNull()
 
     await act(async () => {
@@ -1214,6 +1215,8 @@ describe('App shell with private Home', () => {
     expect(
       await screen.findByRole('heading', { level: 1, name: 'Owner access required' }),
     ).toBeTruthy()
+    expect(screen.getByRole('link', { name: 'Return to Home' }).getAttribute('href')).toBe('/')
+    expect(screen.getByRole('link', { name: 'Sign in as Owner' }).getAttribute('href')).toBe('/login')
   })
 
   it('renders published Network and Node data on Home', async () => {
@@ -2144,6 +2147,8 @@ describe('App shell with private Home', () => {
     expect(
       await screen.findByRole('heading', { level: 1, name: 'Owner access required' }),
     ).toBeTruthy()
+    expect(screen.getByRole('link', { name: 'Return to Home' }).getAttribute('href')).toBe('/')
+    expect(screen.getByRole('link', { name: 'Sign in as Owner' }).getAttribute('href')).toBe('/login')
     expect(screen.queryByRole('heading', { level: 1, name: 'Overview' })).toBeNull()
     expect(screen.queryByText('Attention queue')).toBeNull()
   })

@@ -191,7 +191,7 @@ describe('Admin Settings workflows', () => {
     expect(historyCard.getByText('14 days')).toBeTruthy()
     expect(historyCard.getByText('1 day')).toBeTruthy()
     expect(historyCard.getByText('30 days')).toBeTruthy()
-    expect(historyCard.getByText(/2026-08-20T00:00:00Z by owner-1/)).toBeTruthy()
+    expect(historyCard.getByText(/2026-08-20 00:00:00 UTC by owner-1/)).toBeTruthy()
     expect(historyCard.getByText(/Shortening removes expired history asynchronously/)).toBeTruthy()
     expect(historyCard.getByText(/Lengthening cannot recover deleted or missed history/)).toBeTruthy()
 

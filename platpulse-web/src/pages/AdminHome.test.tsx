@@ -214,7 +214,8 @@ describe('PAGE-ADMIN-OVERVIEW', () => {
     await renderAt('/admin')
     const toggle = await screen.findByRole('button', { name: 'Show 1 additional issue · 1 Critical' })
     const group = toggle.closest('[data-slot="attention-item"]') as HTMLElement
-    expect(screen.getByText('2 items across 1 subjects · 2 Critical')).toBeTruthy()
+    expect(screen.getByText('2 items across 1 subject · 2 Critical')).toBeTruthy()
+    expect(document.querySelector('[data-slot="summary-card"][data-anomaly="true"]')).not.toBeNull()
     expect(within(group).getAllByText('The spool discarded queued reports').some((element) => !element.closest('[hidden]'))).toBe(true)
     expect(within(group).getByText(id).closest('details')).toBeTruthy()
     expect(within(group).getByRole('link', { name: 'View agent' }).getAttribute('href')).toBe(`/admin/agents/${id}`)

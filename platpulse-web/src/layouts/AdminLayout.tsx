@@ -26,8 +26,9 @@ import { RouteLoadingFallback } from '../components/RouteFallback'
 /** Emerald navigation row: a quiet muteless link that lifts on hover and marks
  * the current page group through the accent surface. */
 const NAV_LINK =
-  'flex min-h-11 items-center gap-3 rounded-md px-3 py-2 text-sm text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50'
-const NAV_LINK_ACTIVE = 'bg-accent font-semibold text-foreground'
+  'relative flex min-h-11 items-center gap-3 rounded-md px-3 py-2 text-sm text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 lg:border-y-[4px] lg:border-transparent lg:bg-clip-padding lg:py-1.5'
+const NAV_LINK_ACTIVE =
+  'bg-emerald-500/12 font-semibold text-emerald-700 dark:bg-emerald-400/15 dark:text-emerald-300 before:pointer-events-none before:absolute before:inset-y-1.5 before:left-0 before:w-[3px] before:rounded-full before:bg-emerald-600 dark:before:bg-emerald-400'
 
 /** The width at which the `lg:` classes below turn the drawer into the
  *  persistent sidebar: Tailwind's `lg` breakpoint (64rem; emerald.css does not
@@ -195,8 +196,6 @@ export default function AdminLayout() {
             {resetting && (
               <span className="text-xs whitespace-nowrap text-muted-foreground">Checking access…</span>
             )}
-            <ServerStatusNotice />
-            <ServerOutageNotice />
           </div>
           <div className="order-2 ml-auto flex shrink-0 items-center gap-2 lg:order-3 lg:ml-0 lg:pr-[var(--admin-padding)]">
             <Button
@@ -231,11 +230,11 @@ export default function AdminLayout() {
           className={cn(
             'fixed inset-y-0 left-0 z-40 flex w-[min(80vw,18rem)] flex-col gap-1 overflow-y-auto border-r border-border/60 bg-background/95 p-4 backdrop-blur-xl transition-transform duration-200 ease-out',
             drawerOpen ? 'visible translate-x-0' : 'hidden -translate-x-full lg:flex lg:visible lg:translate-x-0',
-            'lg:sticky lg:top-14 lg:z-auto lg:h-[calc(100dvh-3.5rem)] lg:w-[var(--admin-sidebar)] lg:flex-none lg:visible lg:translate-x-0 lg:border-r lg:bg-background/60 lg:backdrop-blur-none',
+            'lg:sticky lg:top-14 lg:z-auto lg:h-[calc(100dvh-3.5rem)] lg:w-[var(--admin-sidebar)] lg:flex-none lg:visible lg:gap-0 lg:px-2.5 lg:py-2 lg:translate-x-0 lg:border-r lg:bg-background/60 lg:backdrop-blur-none',
           )}
           onKeyDown={onNavKeyDown}
         >
-          <p className="px-3 pb-1 text-xs font-medium tracking-wider text-muted-foreground">
+          <p className="px-3 pb-1 text-xs font-medium tracking-wider text-muted-foreground lg:pt-1 lg:pb-0.5 lg:text-[11px] lg:leading-4">
             Operations
           </p>
           <NavLink
@@ -340,7 +339,7 @@ export default function AdminLayout() {
             </span>
             Settings
           </NavLink>
-          <p className="px-3 pt-3 pb-1 text-xs font-medium tracking-wider text-muted-foreground">
+          <p className="px-3 pt-3 pb-1 text-xs font-medium tracking-wider text-muted-foreground lg:pt-2 lg:pb-0.5 lg:text-[11px] lg:leading-4">
             Alerts
           </p>
           <NavLink
@@ -393,7 +392,7 @@ export default function AdminLayout() {
             </span>
             Notifications
           </NavLink>
-          <p className="px-3 pt-3 pb-1 text-xs font-medium tracking-wider text-muted-foreground">
+          <p className="px-3 pt-3 pb-1 text-xs font-medium tracking-wider text-muted-foreground lg:pt-2 lg:pb-0.5 lg:text-[11px] lg:leading-4">
             Access
           </p>
           <NavLink
@@ -444,6 +443,8 @@ export default function AdminLayout() {
         <QueryClientProvider client={adminQueryClient}>
           <main data-slot="admin-main" className="min-w-0 flex-1 px-[var(--admin-padding)] py-6">
             <div data-slot="admin-page" className="w-full min-w-0">
+              <ServerOutageNotice />
+              <ServerStatusNotice />
               {resetting ? (
                 <p role="status" className="text-sm text-muted-foreground">
                   Revalidating Admin access…

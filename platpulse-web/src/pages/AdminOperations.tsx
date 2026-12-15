@@ -17,11 +17,9 @@ import { useAuth } from '../auth/AuthContext'
 import { formatBytesUnknown } from '../formatBytes'
 import { StatusBadge, formatObservedAt } from '../components/StatusBadge'
 import { Button } from '../components/ui/button'
-import { CardX } from '../components/ui/card-x'
 import { Empty } from '../components/ui/empty'
 import { Select } from '../components/ui/input'
 import {
-  CARD_SURFACE,
   DetailItem,
   DetailList,
   FormFeedbackNote,
@@ -38,7 +36,17 @@ import {
   shortId,
   type FormFeedback,
 } from './operationsShared'
-import { ADMIN_PAGE_TITLE, ADMIN_SECTION_TITLE } from '../components/AdminPage'
+import {
+  ADMIN_ROW,
+  ADMIN_SECONDARY,
+  ADMIN_SECTION_TITLE,
+  ADMIN_TD,
+  ADMIN_TH,
+  AdminPageHeader,
+  AdminPanel,
+  AdminToolbar,
+  AdminToolbarField,
+} from '../components/AdminPage'
 
 /**
  * PAGE-ADMIN-OPERATIONS / PAGE-ADMIN-OPERATION-DETAIL (webui.md §15.11,
@@ -112,12 +120,8 @@ function CapacityPanel() {
   const intervals = overview?.recentIntervals ?? []
 
   return (
-    <CardX
-      size="medium"
-      className={CARD_SURFACE}
-      title="Storage capacity and low-space protection"
-      contentClassName="space-y-3"
-    >
+    <AdminPanel title="Storage capacity and low-space protection">
+      <div className="space-y-3">
       {!overview && capacity.isPending && (
         <p role="status" className="text-sm">
           <StatusBadge status="Starting" tone="neutral" /> Loading capacity protection…
@@ -206,56 +210,56 @@ function CapacityPanel() {
                     <table data-stack data-slot="capacity-intervals-table" className="w-full text-sm">
                       <caption className="sr-only">Recorded protection intervals</caption>
                       <thead>
-                        <tr className="border-b">
-                          <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                        <tr className="border-b border-border/60">
+                          <th scope="col" className={ADMIN_TH}>
                             Started
                           </th>
-                          <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                          <th scope="col" className={ADMIN_TH}>
                             Opened available
                           </th>
-                          <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                          <th scope="col" className={ADMIN_TH}>
                             Pause floor
                           </th>
-                          <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                          <th scope="col" className={ADMIN_TH}>
                             Skipped readings
                           </th>
-                          <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                          <th scope="col" className={ADMIN_TH}>
                             Series affected
                           </th>
-                          <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                          <th scope="col" className={ADMIN_TH}>
                             Ended
                           </th>
                         </tr>
                       </thead>
                       <tbody>
                         {intervals.map((interval) => (
-                          <tr key={interval.intervalId} className="border-b border-border/60 align-top">
-                            <th scope="row" data-label="Started" className="min-w-0 px-3 py-3 text-left font-normal">
+                          <tr key={interval.intervalId} className={ADMIN_ROW}>
+                            <th scope="row" data-label="Started" className={ADMIN_TD + ' min-w-0 text-left font-normal'}>
                               {formatObservedAt(interval.startedAt)}
-                              <span className="block text-xs text-muted-foreground">
+                              <span className={'block ' + ADMIN_SECONDARY}>
                                 {capacityIntervalReasonLabel(interval.startedReason)}
                               </span>
                               {/* Which volume this window belongs to: a mount can be
                                   relocated, so a historical row has to name its own. */}
-                              <span className="block text-xs text-muted-foreground">
+                              <span className={'block ' + ADMIN_SECONDARY}>
                                 {interval.sourceMount}
                               </span>
                             </th>
-                            <td data-label="Opened available" className="min-w-0 px-3 py-3">
+                            <td data-label="Opened available" className={ADMIN_TD + ' min-w-0'}>
                               {formatBytesUnknown(interval.openedAvailableBytes) +
                                 ' of ' +
                                 formatBytesUnknown(interval.openedTotalBytes)}
                             </td>
-                            <td data-label="Pause floor" className="min-w-0 px-3 py-3">
+                            <td data-label="Pause floor" className={ADMIN_TD + ' min-w-0'}>
                               {formatBytesUnknown(interval.pauseBelowBytes)}
                             </td>
-                            <td data-label="Skipped readings" className="min-w-0 px-3 py-3">
+                            <td data-label="Skipped readings" className={ADMIN_TD + ' min-w-0'}>
                               {String(interval.skippedSampleCount)}
                             </td>
-                            <td data-label="Series affected" className="min-w-0 px-3 py-3">
+                            <td data-label="Series affected" className={ADMIN_TD + ' min-w-0'}>
                               {String(interval.skippedSeriesTotal)}
                             </td>
-                            <td data-label="Ended" className="min-w-0 px-3 py-3">
+                            <td data-label="Ended" className={ADMIN_TD + ' min-w-0'}>
                               {interval.endedAt
                                 ? formatObservedAt(interval.endedAt) +
                                   ' · ' +
@@ -338,7 +342,8 @@ function CapacityPanel() {
           )}
         </>
       )}
-    </CardX>
+      </div>
+    </AdminPanel>
   )
 }
 
@@ -371,31 +376,18 @@ export default function AdminOperations() {
 
   return (
     <section className="w-full min-w-0 space-y-4">
-      <div className="space-y-3">
-        <h1 className={ADMIN_PAGE_TITLE}>Operations</h1>
-        <p className="text-sm text-muted-foreground">
-          Every server-side task is recorded here: retention runs, backup verification, restores, and Doctor
-          runs. The Server owns the ledger, so a task stays Queued or Running until its worker records the
-          outcome, and a cancel request stays a request until then. Reloading this page, or returning to it
-          later, shows the same recorded state.
-        </p>
-      </div>
+      <AdminPageHeader
+        title="Operations"
+        description="Every server-side task is recorded here: retention runs, backup verification, restores, and Doctor runs. The Server owns the ledger, so a task stays Queued or Running until its worker records the outcome, and a cancel request stays a request until then. Reloading this page, or returning to it later, shows the same recorded state."
+      />
 
       <CapacityPanel />
 
-      <form
-        className={'flex flex-wrap items-end gap-3 rounded-md border-none p-3 bg-background/60'}
-        role="group"
-        aria-label="Operation filters"
-      >
-        <label
-          className="text-xs font-medium tracking-wider text-muted-foreground"
-          htmlFor="operation-status-filter"
-        >
-          Status
+      <AdminToolbar label="Operation filters">
+        <AdminToolbarField label="Status" htmlFor="operation-status-filter">
           <Select
             id="operation-status-filter"
-            className="mt-1 min-h-11"
+            className="min-h-11"
             value={status}
             onChange={(event) => setParam('status', event.target.value === 'all' ? null : event.target.value)}
           >
@@ -406,15 +398,11 @@ export default function AdminOperations() {
               </option>
             ))}
           </Select>
-        </label>
-        <label
-          className="text-xs font-medium tracking-wider text-muted-foreground"
-          htmlFor="operation-kind-filter"
-        >
-          Kind
+        </AdminToolbarField>
+        <AdminToolbarField label="Kind" htmlFor="operation-kind-filter">
           <Select
             id="operation-kind-filter"
-            className="mt-1 min-h-11"
+            className="min-h-11"
             value={kind}
             onChange={(event) => setParam('kind', event.target.value === 'all' ? null : event.target.value)}
           >
@@ -425,15 +413,11 @@ export default function AdminOperations() {
               </option>
             ))}
           </Select>
-        </label>
-        <label
-          className="text-xs font-medium tracking-wider text-muted-foreground"
-          htmlFor="operation-limit-filter"
-        >
-          Page size
+        </AdminToolbarField>
+        <AdminToolbarField label="Page size" htmlFor="operation-limit-filter">
           <Select
             id="operation-limit-filter"
-            className="mt-1 min-h-11"
+            className="min-h-11"
             value={String(limit)}
             onChange={(event) => setParam('limit', event.target.value)}
           >
@@ -443,8 +427,8 @@ export default function AdminOperations() {
               </option>
             ))}
           </Select>
-        </label>
-      </form>
+        </AdminToolbarField>
+      </AdminToolbar>
 
       {!operations.data && operations.isPending && (
         <p role="status" className="text-sm">
@@ -465,70 +449,64 @@ export default function AdminOperations() {
         </p>
       )}
       {operations.data && rows.length === 0 && (
-        <CardX size="medium" className={CARD_SURFACE}>
+        <AdminPanel title="Operation ledger" count={0}>
           <Empty description="No Operations match the current filters." />
-        </CardX>
+        </AdminPanel>
       )}
       {operations.data && rows.length > 0 && (
-        <CardX
-          size="medium"
-          className={CARD_SURFACE}
-          contentClassName="p-0"
-          segmented
-          title={'Operation ledger · ' + String(rows.length)}
-        >
+        <AdminPanel title="Operation ledger" count={rows.length} flush>
           <div className="overflow-x-auto">
             <table data-stack data-slot="operations-table" className="w-full text-sm">
               <caption className="sr-only">Recorded Operations</caption>
               <thead>
-                <tr className="border-b">
-                  <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                <tr className="border-b border-border/60">
+                  <th scope="col" className={ADMIN_TH}>
                     Task
                   </th>
-                  <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                  <th scope="col" className={ADMIN_TH}>
                     Kind
                   </th>
-                  <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                  <th scope="col" className={ADMIN_TH}>
                     Status
                   </th>
-                  <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                  <th scope="col" className={ADMIN_TH}>
                     Progress
                   </th>
-                  <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                  <th scope="col" className={ADMIN_TH}>
                     Started
                   </th>
-                  <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                  <th scope="col" className={ADMIN_TH}>
                     Finished
                   </th>
                 </tr>
               </thead>
               <tbody>
                 {rows.map((operation) => (
-                  <tr key={operation.operationId} className="border-b border-border/60 align-top">
-                    <th scope="row" data-label="Task" className="min-w-0 px-3 py-3 text-left font-normal">
+                  <tr key={operation.operationId} className={ADMIN_ROW}>
+                    <th scope="row" data-label="Task" className={ADMIN_TD + ' min-w-0 text-left font-normal'}>
                       <Link
                         className="inline-flex min-h-11 items-center underline underline-offset-4"
                         to={'/admin/operations/' + operation.operationId}
                       >
                         {shortId(operation.operationId)}
                       </Link>
-                      <span className="block text-xs text-muted-foreground">
+                      <span className={'block ' + ADMIN_SECONDARY}>
                         {formatObservedAt(operation.createdAt)}
                       </span>
                     </th>
-                    <td data-label="Kind" className="min-w-0 px-3 py-3">
+                    <td data-label="Kind" className={ADMIN_TD + ' min-w-0'}>
                       {operationKindLabel(operation.kind)}
                     </td>
-                    <td data-label="Status" className="min-w-0 px-3 py-3">
+                    <td data-label="Status" className={ADMIN_TD + ' min-w-0'}>
                       <OperationStatus operation={operation} />
                     </td>
-                    <td data-label="Progress" className="min-w-0 px-3 py-3">
+                    <td data-label="Progress" className={ADMIN_TD + ' min-w-0'}>
                       <OperationProgress operation={operation} />
                     </td>
-                    <td data-label="Started" className="min-w-0 px-3 py-3">
+                    <td data-label="Started" className={ADMIN_TD + ' min-w-0'}>
                       {operation.startedAt ? formatObservedAt(operation.startedAt) : 'Not started yet'}
                     </td>
-                    <td data-label="Finished" className="min-w-0 px-3 py-3">
+                    <td data-label="Finished" className={ADMIN_TD + ' min-w-0'}>
                       {operation.finishedAt ? formatObservedAt(operation.finishedAt) : 'Not finished yet'}
                     </td>
                   </tr>
@@ -536,7 +514,7 @@ export default function AdminOperations() {
               </tbody>
             </table>
           </div>
-        </CardX>
+        </AdminPanel>
       )}
       {operations.data && rows.length > 0 && (
         <p className="text-xs text-muted-foreground">
@@ -606,7 +584,7 @@ function CancelPanel({ detail }: { detail: { operation: OperationSummary; cancel
   }
 
   return (
-    <CardX size="medium" className={CARD_SURFACE} title="Cancel this task">
+    <AdminPanel title="Cancel this task">
       <div className="space-y-3">
         <p className="text-sm text-muted-foreground">
           Cancelling asks the Server to stop this task. It never deletes recorded history, and it is not a
@@ -656,7 +634,7 @@ function CancelPanel({ detail }: { detail: { operation: OperationSummary; cancel
         )}
         <FormFeedbackNote feedback={feedback} />
       </div>
-    </CardX>
+    </AdminPanel>
   )
 }
 
@@ -672,14 +650,15 @@ export function AdminOperationDetailPage() {
   if (notFound) {
     return (
       <section className="w-full min-w-0 space-y-3">
-        <h1 className={ADMIN_PAGE_TITLE}>Operation not found</h1>
-        <p className="text-sm text-muted-foreground">
-          The Server has no Operation with this id. It may never have existed, or the ledger may have been
-          trimmed by retention.
-        </p>
-        <Link className="inline-flex min-h-11 items-center underline underline-offset-4" to="/admin/operations">
-          Back to Operations
-        </Link>
+        <AdminPageHeader
+          title="Operation not found"
+          description="The Server has no Operation with this id. It may never have existed, or the ledger may have been trimmed by retention."
+          actions={
+            <Link className="inline-flex min-h-11 items-center underline underline-offset-4" to="/admin/operations">
+              Back to Operations
+            </Link>
+          }
+        />
       </section>
     )
   }
@@ -687,7 +666,7 @@ export function AdminOperationDetailPage() {
   if (!operation.data) {
     return (
       <section className="w-full min-w-0 space-y-3">
-        <h1 className={ADMIN_PAGE_TITLE}>Operation detail</h1>
+        <AdminPageHeader title="Operation detail" />
         <p role={operation.isError ? 'alert' : 'status'} className="flex flex-wrap items-center gap-2 text-sm">
           <StatusBadge status={operation.isError ? 'Error' : 'Starting'} tone={operation.isError ? 'error' : 'neutral'} />
           {/* A pending read has no error to report, so it never borrows the
@@ -710,16 +689,15 @@ export function AdminOperationDetailPage() {
 
   return (
     <section className="w-full min-w-0 space-y-4">
-      <div className="space-y-3">
-        <h1 className={ADMIN_PAGE_TITLE}>Operation detail</h1>
-        <p className="text-sm text-muted-foreground">
-          The recorded task, its progress, and the outcome the Server wrote. This page is read-and-command
-          only: it never deletes the task, its history, or anything the task touched.
-        </p>
-        <Link className="inline-flex min-h-11 items-center underline underline-offset-4" to="/admin/operations">
-          Back to Operations
-        </Link>
-      </div>
+      <AdminPageHeader
+        title="Operation detail"
+        description="The recorded task, its progress, and the outcome the Server wrote. This page is read-and-command only: it never deletes the task, its history, or anything the task touched."
+        actions={
+          <Link className="inline-flex min-h-11 items-center underline underline-offset-4" to="/admin/operations">
+            Back to Operations
+          </Link>
+        }
+      />
 
       {operation.isRefetchError && (
         <p role="alert" className="text-sm">
@@ -727,7 +705,7 @@ export function AdminOperationDetailPage() {
         </p>
       )}
 
-      <CardX size="medium" className={CARD_SURFACE} title="Recorded task">
+      <AdminPanel title="Recorded task">
         <div className="space-y-3">
           <OperationProgress operation={summary} />
           <DetailList>
@@ -771,9 +749,9 @@ export function AdminOperationDetailPage() {
             outcome it stops tracking a percentage, so the outcome and the duration above are authoritative.
           </p>
         </div>
-      </CardX>
+      </AdminPanel>
 
-      <CardX size="medium" className={CARD_SURFACE} title="Recorded outcome">
+      <AdminPanel title="Recorded outcome">
         <div className="space-y-3">
           <div className="space-y-2">
             <h2 className={ADMIN_SECTION_TITLE}>Warnings</h2>
@@ -802,7 +780,7 @@ export function AdminOperationDetailPage() {
             secrets never reach this page.
           </p>
         </div>
-      </CardX>
+      </AdminPanel>
 
       <CancelPanel detail={detail} />
     </section>

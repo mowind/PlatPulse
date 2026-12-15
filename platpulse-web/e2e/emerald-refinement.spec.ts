@@ -124,13 +124,12 @@ test('refinement scenarios and measured evidence', async ({ page }, info) => {
       const list = geometry.find(item => item.slot === 'tabs-list' && item.ariaLabel === 'Network filter')!
       expect(list.height).toBe(32)
       // Measured inside the open Sort & filter surface (#232). The sort order and
-      // the two status filters are now the panel's ordinary Emerald controls -
-      // a 44px box with its 1px border - not the toolbar row's compact recipe
-      // that paints a 32px surface inside a 44px target with two 6px transparent
-      // borders. The row keeps that recipe on the controls that are still there:
-      // the 32px pill list and its 26px triggers, asserted above.
+      // the two status filters keep their 44px touch box across viewports while
+      // painting a 36px visual height on desktop (>= 1024px) via transparent
+      // vertical borders and 42px (within the 1px border) on narrower viewports.
       expect(geometry.filter(item => item.slot === 'select').map(item => item.height)).toEqual([44, 44, 44])
-      expect(geometry.filter(item => item.slot === 'select').map(item => item.paintedHeight)).toEqual([42, 42, 42])
+      const expectedSelectPainted = (page.viewportSize()?.width ?? 0) >= 1024 ? [36, 36, 36] : [42, 42, 42]
+      expect(geometry.filter(item => item.slot === 'select').map(item => item.paintedHeight)).toEqual(expectedSelectPainted)
       expect(geometry.find(item => item.slot === 'theme-toggle')?.height).toBe(44)
       expect(geometry.find(item => item.slot === 'theme-toggle')?.paintedHeight).toBe(32)
       expect(geometry.find(item => item.slot === 'admin-action')?.height).toBe(44)

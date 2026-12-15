@@ -83,12 +83,12 @@ test.describe('Disposable Server Incident acceptance', () => {
 
       // Real Server projection populates the list.
       await gotoAuthenticated(page, server.baseUrl, '/admin/alerts/incidents')
-      await expect(page.getByText(/Incident history · 2 of 2/)).toBeVisible()
+      await expectIncidentHistoryCount(page, '2 of 2')
       await expect(page.getByText('Awaiting acknowledgment', { exact: true })).toHaveCount(2)
 
       // URL rule filter is honored end-to-end (regression: rule_key was ignored).
       await gotoAuthenticated(page, server.baseUrl, '/admin/alerts/incidents?rule=node.rpc_unreachable')
-      await expect(page.getByText(/Incident history · 2 of 2/)).toBeVisible()
+      await expectIncidentHistoryCount(page, '2 of 2')
       await gotoAuthenticated(page, server.baseUrl, '/admin/alerts/incidents?rule=agent.offline')
       // A fresh Server route load can take a moment to settle; the empty state
       // is the point of this assertion, not the first paint.
@@ -104,11 +104,11 @@ test.describe('Disposable Server Incident acceptance', () => {
         server.baseUrl,
         '/admin/alerts/incidents?subject=node&subject_key=' + encodeURIComponent(SUBJECT_KEY),
       )
-      await expect(page.getByText(/Incident history · 2 of 2/)).toBeVisible()
+      await expectIncidentHistoryCount(page, '2 of 2')
       await expect(page.getByText('Subject key ' + SUBJECT_KEY)).toBeVisible()
       await page.getByRole('button', { name: 'Clear subject' }).click()
       await expect(page.getByText('Subject key ' + SUBJECT_KEY)).toHaveCount(0)
-      await expect(page.getByText(/Incident history · 2 of 2/)).toBeVisible()
+      await expectIncidentHistoryCount(page, '2 of 2')
       await gotoAuthenticated(
         page,
         server.baseUrl,
@@ -250,7 +250,7 @@ test.describe('Disposable Server Incident acceptance', () => {
             await page.setViewportSize(viewport)
             await page.emulateMedia({ colorScheme })
             await gotoAuthenticated(page, server.baseUrl, '/admin/alerts/incidents')
-            await expect(page.getByText(/Incident history · 2 of 2/)).toBeVisible()
+            await expectIncidentHistoryCount(page, '2 of 2')
             await expectNoHorizontalOverflow(page)
 
             const disclosure = page.getByRole('button', {
@@ -409,6 +409,14 @@ async function gotoAuthenticated(page: Page, baseUrl: string, path: string): Pro
   await page.goto(baseUrl + path)
 }
 
+async function expectIncidentHistoryCount(page: Page, expectedCount: string) {
+  const panel = page
+    .locator('[data-slot="admin-panel"]')
+    .filter({ has: page.getByRole('heading', { level: 2, name: 'Incident history' }) })
+  await expect(panel.getByRole('heading', { level: 2, name: 'Incident history' })).toBeVisible()
+  await expect(panel.locator('[data-slot="admin-panel-count"]')).toHaveText(expectedCount)
+}
+
 /** A fresh load of the current protected route, re-authenticating if needed. */
 async function reloadAuthenticated(page: Page, baseUrl: string): Promise<void> {
   const target = page.url()
@@ -430,7 +438,7 @@ async function loginToDisposableServer(
   await page.context().clearCookies()
   await page.goto(baseUrl + '/login')
   await page.getByLabel('Username').fill(username)
-  await page.getByLabel('Password').fill(password)
+  await page.getByLabel('Password', { exact: true }).fill(password)
   await page.getByRole('button', { name: 'Sign in' }).click()
   await expect(page.getByRole('region', { name: 'Home' })).toBeVisible()
 }
