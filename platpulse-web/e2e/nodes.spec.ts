@@ -44,7 +44,7 @@ test.describe('Owner Node inventory (PAGE-ADMIN-NODES)', () => {
     // Node B: its RPC failure is only in stale evidence, so it is Unknown with
     // its own Stale/Mismatched dimensions and that last failure named.
     const nodeBRow = page.getByRole('row', { name: /Node B \(private\)/ })
-    await expect(nodeBRow).toContainText('unknown')
+    await expect(nodeBRow).toContainText('Unknown')
     await expect(nodeBRow).toContainText('observations are stale; last RPC observation failed')
     await expect(nodeBRow).toContainText('Stale')
     await expect(nodeBRow).toContainText('Mismatched')

@@ -1,12 +1,11 @@
-import { useEffect, useId, useMemo, useRef, useState } from 'react'
-import type { ECharts } from 'echarts/core'
+import { useId, useMemo } from 'react'
 import { useIsDark } from '../lib/useIsDark'
 import type { MetricChartGeometry } from '../metricHistory'
-import { loadECharts } from './echartsCore'
 import {
   metricHistoryChartOption,
   metricHistoryChartTelemetry,
 } from './metricHistoryChartOption'
+import { useEChartsSvgChart } from './useEChartsSvgChart'
 
 export type MetricHistoryChartProps = {
   label: string
@@ -31,9 +30,6 @@ export default function MetricHistoryChart({
   axisFormat,
   valueFormat,
 }: MetricHistoryChartProps) {
-  const container = useRef<HTMLDivElement>(null)
-  const chart = useRef<ECharts | null>(null)
-  const [failed, setFailed] = useState(false)
   const dark = useIsDark()
   const descId = 'metric-history-chart-desc-' + useId().replaceAll(':', '')
 
@@ -57,68 +53,12 @@ export default function MetricHistoryChart({
     [label, fromMs, toMs, gaps, geometry, axisFormat, valueFormat, dark],
   )
 
-  const optionRef = useRef(option)
-  optionRef.current = option
-
-  useEffect(() => {
-    const element = container.current
-    if (!element) return undefined
-    let disposed = false
-    let instance: ECharts | null = null
-    let zr: ReturnType<ECharts['getZr']> | null = null
-    let observer: ResizeObserver | null = null
-
-    const dismissOutside = (event: PointerEvent) => {
-      if (event.target instanceof Node && !element.contains(event.target)) {
-        instance?.dispatchAction?.({ type: 'hideTip' })
-      }
-    }
-    const onBlankClick = (event: { target?: unknown }) => {
-      if (!event?.target) {
-        instance?.dispatchAction?.({ type: 'hideTip' })
-      }
-    }
-    document.addEventListener('pointerdown', dismissOutside)
-
-    loadECharts()
-      .then((core) => {
-        if (disposed || !container.current) return
-        instance = core.init(container.current, undefined, { renderer: 'svg' })
-        chart.current = instance
-        instance.setOption(optionRef.current, { notMerge: true })
-        zr = instance.getZr?.() ?? null
-        zr?.on('click', onBlankClick)
-        observer =
-          typeof ResizeObserver === 'undefined'
-            ? null
-            : new ResizeObserver(() => {
-                instance?.resize()
-              })
-        observer?.observe(container.current)
-      })
-      .catch(() => {
-        if (!disposed) setFailed(true)
-      })
-
-    return () => {
-      disposed = true
-      document.removeEventListener('pointerdown', dismissOutside)
-      observer?.disconnect()
-      zr?.off?.('click', onBlankClick)
-      instance?.dispose()
-      chart.current = null
-    }
-  }, [])
-
-  useEffect(() => {
-    chart.current?.setOption(option, { notMerge: true })
-  }, [option])
+  const { container, failed } = useEChartsSvgChart(option)
 
   return (
     <div className="mt-3">
       <div
-        ref={container}
-        className="h-44 w-full"
+        className="relative h-44 w-full"
         role="img"
         aria-label={ariaLabel}
         aria-describedby={descId}
@@ -131,15 +71,20 @@ export default function MetricHistoryChart({
         data-whiskers={String(telemetry.whiskers)}
         data-points={String(telemetry.points)}
         data-gap-crossed={String(telemetry.gapCrossed)}
-      />
+      >
+        <div ref={container} aria-hidden="true" className="h-full w-full" />
+        {failed && (
+          <p
+            role="status"
+            className="absolute inset-0 flex items-center justify-center text-xs text-muted-foreground"
+          >
+            Unable to load chart renderer.
+          </p>
+        )}
+      </div>
       <p id={descId} className="sr-only">
         {description}
       </p>
-      {failed && (
-        <p role="status" className="text-xs text-muted-foreground">
-          Unable to load chart renderer.
-        </p>
-      )}
     </div>
   )
 }

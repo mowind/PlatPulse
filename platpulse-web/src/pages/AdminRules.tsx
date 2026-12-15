@@ -27,7 +27,6 @@ import type {
   RuleStateDto,
 } from '../api/generated'
 import {
-  ADMIN_PAGE_TITLE,
   ADMIN_ROW,
   ADMIN_TD,
   ADMIN_TH,
@@ -406,7 +405,7 @@ function OverridesCard({
                       <th scope="row" data-label="Scope" className={ADMIN_TD + ' min-w-0 font-medium'}>
                         {override.scopeKind}: <span className="break-all">{override.scopeValue}</span>
                       </th>
-                      <td data-label="Enabled" className="min-w-0 px-3 py-2">
+                      <td data-label="Enabled" className={ADMIN_TD + ' min-w-0'}>
                         <InheritedOrValue
                           value={
                             override.enabled === null || override.enabled === undefined
@@ -417,12 +416,12 @@ function OverridesCard({
                           }
                         />
                       </td>
-                      <td data-label="Severity" className="min-w-0 px-3 py-2">
+                      <td data-label="Severity" className={ADMIN_TD + ' min-w-0'}>
                         <InheritedOrValue
                           value={override.severity === null || override.severity === undefined ? null : severityLabel(override.severity)}
                         />
                       </td>
-                      <td data-label="Condition" className="min-w-0 px-3 py-2">
+                      <td data-label="Condition" className={ADMIN_TD + ' min-w-0'}>
                         <InheritedOrValue
                           value={
                             override.condition === null || override.condition === undefined
@@ -431,8 +430,8 @@ function OverridesCard({
                           }
                         />
                       </td>
-                      <td data-label="Updated" className="min-w-0 px-3 py-2">{formatObservedAt(override.updatedAt)}</td>
-                      <td data-label="Action" className="min-w-0 px-3 py-2">
+                      <td data-label="Updated" className={ADMIN_TD + ' min-w-0'}>{formatObservedAt(override.updatedAt)}</td>
+                      <td data-label="Action" className={ADMIN_TD + ' min-w-0'}>
                         {confirmingDelete === key ? (
                           <span
                             className="flex flex-wrap items-center gap-2"
@@ -790,19 +789,18 @@ export function AdminRuleDetailPage() {
   if (notFound) {
     return (
       <section className="w-full min-w-0 space-y-4">
-        <div className="space-y-1">
-          <h1 className={ADMIN_PAGE_TITLE}>Alert Rule not found</h1>
-          <p className="text-sm text-muted-foreground">
-            No typed Rule matches {ruleKey}. Rules are the fixed catalog the Server build ships;
-            arbitrary DSL is never accepted.
-          </p>
-        </div>
-        <Link
-          className="inline-flex min-h-11 items-center text-sm font-medium underline-offset-4 hover:underline"
-          to="/admin/alerts/rules"
-        >
-          Back to Alert Rules
-        </Link>
+        <AdminPageHeader
+          title="Alert Rule not found"
+          description={`No typed Rule matches ${ruleKey}. Rules are the fixed catalog the Server build ships; arbitrary DSL is never accepted.`}
+          actions={
+            <Link
+              className="inline-flex min-h-11 items-center text-sm font-medium underline-offset-4 hover:underline"
+              to="/admin/alerts/rules"
+            >
+              Back to Alert Rules
+            </Link>
+          }
+        />
       </section>
     )
   }
@@ -810,26 +808,28 @@ export function AdminRuleDetailPage() {
   if (!rule || !draft) {
     return (
       <section className="w-full min-w-0 space-y-4">
-        <div className="space-y-1">
-          <h1 className={ADMIN_PAGE_TITLE}>Alert Rule detail</h1>
-          <p className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground" role="status">
-            <StatusBadge status={query.isError ? 'Error' : 'Starting'} tone={query.isError ? 'error' : 'neutral'} />{' '}
-            {query.isError
-              ? errorMessage(query.error, 'Unable to load the Alert Rule')
-              : 'Loading the Alert Rule…'}
-          </p>
-          {query.isError && (
-            <Button variant="link" size="sm" onClick={() => void query.refetch()}>
-              Try again
-            </Button>
-          )}
-        </div>
-        <Link
-          className="inline-flex min-h-11 items-center text-sm font-medium underline-offset-4 hover:underline"
-          to="/admin/alerts/rules"
-        >
-          Back to Alert Rules
-        </Link>
+        <AdminPageHeader
+          title="Alert Rule detail"
+          actions={
+            <Link
+              className="inline-flex min-h-11 items-center text-sm font-medium underline-offset-4 hover:underline"
+              to="/admin/alerts/rules"
+            >
+              Back to Alert Rules
+            </Link>
+          }
+        />
+        <p className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground" role="status">
+          <StatusBadge status={query.isError ? 'Error' : 'Starting'} tone={query.isError ? 'error' : 'neutral'} />{' '}
+          {query.isError
+            ? errorMessage(query.error, 'Unable to load the Alert Rule')
+            : 'Loading the Alert Rule…'}
+        </p>
+        {query.isError && (
+          <Button variant="link" size="sm" onClick={() => void query.refetch()}>
+            Try again
+          </Button>
+        )}
       </section>
     )
   }

@@ -1651,8 +1651,8 @@ function HealthPanel({ node }: { node: AdminNodeDetailDto }) {
             )}
           </DetailItem>
           <DetailItem label="Current head">
-            <span className="font-bold leading-none tracking-tight">
-              {node.current_head ?? 'Unknown'}
+            <span className="font-bold leading-none tracking-tight tabular-nums">
+              {node.current_head == null ? 'Unknown' : node.current_head.toLocaleString('en-US')}
             </span>
           </DetailItem>
           <DetailItem label="Last-good head">

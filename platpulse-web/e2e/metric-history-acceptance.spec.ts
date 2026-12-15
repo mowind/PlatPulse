@@ -333,7 +333,7 @@ test.describe('Raw Node metric history (issue #213)', () => {
         )
         await expect(panel.getByText('Investigation horizon')).toBeVisible()
         await expect(panel.locator('[data-slot=\'metric-history-buckets\']')).toHaveCount(0)
-        await expect(panel.locator('[data-slot=\'metric-history-bucket\']')).toHaveCount(0)
+        await expect(panel.locator('[data-slot=\'metric-history-chart\']')).toHaveAttribute('data-buckets', '0')
         await expect(panel.getByRole('button', { name: 'Load older points' })).toHaveCount(0)
 
         // The pause is drawn as an undrawn band, and the line is broken at it:

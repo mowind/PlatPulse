@@ -29,7 +29,6 @@ import {
   type FormFeedback,
 } from './notificationShared'
 import {
-  ADMIN_PAGE_TITLE,
   ADMIN_ROW,
   ADMIN_SECONDARY,
   ADMIN_TD,
@@ -420,15 +419,17 @@ export function AdminNotificationDeliveryDetailPage() {
   if (notFound) {
     return (
       <div className="space-y-6">
-        <h1 className={ADMIN_PAGE_TITLE}>Notification Delivery not found</h1>
-        <p className="text-sm text-muted-foreground">
-          The Server has no notification delivery with this id. It may have been pruned, or the link is stale.
-        </p>
-        <Link
-          className="inline-flex min-h-11 items-center text-sm font-medium underline-offset-4 hover:underline"
-          to="/admin/notifications/deliveries">
-          Back to notification deliveries
-        </Link>
+        <AdminPageHeader
+          title="Notification Delivery not found"
+          description="The Server has no notification delivery with this id. It may have been pruned, or the link is stale."
+          actions={
+            <Link
+              className="inline-flex min-h-11 items-center text-sm font-medium underline-offset-4 hover:underline"
+              to="/admin/notifications/deliveries">
+              Back to notification deliveries
+            </Link>
+          }
+        />
       </div>
     )
   }

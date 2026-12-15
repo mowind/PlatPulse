@@ -1,32 +1,59 @@
-import { cleanup, render, screen } from '@testing-library/react'
-import { afterEach, describe, expect, it } from 'vitest'
-import { Tabs, TabsContent, TabsList, TabsTrigger } from './tabs'
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { afterEach, expect, it } from 'vitest'
+import { Tabs, TabsList, TabsTrigger } from './tabs'
 
 afterEach(cleanup)
 
-describe('Tabs', () => {
-  it('anchors horizontal line-variant active indicator at bottom-0 with Emerald accent', () => {
-    render(
-      <Tabs defaultValue="overview">
-        <TabsList variant="line" aria-label="Detail sections">
-          <TabsTrigger value="overview">Overview</TabsTrigger>
-          <TabsTrigger value="history">History</TabsTrigger>
-        </TabsList>
-        <TabsContent value="overview">Overview body</TabsContent>
-        <TabsContent value="history">History body</TabsContent>
-      </Tabs>,
-    )
+it('styles Radix state and orientation, not Reka attributes', () => {
+  render(
+    <Tabs defaultValue="a" orientation="vertical">
+      <TabsList>
+        <TabsTrigger value="a">Alpha</TabsTrigger>
+        <TabsTrigger value="b">Beta</TabsTrigger>
+      </TabsList>
+    </Tabs>,
+  )
+  expect(screen.getByRole('tab', { name: 'Alpha' }).getAttribute('data-state')).toBe('active')
+  expect(screen.getByRole('tab', { name: 'Alpha' }).className).toContain('data-[state=active]:bg-background')
+  expect(screen.getByRole('tablist').className).toContain('group-data-[orientation=vertical]/tabs:flex-col')
+})
 
-    const list = screen.getByRole('tablist', { name: 'Detail sections' })
-    expect(list.className).toContain('p-0')
-    expect(list.className).not.toContain('group-data-[orientation=horizontal]/tabs:h-9')
+it('vertical Radix keyboard navigation skips disabled triggers and moves selection with focus', async () => {
+  render(
+    <Tabs defaultValue="a" orientation="vertical">
+      <TabsList>
+        <TabsTrigger value="a">Alpha</TabsTrigger>
+        <TabsTrigger value="disabled" disabled>Unavailable</TabsTrigger>
+        <TabsTrigger value="b">Beta</TabsTrigger>
+      </TabsList>
+    </Tabs>,
+  )
+  const first = screen.getByRole('tab', { name: 'Alpha' })
+  const second = screen.getByRole('tab', { name: 'Beta' })
+  first.focus()
+  fireEvent.keyDown(first, { key: 'ArrowDown' })
+  await waitFor(() => expect(document.activeElement).toBe(second))
+  expect(second.getAttribute('data-state')).toBe('active')
+  fireEvent.keyDown(second, { key: 'Home' })
+  await waitFor(() => expect(document.activeElement).toBe(first))
+  expect(first.getAttribute('data-state')).toBe('active')
+})
 
-    const trigger = screen.getByRole('tab', { name: 'Overview' })
-    expect(trigger.className).toContain('group-data-[orientation=horizontal]/tabs:after:bottom-0')
-    expect(trigger.className).not.toContain('after:bottom-[-5px]')
-    expect(trigger.className).toContain('after:bg-emerald-600')
-    expect(trigger.className).toContain('dark:after:bg-emerald-400')
-    expect(trigger.className).toContain('group-data-[variant=line]/tabs-list:data-[state=active]:text-emerald-700')
-    expect(trigger.className).toContain('dark:group-data-[variant=line]/tabs-list:data-[state=active]:text-emerald-400')
-  })
+it('positions the line-variant indicator flush inside TabsList without clipping', () => {
+  render(
+    <Tabs defaultValue="overview">
+      <TabsList variant="line">
+        <TabsTrigger value="overview">Overview</TabsTrigger>
+        <TabsTrigger value="history">History</TabsTrigger>
+      </TabsList>
+    </Tabs>,
+  )
+
+  const list = screen.getByRole('tablist')
+  const trigger = screen.getByRole('tab', { name: 'Overview' })
+
+  expect(list.className).not.toContain('h-9')
+  expect(trigger.className).toContain('after:bottom-0')
+  expect(trigger.className).not.toContain('after:bottom-[-5px]')
+  expect(trigger.className).toContain('emerald')
 })

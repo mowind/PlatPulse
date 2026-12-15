@@ -14,7 +14,6 @@ import {
   shortId,
 } from './notificationShared'
 import {
-  ADMIN_PAGE_TITLE,
   ADMIN_ROW,
   ADMIN_SECONDARY,
   ADMIN_TD,
@@ -239,15 +238,17 @@ export function AdminNotificationEventDetailPage() {
   if (notFound) {
     return (
       <div className="space-y-6">
-        <h1 className={ADMIN_PAGE_TITLE}>Notification Event not found</h1>
-        <p className="text-sm text-muted-foreground">
-          The Server has no notification event with this id. It may have been pruned, or the link is stale.
-        </p>
-        <Link
-          className="inline-flex min-h-11 items-center text-sm font-medium underline-offset-4 hover:underline"
-          to="/admin/notifications/events">
-          Back to notification events
-        </Link>
+        <AdminPageHeader
+          title="Notification Event not found"
+          description="The Server has no notification event with this id. It may have been pruned, or the link is stale."
+          actions={
+            <Link
+              className="inline-flex min-h-11 items-center text-sm font-medium underline-offset-4 hover:underline"
+              to="/admin/notifications/events">
+              Back to notification events
+            </Link>
+          }
+        />
       </div>
     )
   }

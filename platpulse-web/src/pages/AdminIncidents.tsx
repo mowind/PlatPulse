@@ -23,7 +23,8 @@ import type {
 } from '../api/generated'
 import { DetailItem, DetailList } from '../components/DetailList'
 import {
-  ADMIN_PAGE_TITLE,
+  ADMIN_ROW,
+  ADMIN_TD,
   ADMIN_TH,
   AdminPageHeader,
   AdminPanel,
@@ -816,8 +817,8 @@ function IncidentListRow({
   }
   return (
     <>
-      <tr className="border-b border-border/60 align-top">
-        <th scope="row" data-label="Incident" className="min-w-0 px-3 py-3 text-left">
+      <tr className={ADMIN_ROW}>
+        <th scope="row" data-label="Incident" className={ADMIN_TD + ' min-w-0 text-left'}>
           <Button
             ref={disclosureRef}
             variant="ghost"
@@ -841,7 +842,7 @@ function IncidentListRow({
             Opened {formatObservedAt(incident.openedAt)}
           </small>
         </th>
-        <td data-label="Subject" className="min-w-0 px-3 py-3">
+        <td data-label="Subject" className={ADMIN_TD + ' min-w-0'}>
           <span className="text-sm">
             {subjectKindLabel(incident.subjectKind)} · <span className="break-all">{incident.subjectKey}</span>
           </span>
@@ -851,14 +852,14 @@ function IncidentListRow({
             </small>
           )}
         </td>
-        <td data-label="Rule" className="min-w-0 px-3 py-3">
+        <td data-label="Rule" className={ADMIN_TD + ' min-w-0'}>
           <span className="break-all text-sm">{incident.ruleKey}</span>
           <small className="mt-0.5 block text-[11px] text-muted-foreground">v{incident.ruleVersion}</small>
         </td>
-        <td data-label="Severity" className="min-w-0 px-3 py-3">
+        <td data-label="Severity" className={ADMIN_TD + ' min-w-0'}>
           <StatusBadge status={severityLabel(incident.severity)} tone={severityTone(incident.severity)} />
         </td>
-        <td data-label="State" className="min-w-0 px-3 py-3">
+        <td data-label="State" className={ADMIN_TD + ' min-w-0'}>
           <StatusBadge status={stateLabel(incident.state)} tone={stateTone(incident.state)} />
           {incident.resolvedAt && (
             <small className="mt-0.5 block text-[11px] text-muted-foreground">
@@ -866,10 +867,10 @@ function IncidentListRow({
             </small>
           )}
         </td>
-        <td data-label="Sequence" className="min-w-0 px-3 py-3">
+        <td data-label="Sequence" className={ADMIN_TD + ' min-w-0'}>
           <span className="font-bold leading-none tracking-tight">{incident.sequence}</span>
         </td>
-        <td data-label="Acknowledgment" className="min-w-0 px-3 py-3">
+        <td data-label="Acknowledgment" className={ADMIN_TD + ' min-w-0'}>
           {acknowledgment ? (
             <>
               <StatusBadge status="Acknowledged" tone="ok" />
@@ -881,7 +882,7 @@ function IncidentListRow({
             <StatusBadge status="Awaiting acknowledgment" tone="warning" />
           )}
         </td>
-        <td data-label="Evidence" className="min-w-0 px-3 py-3">
+        <td data-label="Evidence" className={ADMIN_TD + ' min-w-0'}>
           <Button variant="link" size="sm" onClick={onToggle} aria-expanded={expanded} aria-controls={detailId}>
             {expanded ? 'Hide evidence' : 'Show evidence'}
           </Button>
@@ -940,19 +941,18 @@ export function AdminIncidentDetailPage() {
   if (notFound) {
     return (
       <section className="w-full min-w-0 space-y-4">
-        <div className="space-y-1">
-          <h1 className={ADMIN_PAGE_TITLE}>Incident not found</h1>
-          <p className="text-sm text-muted-foreground">
-            No Incident matches {incidentId}. Incidents are never hand-created, and a recovered
-            occurrence keeps its own record.
-          </p>
-        </div>
-        <Link
-          className="inline-flex min-h-11 items-center text-sm font-medium underline-offset-4 hover:underline"
-          to="/admin/alerts/incidents"
-        >
-          Back to Incidents
-        </Link>
+        <AdminPageHeader
+          title="Incident not found"
+          description={`No Incident matches ${incidentId}. Incidents are never hand-created, and a recovered occurrence keeps its own record.`}
+          actions={
+            <Link
+              className="inline-flex min-h-11 items-center text-sm font-medium underline-offset-4 hover:underline"
+              to="/admin/alerts/incidents"
+            >
+              Back to Incidents
+            </Link>
+          }
+        />
       </section>
     )
   }
@@ -960,28 +960,30 @@ export function AdminIncidentDetailPage() {
   if (!query.data) {
     return (
       <section className="w-full min-w-0 space-y-4">
-        <div className="space-y-1">
-          <h1 className={ADMIN_PAGE_TITLE}>Incident detail</h1>
-          <p className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground" role="status">
-            <StatusBadge status={query.isError ? 'Error' : 'Starting'} tone={query.isError ? 'error' : 'neutral'} />{' '}
-            {query.isError
-              ? query.error instanceof Error
-                ? query.error.message
-                : 'Unable to load the Incident'
-              : 'Loading the Incident…'}
-          </p>
-          {query.isError && (
-            <Button variant="link" size="sm" onClick={() => void query.refetch()}>
-              Try again
-            </Button>
-          )}
-        </div>
-        <Link
-          className="inline-flex min-h-11 items-center text-sm font-medium underline-offset-4 hover:underline"
-          to="/admin/alerts/incidents"
-        >
-          Back to Incidents
-        </Link>
+        <AdminPageHeader
+          title="Incident detail"
+          actions={
+            <Link
+              className="inline-flex min-h-11 items-center text-sm font-medium underline-offset-4 hover:underline"
+              to="/admin/alerts/incidents"
+            >
+              Back to Incidents
+            </Link>
+          }
+        />
+        <p className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground" role="status">
+          <StatusBadge status={query.isError ? 'Error' : 'Starting'} tone={query.isError ? 'error' : 'neutral'} />{' '}
+          {query.isError
+            ? query.error instanceof Error
+              ? query.error.message
+              : 'Unable to load the Incident'
+            : 'Loading the Incident…'}
+        </p>
+        {query.isError && (
+          <Button variant="link" size="sm" onClick={() => void query.refetch()}>
+            Try again
+          </Button>
+        )}
       </section>
     )
   }
@@ -998,14 +1000,18 @@ export function AdminIncidentDetailPage() {
 
   return (
     <section className="w-full min-w-0 space-y-4">
-      <div className="space-y-1">
-        <h1 className={ADMIN_PAGE_TITLE}>Incident {shortId(incident.incidentId)}</h1>
-        <p className="text-xs text-muted-foreground break-all">{incident.incidentId}</p>
-        <p className="text-sm text-muted-foreground">
-          One Incident occurrence for {subjectKindLabel(incident.subjectKind)} {incident.subjectKey} on
-          Rule {incident.ruleKey} v{incident.ruleVersion}.
-        </p>
-      </div>
+      <AdminPageHeader
+        title={'Incident ' + shortId(incident.incidentId)}
+        description={
+          <>
+            <span className="block text-xs text-muted-foreground break-all">{incident.incidentId}</span>
+            <span>
+              One Incident occurrence for {subjectKindLabel(incident.subjectKind)} {incident.subjectKey} on
+              Rule {incident.ruleKey} v{incident.ruleVersion}.
+            </span>
+          </>
+        }
+      />
       <div className="flex flex-wrap items-center gap-2">
         <StatusBadge status={stateLabel(incident.state)} tone={stateTone(incident.state)} />
         <StatusBadge status={severityLabel(incident.severity)} tone={severityTone(incident.severity)} />

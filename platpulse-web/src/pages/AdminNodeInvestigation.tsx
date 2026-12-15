@@ -545,7 +545,7 @@ function GrainTable({ grains }: { grains: InvestigationGrainResponse[] }) {
           {grains.map((grain) => (
             <tr
               key={grain.grain}
-              className="border-b border-border/60 last:border-0"
+              className={cn(ADMIN_ROW, 'last:border-0')}
             >
               <td className={TD}>
                 <span className="font-medium">{grainLabel(grain)}</span>
@@ -621,7 +621,7 @@ function BoundaryTable({ source }: { source: InvestigationSourceResponse }) {
           {source.boundaries.map((boundary) => (
             <tr
               key={boundary.kind + boundary.at}
-              className="border-b border-border/60 last:border-0"
+              className={cn(ADMIN_ROW, 'last:border-0')}
             >
               <td className={TD}>
                 <span className="font-medium">{boundary.kindLabel}</span>
@@ -705,7 +705,7 @@ function RelatedSubjectTable({
                 related.role +
                 related.from
               }
-              className="border-b border-border/60 last:border-0"
+              className={cn(ADMIN_ROW, 'last:border-0')}
             >
               <td className={TD}>
                 <span className="font-medium">
@@ -792,7 +792,7 @@ function CollectorTable({ source }: { source: InvestigationSourceResponse }) {
               key={
                 component.scope + component.scopeKey + component.componentKey
               }
-              className="border-b border-border/60 last:border-0"
+              className={cn(ADMIN_ROW, 'last:border-0')}
             >
               <td className={cn(TD, SCOPE)}>
                 <span className="font-mono text-xs">
@@ -1097,7 +1097,7 @@ function CoverageCard({ answer }: { answer: AdminInvestigation }) {
             {answer.sources.map((source) => (
               <tr
                 key={source.key}
-                className="border-b border-border/60 last:border-0"
+                className={cn(ADMIN_ROW, 'last:border-0')}
               >
                 <td className={cn(TD, SCOPE)}>
                   <span className="font-medium">{source.label}</span>
