@@ -199,4 +199,20 @@ describe('HomeNodeCard Disclosures and Dialog', () => {
       vi.useRealTimers()
     }
   })
+
+  it('keeps at least a 44px minimum width and height on the node title link', () => {
+    render(
+      <MemoryRouter>
+        <HomeNodeCard
+          network={mockNetwork}
+          node={{ ...mockNode, displayName: 'Beta' }}
+          linkState={linkState}
+        />
+      </MemoryRouter>,
+    )
+
+    const nodeLink = screen.getByRole('link', { name: 'Beta' })
+    expect(nodeLink.className).toContain('min-w-11')
+    expect(nodeLink.className).toContain('min-h-11')
+  })
 })

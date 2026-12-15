@@ -1,4 +1,4 @@
-import { expect, type Locator, type Page } from '@playwright/test'
+import { expect, type APIResponse, type Locator, type Page, type Route } from '@playwright/test'
 
 /** Password provisioned by e2e/start-server.sh via stdin (never argv). */
 export const E2E_PASSWORD = 'platpulse-e2e-admin-2026'
@@ -495,6 +495,30 @@ export async function expectLiftedUp(locator: Locator, pixels: number) {
       { message: () => 'the element is lifted by ' + pixels + 'px on hover', timeout: 5000 },
     )
     .toBe(true)
+}
+
+/** Fetch a route's upstream response and hand it to `apply`, ignoring
+ *  in-flight disposal errors when `page.reload()` or test teardown aborts the
+ *  request mid-flight. */
+export async function handleRouteFetch(
+  route: Route,
+  apply: (response: APIResponse) => Promise<void>,
+): Promise<void> {
+  try {
+    const response = await route.fetch()
+    await apply(response)
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    if (
+      message.includes('Response has been disposed') ||
+      message.includes('Test ended') ||
+      message.includes('Target page, context or browser has been closed') ||
+      message.includes('Route is already handled')
+    ) {
+      return
+    }
+    throw error
+  }
 }
 
 /** Canonical second-precision instants (the Server's own timestamp format),

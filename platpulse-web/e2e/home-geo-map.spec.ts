@@ -5,6 +5,7 @@ import {
   closeHomeSurface,
   expectNoHorizontalOverflow,
   expectVisibleInteractiveTargets,
+  handleRouteFetch,
   homeFilterEntry,
   loginAs,
   openHomeSearch,
@@ -270,17 +271,17 @@ async function hoverPaintedMarker(page: Page) {
  *  Server-shaped state, so Starting/Current/Unknown/Partial composition is
  *  covered without inventing production data or a second Server. */
 async function withGeoProjection(page: Page, patch: (geo: Record<string, unknown>) => Record<string, unknown>, peerFreshness?: string) {
-  await page.route('**/api/public/v1/networks*', async (route) => {
-    const response = await route.fetch()
-    const body = await response.json()
-    if (Array.isArray(body)) {
-      for (const network of body) {
-        network.geo = patch(network.geo ?? {})
-        if (peerFreshness) network.peers = { ...network.peers, freshness: peerFreshness }
+  await page.route('**/api/public/v1/networks*', route =>
+    handleRouteFetch(route, async response => {
+      const body = await response.json()
+      if (Array.isArray(body)) {
+        for (const network of body) {
+          network.geo = patch(network.geo ?? {})
+          if (peerFreshness) network.peers = { ...network.peers, freshness: peerFreshness }
+        }
       }
-    }
-    await route.fulfill({ response, json: body })
-  })
+      await route.fulfill({ response, json: body })
+    }))
 }
 
 /** One representative-pointed Swedish Peer record, the shape the Server ships. */
@@ -365,6 +366,7 @@ async function expectQuietMap(page: Page) {
   if (await counters.count() > 0) {
     // The corner figure now sits near the top of the phone page, so a prior
     // interaction further down can leave it outside the viewport.
+    await expect(counters).toBeVisible()
     await counters.scrollIntoViewIfNeeded()
     const pointerEvents = await counters.evaluate(element => getComputedStyle(element).pointerEvents)
     const desktop = page.viewportSize()!.width >= 768

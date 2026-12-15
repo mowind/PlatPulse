@@ -40,6 +40,7 @@ test('Radix selected paint, focus, keyboard and shared network scope', async ({ 
     await expect(main).toHaveAttribute('data-state', 'active')
     expect(await main.evaluate(el => el.matches(':focus-visible'))).toBe(true)
     await expect(main).toHaveCSS('box-shadow', /3px/)
+    await expect(page.locator('[data-slot="node-card"]')).toHaveCount(1)
     await expectVisibleInteractiveTargets(page)
     const colors = await main.evaluate(el => ({ bg: getComputedStyle(el).backgroundColor, fg: getComputedStyle(el).color, inactive: getComputedStyle(el.nextElementSibling!).color }))
     expect(colors.bg).not.toBe('rgba(0, 0, 0, 0)')
