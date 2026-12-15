@@ -40,6 +40,7 @@ struct Harness {
 
 impl Harness {
     async fn boot() -> Self {
+        let _ = captured_logs();
         let dir = TempDir::new().unwrap();
         let database = platpulse_server::test_support::test_database_in(dir.path()).await;
         let pepper_path = dir.path().join("server-pepper");
@@ -187,6 +188,24 @@ impl Sink {
     }
 }
 
+/// Install one process-wide log capture before any test sends a request.
+/// Installing and dropping a thread-local subscriber per test races `tracing`
+/// callsite interest registration across concurrent `#[tokio::test]` tasks.
+fn captured_logs() -> &'static Sink {
+    static CAPTURE: std::sync::OnceLock<Sink> = std::sync::OnceLock::new();
+    CAPTURE.get_or_init(|| {
+        let sink = Sink::default();
+        let config = LogConfig {
+            level: None,
+            format: LogFormat::Json,
+        };
+        let (subscriber, _) = subscriber(&config, None, sink.writer());
+        tracing::subscriber::set_global_default(subscriber)
+            .expect("the test process installs one log capture");
+        sink
+    })
+}
+
 /// A unique violation is a schema or invariant bug, not an outage: the
 /// mutation answers `storage_conflict`, writes nothing, and leaves an error
 /// line under the request id that names the failing call site.
@@ -205,17 +224,10 @@ async fn a_constraint_failure_on_an_admin_mutation_is_a_logged_storage_conflict(
         .await;
     assert_eq!(first.status(), StatusCode::OK);
 
-    let sink = Sink::default();
-    let config = LogConfig {
-        level: None,
-        format: LogFormat::Json,
-    };
-    let (subscriber, _) = subscriber(&config, None, sink.writer());
-    let guard = tracing::subscriber::set_default(subscriber);
+    let logs = captured_logs();
     let second = harness
         .send(admin_post("/api/admin/v1/alerts/silences", &owner, &body))
         .await;
-    drop(guard);
 
     assert_eq!(second.status(), StatusCode::SERVICE_UNAVAILABLE);
     let request_id = second.headers()["x-request-id"]
@@ -241,13 +253,14 @@ async fn a_constraint_failure_on_an_admin_mutation_is_a_logged_storage_conflict(
         .unwrap();
     assert_eq!(silences, 1, "the rejected Silence must not be stored");
 
-    let events = sink.events();
+    let events = logs.events();
     let logged = events
         .iter()
         .find(|event| {
-            event["message"]
-                .as_str()
-                .is_some_and(|message| message.starts_with("admin storage error at "))
+            event["request_id"] == request_id.as_str()
+                && event["message"]
+                    .as_str()
+                    .is_some_and(|message| message.starts_with("admin storage error at "))
         })
         .unwrap_or_else(|| panic!("no admin storage error was logged: {events:?}"));
     assert_eq!(logged["level"], "ERROR");
