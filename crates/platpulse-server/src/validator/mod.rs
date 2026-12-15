@@ -20,6 +20,7 @@ mod status;
 #[cfg(test)]
 mod test_helpers;
 
+pub(crate) use analytics::parse_timezone;
 pub use analytics::{
     TREND_DEFAULT_LIMIT, TREND_DEFAULT_WINDOW_DAYS, TREND_MAX_ASSOCIATIONS, TREND_MAX_LIMIT,
     TREND_MAX_WINDOW_DAYS, ValidatorAssociationRecord, ValidatorDailySnapshotRecord,
