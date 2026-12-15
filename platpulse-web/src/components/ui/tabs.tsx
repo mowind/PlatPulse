@@ -17,7 +17,7 @@ export const tabsListVariants = cva(
   {
     variants: {
       variant: {
-        default: 'bg-muted',
+        default: 'bg-muted group-data-[orientation=horizontal]/tabs:h-11',
         line: 'gap-1 bg-transparent p-0',
       },
     },

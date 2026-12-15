@@ -174,7 +174,14 @@ export function AdminPanel({
           <div className="flex min-w-0 flex-1 items-center gap-2">
             <h2 className={cn('min-w-0 break-words', ADMIN_SECTION_TITLE)}>{title}</h2>
             {info}
-            {count}
+            {count !== undefined &&
+              (typeof count === 'string' || typeof count === 'number' ? (
+                <span data-slot="admin-panel-count" className="text-xs text-muted-foreground tabular-nums">
+                  {count}
+                </span>
+              ) : (
+                count
+              ))}
           </div>
           {actions && <div className="flex flex-wrap items-center gap-2">{actions}</div>}
           {description && <p className="basis-full text-xs text-muted-foreground">{description}</p>}

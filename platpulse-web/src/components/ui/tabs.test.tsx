@@ -53,7 +53,21 @@ it('positions the line-variant indicator flush inside TabsList without clipping'
   const trigger = screen.getByRole('tab', { name: 'Overview' })
 
   expect(list.className).not.toContain('h-9')
+  expect(list.className).not.toContain('tabs:h-11')
   expect(trigger.className).toContain('after:bottom-0')
   expect(trigger.className).not.toContain('after:bottom-[-5px]')
   expect(trigger.className).toContain('emerald')
+})
+
+it('keeps horizontal default TabsList aligned at 44px height alongside sibling controls', () => {
+  render(
+    <Tabs defaultValue="card">
+      <TabsList>
+        <TabsTrigger value="card">Cards</TabsTrigger>
+        <TabsTrigger value="list">List</TabsTrigger>
+      </TabsList>
+    </Tabs>,
+  )
+
+  expect(screen.getByRole('tablist').className).toContain('group-data-[orientation=horizontal]/tabs:h-11')
 })

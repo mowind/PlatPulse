@@ -240,7 +240,11 @@ test('the Server owns the retention bound: its refusals gate the save and the sa
 
       // The table is the Server's catalogue, not a list baked into the page.
       await expect(page.getByRole('heading', { level: 1, name: 'Retention' })).toBeVisible()
-      await expect(page.getByText('Retention policies · ' + String(overview.policies.length))).toBeVisible()
+      const policiesPanel = slot(page, 'retention-policies')
+      await expect(policiesPanel.getByRole('heading', { level: 2, name: 'Retention policies' })).toBeVisible()
+      await expect(policiesPanel.locator('[data-slot="admin-panel-count"]')).toHaveText(
+        String(overview.policies.length),
+      )
       const table = slot(page, 'retention-policies-table')
       await expect(table).toBeVisible()
       await expectLocalTableScroll(page, 'retention-policies-table')
