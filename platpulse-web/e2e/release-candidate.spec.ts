@@ -241,7 +241,7 @@ test.describe('Phase 1 release-candidate vertical slice', () => {
     await page.goto('/login')
     await expect(page.getByLabel('Username')).toBeFocused()
     await page.getByLabel('Username').fill('admin')
-    await page.getByLabel('Password').fill(E2E_PASSWORD)
+    await page.getByLabel('Password', { exact: true }).fill(E2E_PASSWORD)
     await page.keyboard.press('Enter')
     await expect(page.getByRole('region', { name: 'Home' })).toBeVisible()
     const reduced = await page.evaluate(() => {

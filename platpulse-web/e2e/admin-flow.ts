@@ -24,7 +24,7 @@ export async function loginToDisposableServer(page: Page, baseUrl: string) {
   await page.context().clearCookies()
   await page.goto(baseUrl + '/login')
   await page.getByLabel('Username').fill(HARNESS_OWNER_USERNAME)
-  await page.getByLabel('Password').fill(HARNESS_OWNER_PASSWORD)
+  await page.getByLabel('Password', { exact: true }).fill(HARNESS_OWNER_PASSWORD)
   await page.getByRole('button', { name: 'Sign in' }).click()
   await expect(page.getByRole('region', { name: 'Home' })).toBeVisible()
 }

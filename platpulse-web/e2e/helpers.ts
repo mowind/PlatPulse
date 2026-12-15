@@ -25,7 +25,7 @@ export async function loginAs(
     await expect(page).toHaveURL(/\/login$/, { timeout: 1_000 })
   }).toPass({ timeout: 30_000 })
   await page.getByLabel('Username').fill(username)
-  await page.getByLabel('Password').fill(password)
+  await page.getByLabel('Password', { exact: true }).fill(password)
   await page.getByRole('button', { name: 'Sign in' }).click()
   await expect(page.getByRole('region', { name: 'Home' })).toBeVisible()
 }
