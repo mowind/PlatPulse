@@ -1,6 +1,6 @@
 import { expect, test, type Locator } from './fixtures'
 import type { PublicNetwork, PublicValidatorInsight } from '../src/api/generated'
-import { closeHomeSurface, expectNoHorizontalOverflow, loginAs, openHomeSort, waitForAnimationsToSettle } from './helpers'
+import { closeHomeSurface, expectNoHorizontalOverflow, handleRouteFetch, loginAs, openHomeSort, waitForAnimationsToSettle } from './helpers'
 
 // Measure the painted Home cards, not an internal layout hook. Row membership
 // comes from their actual top coordinates, so one-column layouts work too.
@@ -48,28 +48,28 @@ test('ordinary Validator cards are compact and an exception only grows its own r
   let exceptional = false
   const longName = 'B very long Node name that must remain accessible on a narrow screen'
   const diagnostic = 'RPC observation failed. This sanitized diagnostic deliberately wraps across several readable lines while preserving the current health reason and leaving every unrelated grid row at its ordinary content-driven height.'
-  await page.route('**/api/public/v1/networks', async route => {
-    const response = await route.fetch()
-    const [network]: PublicNetwork[] = await response.json()
-    const source = network.nodes.find(node => node.validator?.blockCount != null)!
-    const base = {
-      ...source, health: 'healthy', healthReason: 'Fresh component observations',
-      rpcState: 'ok', syncState: 'ok', currency: 'current', currencyAsOf: new Date().toISOString(), resyncState: 'normal', currentHead: 1000, historicalHighWatermark: 2000,
-      networkReferenceHead: 1000, networkReferenceConfidence: 'high', lastReportAt: new Date().toISOString(),
-      processCpuPercent: 12, processMemoryPercent: 24, processUptimeMs: 3_600_000,
-      nodeDataDirectorySizeBytes: 25_000, nodeDataDirectoryCapacityBytes: 100_000,
-      hostNetworkTxBytesPerSec: 1250, hostNetworkRxBytesPerSec: 2500,
-      peers: { ...source.peers, peerCount: 3, state: 'ok', freshness: 'current' },
-      validator: { ...source.validator!, currentValidatorStatus: 'validator', currentValidatorStatusState: 'current',
-        state: 'ok', freshness: 'fresh', rank: 2, rankState: 'ranked', rankFreshness: 'fresh',
-        blockCount: 255, rewardAmount: '32', activity: 'active' },
-    }
-    const nodes = Array.from({ length: 7 }, (_, index) => ({
-      ...base, nodeId: 'finish-' + index, displayName: String.fromCharCode(65 + index),
-      ...(exceptional && index === 1 ? { displayName: longName, health: 'unhealthy', healthReason: diagnostic, resyncState: 'resyncing' } : {}),
+  await page.route('**/api/public/v1/networks', route =>
+    handleRouteFetch(route, async response => {
+      const [network]: PublicNetwork[] = await response.json()
+      const source = network.nodes.find(node => node.validator?.blockCount != null)!
+      const base = {
+        ...source, health: 'healthy', healthReason: 'Fresh component observations',
+        rpcState: 'ok', syncState: 'ok', currency: 'current', currencyAsOf: new Date().toISOString(), resyncState: 'normal', currentHead: 1000, historicalHighWatermark: 2000,
+        networkReferenceHead: 1000, networkReferenceConfidence: 'high', lastReportAt: new Date().toISOString(),
+        processCpuPercent: 12, processMemoryPercent: 24, processUptimeMs: 3_600_000,
+        nodeDataDirectorySizeBytes: 25_000, nodeDataDirectoryCapacityBytes: 100_000,
+        hostNetworkTxBytesPerSec: 1250, hostNetworkRxBytesPerSec: 2500,
+        peers: { ...source.peers, peerCount: 3, state: 'ok', freshness: 'current' },
+        validator: { ...source.validator!, currentValidatorStatus: 'validator', currentValidatorStatusState: 'current',
+          state: 'ok', freshness: 'fresh', rank: 2, rankState: 'ranked', rankFreshness: 'fresh',
+          blockCount: 255, rewardAmount: '32', activity: 'active' },
+      }
+      const nodes = Array.from({ length: 7 }, (_, index) => ({
+        ...base, nodeId: 'finish-' + index, displayName: String.fromCharCode(65 + index),
+        ...(exceptional && index === 1 ? { displayName: longName, health: 'unhealthy', healthReason: diagnostic, resyncState: 'resyncing' } : {}),
+      }))
+      await route.fulfill({ response, json: [{ ...network, displayName: 'Mainnet', nodes }] })
     }))
-    await route.fulfill({ response, json: [{ ...network, displayName: 'Mainnet', nodes }] })
-  })
   await page.goto('/?sort=name')
   const cards = page.locator('[data-slot="node-card"]')
   await expect(cards).toHaveCount(7)
@@ -82,6 +82,7 @@ test('ordinary Validator cards are compact and an exception only grows its own r
     await expect(cards.first().getByText('At observed head', { exact: true })).toBeVisible()
     await expect(cards.locator('[data-slot="node-peers-cue"]')).toHaveCount(0)
     const ordinary = await cardGeometry(cards)
+    expect(ordinary).toHaveLength(7)
     console.log(`[home-card-finish] ${testInfo.project.name} ${dark ? 'dark' : 'light'} ordinary target=250–290: ${JSON.stringify(ordinary.map(card => ({ ...card, growthReason: card.height > 290 ? 'narrow two-row Validator summary; metadata height=' + card.metadataHeight : null })))}`)
     for (const card of ordinary) {
       expect(card.regions[2].height, 'ordinary chain is one compact Head line').toBeLessThanOrEqual(40)
@@ -109,12 +110,14 @@ test('ordinary Validator cards are compact and an exception only grows its own r
     expect(shortDiagnostic.startsWith('RPC observation failed.'), 'the Server wording still opens the line').toBe(true)
     expect(shortDiagnostic.endsWith('…'), 'a shortened sentence says so').toBe(true)
     expect(shortDiagnostic.length, 'the shortened reason stays one line').toBeLessThanOrEqual(41)
+    await waitForAnimationsToSettle(page)
     await cards.nth(1).getByRole('button', { name: 'Node identity details' }).click()
     await expect(page.getByRole('dialog').getByText('Current health diagnostic: ' + diagnostic)).toBeVisible()
     await page.keyboard.press('Escape')
     await expect(page.getByRole('dialog')).toHaveCount(0)
     await page.mouse.move(0, 0)
     const expanded = await cardGeometry(cards)
+    expect(expanded).toHaveLength(7)
     for (const [index, card] of expanded.entries()) {
       const inExceptionalRow = Math.abs(ordinary[index].y - ordinary[1].y) <= 1
       if (inExceptionalRow) expect(card.height, 'only the diagnostic row grows').toBeGreaterThan(ordinary[index].height)
@@ -138,43 +141,43 @@ test('ordinary Validator cards are compact and an exception only grows its own r
 
 test('mixed Validator identity states keep per-row heights without empty placeholders', async ({ page }, testInfo) => {
   await loginAs(page)
-  await page.route('**/api/public/v1/networks', async route => {
-    const response = await route.fetch()
-    const [network]: PublicNetwork[] = await response.json()
-    const base = network.nodes.find(node => node.validator?.blockCount != null)!
-    const good: PublicValidatorInsight = {
-      ...base.validator!, currentValidatorStatus: 'validator', currentValidatorStatusState: 'current',
-      state: 'ok', freshness: 'fresh', rank: 2, rankState: 'ranked', rankFreshness: 'fresh',
-      blockCount: 255, rewardAmount: '32',
-    }
-    const missing: PublicValidatorInsight = {
-      // rank=null alone is not Unknown: the Server's rankState is independent
-      // evidence and a complete successful cohort may explicitly be Unranked.
-      ...good, blockCount: null, rewardAmount: null, rank: null, rankState: 'unknown',
-      rankFreshness: 'unknown', rankReceivedAt: null, rankCohortSize: null,
-      blockRate: null, blockRateState: 'unknown', expectedBlockCount: null,
-      genBlocksRate: null, delegationRewardPercentage: null,
-    }
-    // The first three cards carry one short identity line each — a confirmed
-    // non-Validator with a current and with a retained verdict, and the case with
-    // no Link at all. The rest keep the three-cell summary, including one whose
-    // metrics are still Unknown and one that retains last-good values after the
-    // Provider failed (#238).
-    const validators = [
-      { ...missing, currentValidatorStatus: 'not_validator', currentValidatorStatusState: 'current' },
-      { ...missing, currentValidatorStatus: 'not_validator', currentValidatorStatusState: 'stale' },
-      null,
-      missing,
-      good,
-      { ...good, rewardAmount: '42.5' },
-      { ...good, state: 'error', freshness: 'stale' },
-      { ...good, rankState: 'error', rankFreshness: 'stale' },
-    ]
-    await route.fulfill({ response, json: [{ ...network, displayName: 'Mainnet', nodes: validators.map((validator, index) => ({
-      ...base, nodeId: 'state-' + index, displayName: 'State ' + index, validator,
-      validatorIdentityState: null,
-    })) }] })
-  })
+  await page.route('**/api/public/v1/networks', route =>
+    handleRouteFetch(route, async response => {
+      const [network]: PublicNetwork[] = await response.json()
+      const base = network.nodes.find(node => node.validator?.blockCount != null)!
+      const good: PublicValidatorInsight = {
+        ...base.validator!, currentValidatorStatus: 'validator', currentValidatorStatusState: 'current',
+        state: 'ok', freshness: 'fresh', rank: 2, rankState: 'ranked', rankFreshness: 'fresh',
+        blockCount: 255, rewardAmount: '32',
+      }
+      const missing: PublicValidatorInsight = {
+        // rank=null alone is not Unknown: the Server's rankState is independent
+        // evidence and a complete successful cohort may explicitly be Unranked.
+        ...good, blockCount: null, rewardAmount: null, rank: null, rankState: 'unknown',
+        rankFreshness: 'unknown', rankReceivedAt: null, rankCohortSize: null,
+        blockRate: null, blockRateState: 'unknown', expectedBlockCount: null,
+        genBlocksRate: null, delegationRewardPercentage: null,
+      }
+      // The first three cards carry one short identity line each — a confirmed
+      // non-Validator with a current and with a retained verdict, and the case with
+      // no Link at all. The rest keep the three-cell summary, including one whose
+      // metrics are still Unknown and one that retains last-good values after the
+      // Provider failed (#238).
+      const validators = [
+        { ...missing, currentValidatorStatus: 'not_validator', currentValidatorStatusState: 'current' },
+        { ...missing, currentValidatorStatus: 'not_validator', currentValidatorStatusState: 'stale' },
+        null,
+        missing,
+        good,
+        { ...good, rewardAmount: '42.5' },
+        { ...good, state: 'error', freshness: 'stale' },
+        { ...good, rankState: 'error', rankFreshness: 'stale' },
+      ]
+      await route.fulfill({ response, json: [{ ...network, displayName: 'Mainnet', nodes: validators.map((validator, index) => ({
+        ...base, nodeId: 'state-' + index, displayName: 'State ' + index, validator,
+        validatorIdentityState: null,
+      })) }] })
+    }))
   await page.goto('/')
   await (await openHomeSort(page)).selectOption('name')
   await closeHomeSurface(page)
@@ -192,8 +195,8 @@ test('mixed Validator identity states keep per-row heights without empty placeho
     for (const removed of ['No validator metrics', 'Loading Validator metrics…']) {
       await expect(page.getByText(removed)).toHaveCount(0)
     }
-    expect(await cards.locator('[data-slot="linked-validator-identity"]').evaluateAll(elements => elements.map(element => element.textContent)))
-      .toEqual([
+    await expect(cards.locator('[data-slot="linked-validator-identity"]'))
+      .toHaveText([
         // A confirmed non-Validator keeps one word: its reason is carried by the
         // line's own title instead of repeating in the footer (#238 round 2),
         // while the unconfirmed identities keep their reason on the face.

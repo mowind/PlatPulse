@@ -128,7 +128,7 @@ export const HomeNodeCard = memo(function HomeNodeCard({ network, node, linkStat
                   data-slot="node-link"
                   aria-label={homeNodeLabel(node)}
                   title={homeNodeLabel(node)}
-                  className="flex -my-2.5 min-h-11 min-w-0 items-center after:absolute after:inset-0 after:rounded-md focus-visible:outline-none focus-visible:after:ring-[3px] focus-visible:after:ring-ring/50"
+                  className="flex -my-2.5 min-h-11 min-w-11 max-w-full items-center after:absolute after:inset-0 after:rounded-md focus-visible:outline-none focus-visible:after:ring-[3px] focus-visible:after:ring-ring/50"
                 >
                   <span className="truncate">{homeNodeLabel(node)}</span>
                 </Link>

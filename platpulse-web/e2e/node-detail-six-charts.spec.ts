@@ -846,6 +846,8 @@ test.describe('Node Detail real latest-60-second six-chart closure (issue #150)'
     await expect(page.getByRole('heading', { level: 2, name: 'Latest 60 seconds' })).toBeVisible()
   })
   test('the Node Peer Country View fills the first row across the fixed viewports', async ({ page }, testInfo) => {
+    // Runs 5 full Node Detail navigation + map layout scenarios in one test.
+    test.slow()
     // Home's states, word for word, on the Node scope: the same uncarded map
     // over this Node's current Peer records, never a Node deployment map.
     const scenarios = [

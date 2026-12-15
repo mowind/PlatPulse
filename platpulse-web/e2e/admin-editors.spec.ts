@@ -627,13 +627,14 @@ for (const theme of ['light', 'dark'] as const) {
 
       // Leaving and reopening does not end it either.
       await leaveAndReturn(page)
+      await expect(page.getByText(/Failed to refresh; showing the last/)).toHaveCount(1)
       await expect(notice).toBeVisible()
       expect(fixture.writes).toHaveLength(1)
 
       // A read-only check finds the Server holding the update.
-      fixture.readable = true
       await panel.getByRole('button', { name: 'Edit tuple' }).click()
       await name.fill('Renamed while unknown')
+      fixture.readable = true
       await notice.getByRole('button', { name: 'Check the Network' }).click()
       await expect(notice).toHaveCount(0)
       await expect(panel.locator('[data-slot="tuple-server-moved"]')).toContainText('Chain ID 210426')
@@ -693,6 +694,7 @@ for (const theme of ['light', 'dark'] as const) {
 
         // Leaving and reopening does not end it either.
         await leaveAndReturn(page)
+        await expect(page.getByText(/Failed to refresh; showing the last/)).toHaveCount(1)
         await expect(notice).toBeVisible()
         await panel.getByRole('button', { name: 'Edit tuple' }).click()
         await expect(panel.getByLabel('Chain ID')).toHaveValue('210425')

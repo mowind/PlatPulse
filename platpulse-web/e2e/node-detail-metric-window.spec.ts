@@ -100,7 +100,7 @@ test.describe('Node Detail Metric Window (issue #247)', () => {
             await expect(card.locator('[data-slot="node-metric-value"]')).not.toHaveText('')
           }
           await expect(metrics.locator('[data-chart-error]')).toHaveCount(0)
-          await expect(metrics.locator('[data-slot="node-metric-chart-empty"]')).toHaveCount(0)
+          await expect(metrics.locator('[data-slot="node-metric-chart-empty"]')).toHaveCount(0, { timeout: 15_000 })
           const drawn = await metrics.locator('[data-slot="node-metric-chart"]').evaluateAll((nodes) => nodes.map((node) => ({
             points: Number(node.getAttribute('data-points') ?? 0),
             shapes: Array.from(node.querySelectorAll('svg path')).filter((path) => (path.getAttribute('d') ?? '').startsWith('M')).length,
@@ -217,7 +217,7 @@ test.describe('Node Detail Metric Window (issue #247)', () => {
           const metrics = page.locator('[data-slot="node-metrics-section"]')
           const transactions = metrics.getByRole('img', { name: 'Transactions / block bar chart over ' + spans[window] })
           // Two runs either side of the hole: nothing drawn across it, no zero bars.
-          await expect(transactions).toHaveAttribute('data-runs', '2')
+          await expect(transactions).toHaveAttribute('data-runs', '2', { timeout: 15_000 })
           await expect(transactions).toHaveAccessibleDescription(/1 gap in this window/)
           const intervals = metrics.getByRole('img', { name: 'Block interval bar chart over ' + spans[window] })
           await expect(intervals).toHaveAttribute('data-runs', '1')

@@ -1,5 +1,5 @@
 import { expect, test } from './fixtures'
-import { expectNoHorizontalOverflow, loginAs } from './helpers'
+import { expectNoHorizontalOverflow, handleRouteFetch, loginAs } from './helpers'
 
 // The real Server fixture deduplicates linked Validators before exposing groups:
 // platon-e2e = 100 blocks / 10 rewards; home-convergence = 255 / 32.
@@ -108,14 +108,14 @@ test.describe('Home Validator totals (#159)', () => {
   test('names a missing Network summary instead of letting the denominator stand for the selection', async ({ page }) => {
     await loginAs(page)
     let dropAll = false
-    await page.route('**/api/public/v1/networks*', async route => {
-      const response = await route.fetch()
-      const networks = await response.json()
-      // The Server publishes every summary it has; this fixture withholds one,
-      // then both, to read what the tiles do about coverage they cannot claim.
-      await route.fulfill({ response, json: networks.map((network: { validatorSummary?: object }, index: number) => (
-        dropAll || index > 0 ? { ...network, validatorSummary: null } : network)) })
-    })
+    await page.route('**/api/public/v1/networks*', route =>
+      handleRouteFetch(route, async response => {
+        const networks = await response.json()
+        // The Server publishes every summary it has; this fixture withholds one,
+        // then both, to read what the tiles do about coverage they cannot claim.
+        await route.fulfill({ response, json: networks.map((network: { validatorSummary?: object }, index: number) => (
+          dropAll || index > 0 ? { ...network, validatorSummary: null } : network)) })
+      }))
     await page.goto('/')
     const blocks = page.getByRole('article', { name: 'Cumulative blocks', exact: true })
     const rewards = page.getByRole('article', { name: 'Cumulative rewards', exact: true })
@@ -135,7 +135,7 @@ test.describe('Home Validator totals (#159)', () => {
     })
     expect(kept, 'the live fixture keeps one reporting Network').not.toBeNull()
     const digits = (text: string) => text.replace(/[^0-9]/g, '')
-    expect(digits(await blocks.locator('[data-slot="summary-value"]').innerText())).toBe(digits(String(kept)))
+    await expect.poll(async () => digits(await blocks.locator('[data-slot="summary-value"]').innerText())).toBe(digits(String(kept)))
     await blocks.getByRole('button', { name: 'Cumulative blocks breakdown and exact values' }).click()
     let dialog = page.getByRole('dialog')
     await expect(dialog.locator('[data-slot="validator-overview-scope"]')).toContainText('reporting · 1 Network summary missing')

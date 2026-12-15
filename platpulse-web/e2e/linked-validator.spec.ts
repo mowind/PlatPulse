@@ -1,6 +1,6 @@
 import { expect, test, type Locator } from './fixtures'
 import type { PublicNetwork, PublicNode } from '../src/api/generated'
-import { expectNoHorizontalOverflow, loginAs } from './helpers'
+import { expectNoHorizontalOverflow, handleRouteFetch, loginAs } from './helpers'
 
 /**
  * Issues #154, #155, #156, #157, #158, #173 and #238: the Network-scoped
@@ -292,18 +292,18 @@ test.describe('Linked Validator metrics (#154, #155, #156, #157, #158)', () => {
 
   for (const reward of ['10', '305614.775625389856']) {
     test('keeps the ' + reward + ' reward overview compact and disclosures consistently collapsed', async ({ page }, testInfo) => {
-      await page.route('**/api/public/v1/nodes/' + PUBLIC_NODE_ID, async route => {
-        const response = await route.fetch()
-        const node: PublicNode = await response.json()
-        const receivedAt = new Date().toISOString()
-        await route.fulfill({ response, json: { ...node, validatorIdentityReason: null, validator: { ...node.validator,
-          displayName: null, state: 'fresh', freshness: 'fresh', receivedAt,
-          currentValidatorStatus: 'validator', currentValidatorStatusState: 'current', currentValidatorStatusQualifier: null,
-          activity: 'active', activityState: 'current', counterState: 'normal',
-          blockCount: 32949, rewardAmount: reward, rank: 191, rankState: 'ranked', rankFreshness: 'fresh', rankReceivedAt: receivedAt,
-          blockRate: '100.027322', blockRateState: 'ok', genBlocksRate: '100', delegationRewardPercentage: '0',
-        } } })
-      })
+      await page.route('**/api/public/v1/nodes/' + PUBLIC_NODE_ID, route =>
+        handleRouteFetch(route, async response => {
+          const node: PublicNode = await response.json()
+          const receivedAt = new Date().toISOString()
+          await route.fulfill({ response, json: { ...node, validatorIdentityReason: null, validator: { ...node.validator,
+            displayName: null, state: 'fresh', freshness: 'fresh', receivedAt,
+            currentValidatorStatus: 'validator', currentValidatorStatusState: 'current', currentValidatorStatusQualifier: null,
+            activity: 'active', activityState: 'current', counterState: 'normal',
+            blockCount: 32949, rewardAmount: reward, rank: 191, rankState: 'ranked', rankFreshness: 'fresh', rankReceivedAt: receivedAt,
+            blockRate: '100.027322', blockRateState: 'ok', genBlocksRate: '100', delegationRewardPercentage: '0',
+          } } })
+        }))
       await loginAs(page)
       await page.goto('/nodes/' + PUBLIC_NODE_ID)
       const detail = page.getByRole('region', { name: 'Validator performance' })
@@ -426,18 +426,19 @@ test.describe('Linked Validator metrics (#154, #155, #156, #157, #158)', () => {
         writeText: () => Promise.reject(new Error('Clipboard permission denied')),
       } })
     })
-    await page.route('**/api/public/v1/nodes/' + PUBLIC_NODE_ID, async route => {
-      const response = await route.fetch()
-      const node: PublicNode = await response.json()
-      await route.fulfill({ response, json: { ...node, validatorIdentityReason: 'Identity discovery failed.', validator: { ...node.validator,
-        validatorNodeId: identity, state: 'error', freshness: 'stale', currentValidatorStatus: 'validator',
-        currentValidatorStatusState: 'current', currentValidatorStatusQualifier: null,
-        rankState: 'error', blockRateState: 'not_applicable', blockRate: null, counterState: 'counter_reset',
-      } } })
-    })
+    await page.route('**/api/public/v1/nodes/' + PUBLIC_NODE_ID, route =>
+      handleRouteFetch(route, async response => {
+        const node: PublicNode = await response.json()
+        await route.fulfill({ response, json: { ...node, validatorIdentityReason: 'Identity discovery failed.', validator: { ...node.validator,
+          validatorNodeId: identity, state: 'error', freshness: 'stale', currentValidatorStatus: 'validator',
+          currentValidatorStatusState: 'current', currentValidatorStatusQualifier: null,
+          rankState: 'error', blockRateState: 'not_applicable', blockRate: null, counterState: 'counter_reset',
+        } } })
+      }))
     await loginAs(page)
     await page.goto('/nodes/' + PUBLIC_NODE_ID)
     const detail = page.getByRole('region', { name: 'Validator performance' })
+    await expect(detail).toBeVisible()
     // The diagnostics disclosure lives after the chart deck since #225.
     const summary = page.locator('summary').filter({ hasText: 'Validator diagnostics' })
     const touch = Boolean(testInfo.project.use.hasTouch || isMobile)
