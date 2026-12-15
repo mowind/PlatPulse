@@ -9,6 +9,7 @@
 import { useMemo, useState, type ReactNode } from 'react'
 import type { AdminMetricHistory } from '../api/admin'
 import { StatusBadge, formatObservedAt } from '../components/StatusBadge'
+import MetricHistoryChart from '../components/MetricHistoryChart'
 import { Button } from '../components/ui/button'
 import { CardX } from '../components/ui/card-x'
 import { Input, Select } from '../components/ui/input'
@@ -21,13 +22,10 @@ import {
   hostMetricDefinition,
   hostMetricNeedsMount,
   metricAvailabilityNotice,
-  metricBandPath,
   metricChartGeometry,
   metricGapKindLabel,
   metricGrainShortLabel,
   metricHistoryRange,
-  metricLinePath,
-  metricLineRuns,
   metricPointIsAggregate,
   metricPointLabel,
   metricPointProvesHole,
@@ -424,20 +422,10 @@ export function MetricHistoryBody({
               </p>
             )}
             {geometry && geometry.samples > 0 && (
-              <div className="mt-3 grid min-w-0 grid-cols-[3rem_minmax(0,1fr)] gap-x-2">
-                <div
-                  className="flex flex-col justify-between pr-1 text-right text-[11px] tabular-nums text-muted-foreground"
-                  aria-hidden="true"
-                >
-                  <span>{definition.axisFormat(geometry.max)}</span>
-                  <span>{definition.axisFormat(geometry.max / 2)}</span>
-                  <span>{definition.axisFormat(0)}</span>
-                </div>
-                <svg
-                  viewBox="0 0 600 150"
-                  preserveAspectRatio="none"
-                  role="img"
-                  aria-label={
+              <div className="mt-3">
+                <MetricHistoryChart
+                  label={definition.label}
+                  ariaLabel={
                     definition.label +
                     ' history from ' +
                     formatObservedAt(data.from) +
@@ -447,137 +435,30 @@ export function MetricHistoryBody({
                     metricGrainShortLabel(data.grain) +
                     ' grain'
                   }
-                  className="col-start-2 h-40 w-full text-primary"
-                  data-slot="metric-history-chart"
-                >
-                  <title>
-                    {definition.label} history over {formatHistoryDuration(data.windowSeconds)},{' '}
-                    {geometry.samples} point(s) standing for {geometry.weight} observation(s)
-                  </title>
-                  <desc>
-                    {geometry.samples} point(s) standing for {geometry.weight} observation(s) folded
-                    into {geometry.segments.length} drawn stretch(es); {geometry.aggregatedPoints}{' '}
-                    of them are aggregate buckets, drawn as squares across the stretch each one
-                    covers, and {geometry.holedPoints} of those proved a hole inside their own
-                    stretch, so no line is drawn across them; {data.gaps.length} reported silence(s)
-                    are left undrawn.
-                  </desc>
-                  <g aria-hidden="true">
-                    <line
-                      x1="0"
-                      y1="8"
-                      x2="600"
-                      y2="8"
-                      className="stroke-border [vector-effect:non-scaling-stroke]"
-                    />
-                    <line
-                      x1="0"
-                      y1="75"
-                      x2="600"
-                      y2="75"
-                      className="stroke-border [vector-effect:non-scaling-stroke]"
-                    />
-                    <line
-                      x1="0"
-                      y1="142"
-                      x2="600"
-                      y2="142"
-                      className="stroke-border [vector-effect:non-scaling-stroke]"
-                    />
-                    {geometry.gapBands.map((band) => (
-                      <rect
-                        key={band.x.toFixed(2)}
-                        data-slot="metric-history-gap-band"
-                        className="fill-muted-foreground opacity-20"
-                        x={band.x}
-                        y={8}
-                        width={Math.max(1, band.width)}
-                        height={134}
-                      />
-                    ))}
-                  </g>
-                  <g aria-hidden="true">
-                    {geometry.segments.map((segment, index) => (
-                      <g key={segment[0].x.toFixed(2) + '-' + index}>
-                        {/* A stretch is only drawn as one line where its own
-                          columns were continuous: a bucket that measured a hole
-                          inside the stretch it stands for is not joined to
-                          either neighbour, so the break the Server measured is
-                          visible instead of being drawn over. */}
-                        {metricLineRuns(segment).map((run, runIndex) =>
-                          run.length > 1 ? (
-                            <g key={'stretch-' + runIndex}>
-                              <path className="fill-current opacity-15" d={metricBandPath(run)} />
-                              <path
-                                data-slot="metric-history-line"
-                                className="fill-none stroke-current [vector-effect:non-scaling-stroke]"
-                                strokeWidth={2}
-                                strokeLinecap="round"
-                                strokeLinejoin="round"
-                                d={metricLinePath(run)}
-                              />
-                            </g>
-                          ) : null,
-                        )}
-                        {segment.map((point) =>
-                          point.aggregateCount > 0 ? (
-                            /* A bucket is drawn as a square marker, not as a dot:
-                             a dot claims one stored observation, a square says
-                             the Server kept a counted stretch here. */
-                            <rect
-                              key={'bucket-' + point.x.toFixed(2)}
-                              data-slot="metric-history-bucket"
-                              data-hole={point.provenHole ? 'proved' : undefined}
-                              className="fill-current"
-                              x={point.x - 2.5}
-                              y={point.y - 2.5}
-                              width={5}
-                              height={5}
-                            />
-                          ) : null,
-                        )}
-                        {segment.length === 1 && (
-                          <>
-                            {/* One column, but possibly several observations: a
-                              vertical whisker spans the bucket's minimum and
-                              maximum so an isolated spike is never hidden by
-                              the single point drawn at its newest value. It
-                              stays inside the column: no line is interpolated
-                              across the time the column does not cover. */}
-                            <line
-                              data-slot="metric-history-whisker"
-                              className="stroke-current [vector-effect:non-scaling-stroke]"
-                              strokeWidth={2}
-                              strokeLinecap="round"
-                              x1={segment[0].x}
-                              x2={segment[0].x}
-                              y1={segment[0].top}
-                              y2={segment[0].bottom}
-                            />
-                            <circle
-                              data-slot="metric-history-point"
-                              className="fill-current stroke-background [vector-effect:non-scaling-stroke]"
-                              strokeWidth={1.5}
-                              cx={segment[0].x}
-                              cy={segment[0].y}
-                              r={3.5}
-                            />
-                          </>
-                        )}
-                      </g>
-                    ))}
-                  </g>
-                </svg>
-                <div
-                  className="col-start-2 flex justify-between pt-1 text-[11px] tabular-nums text-muted-foreground"
-                  aria-hidden="true"
-                >
-                  <span>{formatObservedAt(data.from)}</span>
-                  <span>{formatObservedAt(data.to)}</span>
-                </div>
+                  description={
+                    geometry.samples +
+                    ' point(s) standing for ' +
+                    geometry.weight +
+                    ' observation(s) folded into ' +
+                    geometry.segments.length +
+                    ' drawn stretch(es); ' +
+                    geometry.aggregatedPoints +
+                    ' of them are aggregate buckets, drawn as squares across the stretch each one covers, and ' +
+                    geometry.holedPoints +
+                    ' of those proved a hole inside their own stretch, so no line is drawn across them; ' +
+                    data.gaps.length +
+                    ' reported silence(s) are left undrawn.'
+                  }
+                  fromMs={Date.parse(data.from)}
+                  toMs={Date.parse(data.to)}
+                  gaps={data.gaps}
+                  geometry={geometry}
+                  axisFormat={definition.axisFormat}
+                  valueFormat={definition.format}
+                />
                 {geometry.aggregatedPoints > 0 && (
                   <p
-                    className="col-start-2 pt-1 text-[11px] text-muted-foreground"
+                    className="pt-1 text-[11px] text-muted-foreground"
                     data-slot="metric-history-buckets"
                   >
                     {geometry.aggregatedPoints} of {geometry.samples} drawn points are aggregate

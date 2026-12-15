@@ -28,9 +28,9 @@ test.describe('Owner Node inventory (PAGE-ADMIN-NODES)', () => {
     // Node A: healthy and current on the row; identity, visibility and the
     // redacted endpoint are one Details step away (webui.md §8.7).
     const nodeARow = page.getByRole('row', { name: /Node A/ }).first()
-    await expect(nodeARow).toContainText('healthy', { timeout: 15_000 })
+    await expect(nodeARow).toContainText('Healthy', { timeout: 15_000 })
     await expect(nodeARow).toContainText('Current')
-    await expect(nodeARow).toContainText('12842019')
+    await expect(nodeARow).toContainText('12,842,019')
     await expect(nodeARow).not.toContainText('Matched')
     await expect(nodeARow).not.toContainText('ws://')
     await nodeARow.getByRole('button', { name: 'Details for Node A' }).click()
@@ -163,7 +163,7 @@ test.describe('Owner Node inventory (PAGE-ADMIN-NODES)', () => {
   test('list and detail work with reduced motion and at 200% zoom', async ({ page }) => {
     await page.emulateMedia({ reducedMotion: 'reduce' })
     await openNodes(page)
-    await expect(page.getByRole('row', { name: /Node A/ })).toContainText('healthy', { timeout: 15_000 })
+    await expect(page.getByRole('row', { name: /Node A/ })).toContainText('Healthy', { timeout: 15_000 })
     // Row expansion keeps detail available without navigation.
     const details = page.getByRole('button', { name: 'Details for Node A' })
     await details.click()

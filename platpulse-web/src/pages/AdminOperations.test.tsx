@@ -613,7 +613,7 @@ describe('PAGE-ADMIN-OPERATIONS (task ledger)', () => {
     await renderAt('/admin/operations')
 
     const title = await screen.findByText('Storage capacity and low-space protection')
-    const card = title.closest('[data-slot="card-x"]')
+    const card = title.closest('[data-slot="admin-panel"]')
     expect(card).not.toBeNull()
     const text = card?.textContent ?? ''
     expect(text).toContain('Disabled')
@@ -637,7 +637,7 @@ describe('PAGE-ADMIN-OPERATIONS (task ledger)', () => {
     await renderAt('/admin/operations')
 
     const title = await screen.findByText('Storage capacity and low-space protection')
-    const card = title.closest('[data-slot="card-x"]')
+    const card = title.closest('[data-slot="admin-panel"]')
     expect(card).not.toBeNull()
     const text = card?.textContent ?? ''
     // The Server's own reason is repeated, and the card never invents a
@@ -665,7 +665,7 @@ describe('PAGE-ADMIN-OPERATIONS (task ledger)', () => {
 
     await screen.findByText('Storage capacity and low-space protection')
     const card = screen.getByText('Storage capacity and low-space protection').closest(
-      '[data-slot="card-x"]',
+      '[data-slot="admin-panel"]',
     )
     const text = card?.textContent ?? ''
     expect(text).toContain('Protecting')
@@ -728,7 +728,7 @@ describe('PAGE-ADMIN-OPERATIONS (task ledger)', () => {
     await screen.findByText('Storage capacity and low-space protection')
     const card = screen
       .getByText('Storage capacity and low-space protection')
-      .closest('[data-slot="card-x"]')
+      .closest('[data-slot="admin-panel"]')
     const text = card?.textContent ?? ''
     // Enabling protection does not make an unmeasured filesystem healthy.
     expect(text).toContain('Unknown')
@@ -758,7 +758,7 @@ describe('PAGE-ADMIN-OPERATIONS (task ledger)', () => {
     await screen.findByText('Storage capacity and low-space protection')
     const card = screen
       .getByText('Storage capacity and low-space protection')
-      .closest('[data-slot="card-x"]')
+      .closest('[data-slot="admin-panel"]')
     const text = card?.textContent ?? ''
     expect(text).toContain('Unknown')
     expect(text).not.toContain('Monitoring')
@@ -790,7 +790,7 @@ describe('PAGE-ADMIN-OPERATIONS (task ledger)', () => {
     await screen.findByText('Storage capacity and low-space protection')
     const card = screen
       .getByText('Storage capacity and low-space protection')
-      .closest('[data-slot="card-x"]')
+      .closest('[data-slot="admin-panel"]')
     const text = card?.textContent ?? ''
     expect(text).toContain('Unknown')
     expect(text).not.toContain('Monitoring')

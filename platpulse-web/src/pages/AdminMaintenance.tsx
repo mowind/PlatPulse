@@ -13,14 +13,21 @@ import {
 import { useAuth } from '../auth/AuthContext'
 import { Alert, AlertDescription, AlertTitle } from '../components/ui/alert'
 import { Button } from '../components/ui/button'
-import { CardX } from '../components/ui/card-x'
 import { Empty } from '../components/ui/empty'
 import { Input, Select, Textarea } from '../components/ui/input'
 import { StatusBadge, formatObservedAt } from '../components/StatusBadge'
 import { cn } from '../lib/utils'
-import { SURFACE_CARD_STATIC, SURFACE_TOOLBAR } from '../lib/surface'
 import type { MaintenanceDto } from '../api/generated'
-import { ADMIN_PAGE_TITLE } from '../components/AdminPage'
+import {
+  ADMIN_ROW,
+  ADMIN_SECONDARY,
+  ADMIN_TD,
+  ADMIN_TH,
+  AdminPageHeader,
+  AdminPanel,
+  AdminToolbar,
+  AdminToolbarField,
+} from '../components/AdminPage'
 
 /**
  * PAGE-ADMIN-MAINTENANCE (issue #205; webui.md §15.8). Owners list every
@@ -36,8 +43,6 @@ import { ADMIN_PAGE_TITLE } from '../components/AdminPage'
  * surface never optimistically marks a Window created or cancelled, and a
  * failure shows the sanitized Server error.
  */
-
-const CARD_SURFACE = cn('rounded-md border-none', SURFACE_CARD_STATIC)
 
 const SCOPE_KINDS = ['agent', 'node', 'network'] as const
 
@@ -261,15 +266,13 @@ export default function AdminMaintenanceList() {
 
   return (
     <section className="w-full min-w-0 space-y-4">
-      <div className="space-y-1">
-        <h1 ref={headingRef} tabIndex={-1} className={ADMIN_PAGE_TITLE}>Maintenance</h1>
-        <p className="text-sm text-muted-foreground">
-          Each row is one time-bounded Maintenance Window with the Server-owned status and the
-          recorded authorship. Creating or cancelling one is an audited Owner action.
-        </p>
-      </div>
+      <AdminPageHeader
+        headingRef={headingRef}
+        title="Maintenance"
+        description="Each row is one time-bounded Maintenance Window with the Server-owned status and the recorded authorship. Creating or cancelling one is an audited Owner action."
+      />
 
-      <Alert>
+      <Alert variant="info">
         <AlertTitle>What a Maintenance Window does and does not do</AlertTitle>
         <AlertDescription>
           A Maintenance Window preserves Alert facts and auditability. Ending or expiry never
@@ -281,14 +284,8 @@ export default function AdminMaintenanceList() {
         </AlertDescription>
       </Alert>
 
-      <form
-        className={cn('flex flex-wrap items-end gap-3 rounded-md border-none p-3', SURFACE_TOOLBAR)}
-        role="group"
-        aria-label="Maintenance filters"
-        onSubmit={(event) => event.preventDefault()}
-      >
-        <label className="flex flex-col gap-1 text-xs font-medium tracking-wider text-muted-foreground">
-          Status
+      <AdminToolbar label="Maintenance filters">
+        <AdminToolbarField label="Status">
           <Select
             className="w-auto min-w-36"
             value={statusFilter}
@@ -299,10 +296,10 @@ export default function AdminMaintenanceList() {
             <option value="expired">Expired</option>
             <option value="cancelled">Cancelled</option>
           </Select>
-        </label>
-      </form>
+        </AdminToolbarField>
+      </AdminToolbar>
 
-      <CardX size="medium" className={CARD_SURFACE} title="Create Maintenance Window">
+      <AdminPanel title="Create Maintenance Window">
         <form className="space-y-3" onSubmit={submit} aria-label="Create Maintenance Window">
           <div className="grid gap-3 sm:grid-cols-2">
             <label className="space-y-1 text-sm">
@@ -440,7 +437,7 @@ export default function AdminMaintenanceList() {
           </Button>
           <FormFeedbackNote feedback={feedback} />
         </form>
-      </CardX>
+      </AdminPanel>
 
       {!query.data && query.isPending && (
         <p className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground" role="status">
@@ -449,117 +446,109 @@ export default function AdminMaintenanceList() {
       )}
 
       {!query.data && query.isError && (
-        <div
-          className="flex flex-wrap items-center gap-2 rounded-md border border-destructive/40 bg-destructive/5 p-3 text-sm"
-          role="alert"
-        >
-          <StatusBadge status="Error" tone="error" />
-          <span className="min-w-0 break-words">
-            {errorMessage(query.error, 'Unable to load the Maintenance Windows')}
-          </span>
-          <Button variant="link" size="sm" onClick={() => void query.refetch()}>
-            Try again
-          </Button>
-        </div>
+        <Alert variant="destructive">
+          <AlertDescription className="flex flex-wrap items-center gap-2">
+            <StatusBadge status="Error" tone="error" />
+            <span className="min-w-0 break-words">
+              {errorMessage(query.error, 'Unable to load the Maintenance Windows')}
+            </span>
+            <Button variant="link" size="sm" onClick={() => void query.refetch()}>
+              Try again
+            </Button>
+          </AlertDescription>
+        </Alert>
       )}
 
       {query.data && query.isRefetchError && (
-        <div
-          className="flex flex-wrap items-center gap-2 rounded-md border border-destructive/40 bg-destructive/5 p-3 text-sm"
-          role="alert"
-        >
-          <StatusBadge status="Error" tone="error" /> Failed to refresh; showing the last successful
-          Maintenance Window values.
-        </div>
+        <Alert variant="destructive">
+          <AlertDescription className="flex flex-wrap items-center gap-2">
+            <StatusBadge status="Error" tone="error" /> Failed to refresh; showing the last successful
+            Maintenance Window values.
+          </AlertDescription>
+        </Alert>
       )}
 
       {query.data && windows.length === 0 && (
-        <CardX size="medium" className={CARD_SURFACE}>
+        <AdminPanel title="Maintenance Windows" count={0}>
           <Empty description="No Maintenance Windows match these filters." />
-        </CardX>
+        </AdminPanel>
       )}
 
       {query.data && windows.length > 0 && (
-        <CardX
-          size="medium"
-          className={CARD_SURFACE}
-          contentClassName="p-0"
-          segmented
-          title={'Maintenance Windows · ' + windows.length}
-        >
+        <AdminPanel title="Maintenance Windows" count={windows.length} flush>
           <div className="overflow-x-auto">
             <table data-stack data-slot="maintenance-table" className="w-full text-sm">
               <caption className="sr-only">Maintenance Windows</caption>
               <thead>
-                <tr className="border-b">
-                  <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                <tr className="border-b border-border/60">
+                  <th scope="col" className={ADMIN_TH}>
                     Window
                   </th>
-                  <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                  <th scope="col" className={ADMIN_TH}>
                     Scope
                   </th>
-                  <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                  <th scope="col" className={ADMIN_TH}>
                     Expected rules
                   </th>
-                  <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                  <th scope="col" className={ADMIN_TH}>
                     Reason
                   </th>
-                  <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                  <th scope="col" className={ADMIN_TH}>
                     Window
                   </th>
-                  <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                  <th scope="col" className={ADMIN_TH}>
                     Created
                   </th>
-                  <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                  <th scope="col" className={ADMIN_TH}>
                     Cancelled
                   </th>
-                  <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                  <th scope="col" className={ADMIN_TH}>
                     Action
                   </th>
                 </tr>
               </thead>
               <tbody>
                 {windows.map((window) => (
-                  <tr key={window.windowId} className="border-b border-border/60 align-top">
-                    <th scope="row" data-label="Window" className="min-w-0 px-3 py-3 text-left">
+                  <tr key={window.windowId} className={ADMIN_ROW}>
+                    <th scope="row" data-label="Window" className={ADMIN_TD + ' min-w-0 text-left'}>
                       <span className="break-all font-medium">{shortId(window.windowId)}</span>
                       <span className="mt-1 block">
                         <StatusBadge status={capitalize(window.status)} tone={statusTone(window.status)} />
                       </span>
                     </th>
-                    <td data-label="Scope" className="min-w-0 px-3 py-3">
+                    <td data-label="Scope" className={ADMIN_TD + ' min-w-0'}>
                       <span className="font-medium">{capitalize(window.scopeKind)}</span>
-                      <span className="mt-1 block break-words text-muted-foreground">
+                      <span className={'mt-1 block break-words ' + ADMIN_SECONDARY}>
                         {window.scopeValue}
                       </span>
                     </td>
-                    <td data-label="Expected rules" className="min-w-0 px-3 py-3 break-words">
+                    <td data-label="Expected rules" className={ADMIN_TD + ' min-w-0 break-words'}>
                       {window.expectedRuleKeys.length === 0
                         ? 'All Rules'
                         : window.expectedRuleKeys.join(', ')}
                     </td>
-                    <td data-label="Reason" className="min-w-0 px-3 py-3 break-words">
+                    <td data-label="Reason" className={ADMIN_TD + ' min-w-0 break-words'}>
                       {window.reason}
                     </td>
-                    <td data-label="Window" className="min-w-0 px-3 py-3">
+                    <td data-label="Window" className={ADMIN_TD + ' min-w-0'}>
                       <span className="block">{formatObservedAt(window.startsAt)}</span>
-                      <span className="block text-muted-foreground">
+                      <span className={'block ' + ADMIN_SECONDARY}>
                         to {formatObservedAt(window.endsAt)}
                       </span>
                     </td>
-                    <td data-label="Created" className="min-w-0 px-3 py-3">
+                    <td data-label="Created" className={ADMIN_TD + ' min-w-0'}>
                       <span className="block">{formatObservedAt(window.createdAt)}</span>
-                      <span className="mt-1 block break-all text-muted-foreground">
+                      <span className={'mt-1 block break-all ' + ADMIN_SECONDARY}>
                         by {window.createdBy}
                       </span>
                     </td>
-                    <td data-label="Cancelled" className="min-w-0 px-3 py-3">
+                    <td data-label="Cancelled" className={ADMIN_TD + ' min-w-0'}>
                       <span className="block">{formatOptional(window.cancelledAt)}</span>
-                      <span className="mt-1 block break-all text-muted-foreground">
+                      <span className={'mt-1 block break-all ' + ADMIN_SECONDARY}>
                         {window.cancelledBy ? 'by ' + window.cancelledBy : ''}
                       </span>
                     </td>
-                    <td data-label="Action" className="min-w-0 px-3 py-3">
+                    <td data-label="Action" className={ADMIN_TD + ' min-w-0'}>
                       {window.status === 'active' ? (
                         confirming === window.windowId ? (
                           <span
@@ -620,7 +609,7 @@ export default function AdminMaintenanceList() {
               </tbody>
             </table>
           </div>
-        </CardX>
+        </AdminPanel>
       )}
     </section>
   )

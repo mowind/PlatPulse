@@ -747,7 +747,7 @@ describe("PAGE-ADMIN-NODE-INVESTIGATION (one UTC window over every family)", () 
       within(table).getByText("This family does not apply to this Node."),
     ).toBeTruthy();
     // The instant alone is not the answer: the Incident it belongs to stays reachable.
-    const card = located.closest('[data-slot="card-x"]') as HTMLElement;
+    const card = located.closest('[data-slot="admin-panel"]') as HTMLElement;
     expect(
       within(card)
         .getByRole("link", { name: "Back to the Incident" })

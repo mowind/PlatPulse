@@ -14,7 +14,7 @@ import {
   NotificationSectionNav,
   errorMessage,
 } from './notificationShared'
-import { ADMIN_PAGE_TITLE } from '../components/AdminPage'
+import { AdminPageHeader, AdminPanel } from '../components/AdminPage'
 
 const SECTIONS = [
   {
@@ -42,15 +42,14 @@ export default function AdminNotifications() {
   return (
     <div className="space-y-6">
       <div className="space-y-3">
-        <h1 className={ADMIN_PAGE_TITLE}>Notifications</h1>
-        <p className="text-sm text-muted-foreground">
-          Inspect notification events, deliveries, and channel status, and run a controlled Telegram test. Channel
-          credentials and destinations stay operator configuration; this surface never edits them.
-        </p>
+        <AdminPageHeader
+          title="Notifications"
+          description="Inspect notification events, deliveries, and channel status, and run a controlled Telegram test. Channel credentials and destinations stay operator configuration; this surface never edits them."
+        />
         <NotificationSectionNav />
       </div>
 
-      <Alert>
+      <Alert variant="info">
         <AlertTitle>Request dedup is not an end-to-end delivery guarantee</AlertTitle>
         <AlertDescription className="space-y-1">
           <p>
@@ -66,7 +65,7 @@ export default function AdminNotifications() {
         </AlertDescription>
       </Alert>
 
-      <CardX size="medium" className={CARD_SURFACE} title="Channel status">
+      <AdminPanel title="Channel status">
         {!channels.data && channels.isPending && (
           <p role="status" className="text-sm">
             <StatusBadge status="Starting" tone="neutral" /> Loading the configured channels…
@@ -105,7 +104,7 @@ export default function AdminNotifications() {
             </p>
           </div>
         )}
-      </CardX>
+      </AdminPanel>
 
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
         {SECTIONS.map((section) => (

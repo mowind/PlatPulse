@@ -8,13 +8,12 @@ import {
   useAdminIncidents,
 } from '../api/admin'
 import { useAuth } from '../auth/AuthContext'
+import { Alert, AlertDescription } from '../components/ui/alert'
 import { Button } from '../components/ui/button'
-import { CardX } from '../components/ui/card-x'
 import { Empty } from '../components/ui/empty'
 import { Input, Select } from '../components/ui/input'
 import { StatusBadge, formatObservedAt } from '../components/StatusBadge'
 import { cn } from '../lib/utils'
-import { SURFACE_CARD_STATIC, SURFACE_TOOLBAR } from '../lib/surface'
 import { severityLabel, severityTone } from '../lib/severity'
 import { canonicalInstant } from '../nodeInvestigation'
 import type {
@@ -23,7 +22,14 @@ import type {
   IncidentListItem,
 } from '../api/generated'
 import { DetailItem, DetailList } from '../components/DetailList'
-import { ADMIN_PAGE_TITLE } from '../components/AdminPage'
+import {
+  ADMIN_PAGE_TITLE,
+  ADMIN_TH,
+  AdminPageHeader,
+  AdminPanel,
+  AdminToolbar,
+  AdminToolbarField,
+} from '../components/AdminPage'
 
 /**
  * PAGE-ADMIN-INCIDENTS and PAGE-ADMIN-INCIDENT-DETAIL (parent #202, issue
@@ -38,8 +44,6 @@ import { ADMIN_PAGE_TITLE } from '../components/AdminPage'
  * detail; recovered occurrences keep their acknowledgment, and a genuinely
  * recurring fault opens a new unacknowledged Incident.
  */
-
-const CARD_SURFACE = cn('rounded-md border-none', SURFACE_CARD_STATIC)
 
 /** The narrowest window the Server answers, in milliseconds. */
 const MINIMUM_WINDOW_MS = 60 * 60 * 1000
@@ -548,88 +552,77 @@ export default function AdminIncidentsList() {
 
   return (
     <section className="w-full min-w-0 space-y-4">
-      <div className="space-y-1">
-        <h1 className={ADMIN_PAGE_TITLE}>Incidents</h1>
-        <p className="text-sm text-muted-foreground">
-          Each row is one Incident occurrence. State, severity, subject, evidence, and the durable
-          Owner acknowledgment are Server-owned; acknowledging never resolves an Incident or
-          changes health, recovery, or notification policy.
-        </p>
-      </div>
-      <form
-        className={cn('flex flex-wrap items-end gap-3 rounded-md border-none p-3', SURFACE_TOOLBAR)}
-        role="group"
-        aria-label="Incident filters"
-        onSubmit={applyRuleKey}
-      >
-        <label className="flex flex-col gap-1 text-xs font-medium tracking-wider text-muted-foreground">
-          State
-          <Select
-            className="w-auto min-w-36"
-            value={filters.state}
-            onChange={(event) => setFilter('state', event.target.value)}
-          >
-            <option value="all">All</option>
-            <option value="open">Open</option>
-            <option value="resolved">Resolved</option>
-          </Select>
-        </label>
-        <label className="flex flex-col gap-1 text-xs font-medium tracking-wider text-muted-foreground">
-          Severity
-          <Select
-            className="w-auto min-w-36"
-            value={filters.severity}
-            onChange={(event) => setFilter('severity', event.target.value)}
-          >
-            <option value="all">All</option>
-            <option value="critical">Critical</option>
-            <option value="warning">Warning</option>
-          </Select>
-        </label>
-        <label className="flex flex-col gap-1 text-xs font-medium tracking-wider text-muted-foreground">
-          Subject
-          <Select
-            className="w-auto min-w-36"
-            value={filters.subjectKind}
-            onChange={(event) => setFilter('subject', event.target.value)}
-          >
-            <option value="all">All</option>
-            <option value="agent">Agent</option>
-            <option value="node">Node</option>
-          </Select>
-        </label>
-        <label className="flex min-w-0 flex-col gap-1 text-xs font-medium tracking-wider text-muted-foreground">
-          Rule key
-          <Input
-            className="w-full min-w-48"
-            type="search"
-            value={ruleKeyDraft}
-            placeholder="e.g. node.rpc_unreachable"
-            onChange={(event) => setRuleKeyDraft(event.target.value)}
-          />
-        </label>
-        <Button type="submit" variant="outline" size="sm" className="min-h-11">
-          Apply rule key
-        </Button>
-        {filters.subjectKey.trim() !== '' && (
-          <span
-            data-slot="incident-subject-filter"
-            className="inline-flex min-w-0 max-w-full flex-wrap items-center gap-2 self-end rounded-md border border-border/60 px-3 py-2 text-xs text-muted-foreground"
-          >
-            <span className="min-w-0 [overflow-wrap:anywhere]">
-              Subject key {filters.subjectKey}
-            </span>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              className="min-h-11"
-              onClick={clearSubjectKey}
+      <AdminPageHeader
+        title="Incidents"
+        description="Each row is one Incident occurrence. State, severity, subject, evidence, and the durable Owner acknowledgment are Server-owned; acknowledging never resolves an Incident or changes health, recovery, or notification policy."
+      />
+      <form role="group" aria-label="Incident filters" onSubmit={applyRuleKey}>
+        <AdminToolbar label="Incident filter controls">
+          <AdminToolbarField label="State">
+            <Select
+              className="w-auto min-w-36"
+              value={filters.state}
+              onChange={(event) => setFilter('state', event.target.value)}
             >
-              Clear subject
-            </Button>
-          </span>
-        )}
+              <option value="all">All</option>
+              <option value="open">Open</option>
+              <option value="resolved">Resolved</option>
+            </Select>
+          </AdminToolbarField>
+          <AdminToolbarField label="Severity">
+            <Select
+              className="w-auto min-w-36"
+              value={filters.severity}
+              onChange={(event) => setFilter('severity', event.target.value)}
+            >
+              <option value="all">All</option>
+              <option value="critical">Critical</option>
+              <option value="warning">Warning</option>
+            </Select>
+          </AdminToolbarField>
+          <AdminToolbarField label="Subject">
+            <Select
+              className="w-auto min-w-36"
+              value={filters.subjectKind}
+              onChange={(event) => setFilter('subject', event.target.value)}
+            >
+              <option value="all">All</option>
+              <option value="agent">Agent</option>
+              <option value="node">Node</option>
+            </Select>
+          </AdminToolbarField>
+          <AdminToolbarField label="Rule key" size="lg">
+            <Input
+              className="w-full"
+              type="search"
+              value={ruleKeyDraft}
+              placeholder="e.g. node.rpc_unreachable"
+              onChange={(event) => setRuleKeyDraft(event.target.value)}
+            />
+          </AdminToolbarField>
+          <Button type="submit" variant="outline" size="sm" className="min-h-11">
+            Apply rule key
+          </Button>
+          {filters.subjectKey.trim() !== '' && (
+            <span
+              data-slot="incident-subject-filter"
+              className="inline-flex min-w-0 max-w-full flex-wrap items-center gap-2 self-end rounded-md border border-border/60 px-3 py-2 text-xs text-muted-foreground"
+            >
+              <span className="min-w-0 [overflow-wrap:anywhere]">
+                Subject key {filters.subjectKey}
+              </span>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="min-h-11"
+                onClick={clearSubjectKey}
+              >
+                Clear subject
+              </Button>
+            </span>
+          )}
+        </AdminToolbar>
       </form>
       {!query.data && query.isPending && (
         <p className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground" role="status">
@@ -637,30 +630,28 @@ export default function AdminIncidentsList() {
         </p>
       )}
       {!query.data && query.isError && (
-        <div
-          className="flex flex-wrap items-center gap-2 rounded-md border border-destructive/40 bg-destructive/5 p-3 text-sm"
-          role="alert"
-        >
-          <StatusBadge status="Error" tone="error" />{' '}
-          <span className="min-w-0 break-words">
-            {query.error instanceof Error ? query.error.message : 'Unable to load Incidents'}
-          </span>
-          <Button variant="link" size="sm" onClick={() => void query.refetch()}>
-            Try again
-          </Button>
-        </div>
+        <Alert variant="destructive">
+          <AlertDescription className="flex flex-wrap items-center gap-2">
+            <StatusBadge status="Error" tone="error" />{' '}
+            <span className="min-w-0 break-words">
+              {query.error instanceof Error ? query.error.message : 'Unable to load Incidents'}
+            </span>
+            <Button variant="link" size="sm" onClick={() => void query.refetch()}>
+              Try again
+            </Button>
+          </AlertDescription>
+        </Alert>
       )}
       {query.data && query.isRefetchError && (
-        <div
-          className="flex flex-wrap items-center gap-2 rounded-md border border-destructive/40 bg-destructive/5 p-3 text-sm"
-          role="alert"
-        >
-          <StatusBadge status="Error" tone="error" /> Failed to refresh; showing the last
-          successful Incident values.
-        </div>
+        <Alert variant="destructive">
+          <AlertDescription className="flex flex-wrap items-center gap-2">
+            <StatusBadge status="Error" tone="error" /> Failed to refresh; showing the last
+            successful Incident values.
+          </AlertDescription>
+        </Alert>
       )}
       {page && incidents.length === 0 && (
-        <CardX size="medium" className={CARD_SURFACE}>
+        <AdminPanel title="Incident history" count={0}>
           <Empty
             description={
               query.data.window
@@ -672,15 +663,67 @@ export default function AdminIncidentsList() {
                 : 'No Incidents match these filters.'
             }
           />
-        </CardX>
+        </AdminPanel>
       )}
       {page && incidents.length > 0 && (
-        <CardX
-          size="medium"
-          className={CARD_SURFACE}
-          contentClassName="p-0"
-          segmented
-          title={'Incident history · ' + incidents.length + ' of ' + total}
+        <AdminPanel
+          title="Incident history"
+          count={incidents.length + ' of ' + total}
+          flush
+          footer={
+            <div className="space-y-3">
+              <p
+                data-slot="incident-page-facts"
+                className="text-xs text-muted-foreground"
+              >
+                {page.window
+                  ? 'Occurrences of the range ' +
+                    formatObservedAt(page.window.from) +
+                    ' to ' +
+                    formatObservedAt(page.window.to) +
+                    ': an Incident is in it when it opened inside that range or was still open when ' +
+                    'the range started. '
+                  : 'The Server answered this page without an occurrence range, so it holds the ' +
+                    'newest occurrences the filters match. '}
+                {page.coverage === 'complete'
+                  ? 'Every occurrence the filters match' +
+                    (filters.before === '' ? ' is in this answer.' : ' from this coordinate onward is in this answer.')
+                  : page.coverage === 'empty'
+                    ? 'The filters match no occurrence here, which is an empty answer rather than a zero value.'
+                    : 'The filters match ' +
+                      total +
+                      ' occurrence(s) and this page carries ' +
+                      incidents.length +
+                      ' of them, newest first.'}
+              </p>
+              {(filters.before !== '' || (page.truncated && page.continuation)) && (
+                <div className="flex flex-wrap gap-2">
+                  {page.truncated && page.continuation && (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      className="min-h-11"
+                      onClick={() => setCursor(page.continuation ?? null)}
+                    >
+                      Load older occurrences
+                    </Button>
+                  )}
+                  {filters.before !== '' && (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      className="min-h-11"
+                      onClick={() => setCursor(null)}
+                    >
+                      Back to the newest occurrences
+                    </Button>
+                  )}
+                </div>
+              )}
+            </div>
+          }
         >
           <div className="overflow-x-auto">
             <table data-stack data-slot="incident-table" className="w-full text-sm">
@@ -688,29 +731,29 @@ export default function AdminIncidentsList() {
                 Incident history: occurrence, subject, rule, severity, state, and acknowledgment
               </caption>
               <thead>
-                <tr className="border-b">
-                  <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                <tr className="border-b border-border/60">
+                  <th scope="col" className={ADMIN_TH}>
                     Incident
                   </th>
-                  <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                  <th scope="col" className={ADMIN_TH}>
                     Subject
                   </th>
-                  <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                  <th scope="col" className={ADMIN_TH}>
                     Rule
                   </th>
-                  <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                  <th scope="col" className={ADMIN_TH}>
                     Severity
                   </th>
-                  <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                  <th scope="col" className={ADMIN_TH}>
                     State
                   </th>
-                  <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                  <th scope="col" className={ADMIN_TH}>
                     Sequence
                   </th>
-                  <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                  <th scope="col" className={ADMIN_TH}>
                     Acknowledgment
                   </th>
-                  <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                  <th scope="col" className={ADMIN_TH}>
                     <span className="sr-only">Evidence</span>
                   </th>
                 </tr>
@@ -735,57 +778,7 @@ export default function AdminIncidentsList() {
               </tbody>
             </table>
           </div>
-          <p
-            data-slot="incident-page-facts"
-            className="px-3 pb-3 text-xs text-muted-foreground"
-          >
-            {page.window
-              ? 'Occurrences of the range ' +
-                formatObservedAt(page.window.from) +
-                ' to ' +
-                formatObservedAt(page.window.to) +
-                ': an Incident is in it when it opened inside that range or was still open when ' +
-                'the range started. '
-              : 'The Server answered this page without an occurrence range, so it holds the ' +
-                'newest occurrences the filters match. '}
-            {page.coverage === 'complete'
-              ? 'Every occurrence the filters match' +
-                (filters.before === '' ? ' is in this answer.' : ' from this coordinate onward is in this answer.')
-              : page.coverage === 'empty'
-                ? 'The filters match no occurrence here, which is an empty answer rather than a zero value.'
-                : 'The filters match ' +
-                  total +
-                  ' occurrence(s) and this page carries ' +
-                  incidents.length +
-                  ' of them, newest first.'}
-          </p>
-          {(filters.before !== '' || (page.truncated && page.continuation)) && (
-            <div className="flex flex-wrap gap-2 px-3 pb-3">
-              {page.truncated && page.continuation && (
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  className="min-h-11"
-                  onClick={() => setCursor(page.continuation ?? null)}
-                >
-                  Load older occurrences
-                </Button>
-              )}
-              {filters.before !== '' && (
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  className="min-h-11"
-                  onClick={() => setCursor(null)}
-                >
-                  Back to the newest occurrences
-                </Button>
-              )}
-            </div>
-          )}
-        </CardX>
+        </AdminPanel>
       )}
     </section>
   )
@@ -1023,15 +1016,14 @@ export function AdminIncidentDetailPage() {
         {incident.subjectDeletedAt && <StatusBadge status="Subject deleted" tone="neutral" />}
       </div>
       {query.isRefetchError && (
-        <div
-          className="flex flex-wrap items-center gap-2 rounded-md border border-destructive/40 bg-destructive/5 p-3 text-sm"
-          role="alert"
-        >
-          <StatusBadge status="Error" tone="error" /> Failed to refresh; showing the last successful
-          Incident values.
-        </div>
+        <Alert variant="destructive">
+          <AlertDescription className="flex flex-wrap items-center gap-2">
+            <StatusBadge status="Error" tone="error" /> Failed to refresh; showing the last successful
+            Incident values.
+          </AlertDescription>
+        </Alert>
       )}
-      <CardX size="medium" className={CARD_SURFACE} title="Occurrence">
+      <AdminPanel title="Occurrence">
         <DetailList>
           <DetailItem label="State">{stateLabel(incident.state)}</DetailItem>
           <DetailItem label="Severity">{severityLabel(incident.severity)}</DetailItem>
@@ -1067,8 +1059,8 @@ export function AdminIncidentDetailPage() {
           recovered Incident, and a genuinely recovered subject that faults again opens a new
           occurrence with its own sequence and its own unacknowledged record.
         </p>
-      </CardX>
-      <CardX size="medium" className={CARD_SURFACE} title="Current Rule configuration">
+      </AdminPanel>
+      <AdminPanel title="Current Rule configuration">
         {currentRule ? (
           <>
             <DetailList>
@@ -1106,8 +1098,8 @@ export function AdminIncidentDetailPage() {
             The opening rule version (v{incident.ruleVersion}) and its evidence are unaffected.
           </p>
         )}
-      </CardX>
-      <CardX size="medium" className={CARD_SURFACE} title="Acknowledgment">
+      </AdminPanel>
+      <AdminPanel title="Acknowledgment">
         <IncidentAcknowledgmentPanel
           key={incident.incidentId}
           incident={incident}
@@ -1118,8 +1110,8 @@ export function AdminIncidentDetailPage() {
           }}
           headingId="incident-detail-ack-heading"
         />
-      </CardX>
-      <CardX size="medium" className={CARD_SURFACE} title="Evaluation">
+      </AdminPanel>
+      <AdminPanel title="Evaluation">
         {evaluation ? (
           <>
             {ruleEnabled === false && (
@@ -1174,8 +1166,8 @@ export function AdminIncidentDetailPage() {
             evidence; a missing evaluation is never treated as recovery.
           </p>
         )}
-      </CardX>
-      <CardX size="medium" className={CARD_SURFACE} title="Suppressions">
+      </AdminPanel>
+      <AdminPanel title="Suppressions">
         {incident.suppressions.length === 0 ? (
           <p className="text-sm text-muted-foreground">
             No Silence or Maintenance Window currently covers this subject. Suppressions are
@@ -1204,15 +1196,15 @@ export function AdminIncidentDetailPage() {
             ))}
           </ul>
         )}
-      </CardX>
-      <CardX size="medium" className={CARD_SURFACE} title="Evidence">
+      </AdminPanel>
+      <AdminPanel title="Evidence">
         <div className="space-y-4">
           <EvidenceBlock label="Opened evidence" value={incident.openedEvidence} />
           {incident.state === 'resolved' && (
             <EvidenceBlock label="Resolved evidence" value={incident.resolvedEvidence} />
           )}
         </div>
-      </CardX>
+      </AdminPanel>
       <Link
         className="inline-flex min-h-11 items-center text-sm font-medium underline-offset-4 hover:underline"
         to="/admin/alerts/incidents"

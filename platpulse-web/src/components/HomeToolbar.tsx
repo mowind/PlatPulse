@@ -309,7 +309,9 @@ export function HomeToolbar({
                   aria-describedby={searchActive ? searchStateId : undefined}
                   className={cn(
                     'w-full pl-8',
-                    searchActive ? 'pr-11 border-emerald-600 dark:border-emerald-500' : 'pr-2',
+                    searchActive
+                      ? 'pr-11 border-emerald-600 dark:border-emerald-500 lg:border-transparent lg:dark:border-transparent lg:shadow-[inset_0_0_0_1px_var(--color-emerald-600)] dark:lg:shadow-[inset_0_0_0_1px_var(--color-emerald-500)]'
+                      : 'pr-2',
                   )}
                   {...searchFieldProps}
                 />
@@ -347,7 +349,7 @@ export function HomeToolbar({
                     className={cn(
                       'relative rounded-md shadow-none md:bg-background',
                       searchActive &&
-                        'border-emerald-600 text-emerald-700 dark:border-emerald-500 dark:text-emerald-400',
+                        'before:border-emerald-600 text-emerald-700 dark:before:border-emerald-500 dark:text-emerald-400',
                     )}
                     onClick={() => togglePanel('search')}
                   >

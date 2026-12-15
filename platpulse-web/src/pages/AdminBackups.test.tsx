@@ -177,7 +177,9 @@ describe('PAGE-ADMIN-BACKUPS (recorded backup artifacts)', () => {
     await screen.findByRole('heading', { level: 1, name: 'Backups' })
     const table = document.querySelector('table[data-slot="backups-table"]')
     expect(table).not.toBeNull()
-    expect(screen.getByText('Recorded backup artifacts · 2')).toBeTruthy()
+    const panel = table?.closest('[data-slot="admin-panel"]')
+    expect(panel?.textContent).toContain('Recorded backup artifacts')
+    expect(panel?.textContent).toContain('2')
 
     // The artifact name links to its own detail page; the row shows size,
     // schema, and the verification state as the Server recorded it.

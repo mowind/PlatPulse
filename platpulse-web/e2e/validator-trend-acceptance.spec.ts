@@ -570,8 +570,11 @@ test('the Owner reads the real Kathmandu daily trend and it survives a Node purg
 
       // The chart draws the stored days and the silence as a band, and says so in
       // its accessible name.
-      const chart = panel.locator('[data-slot="validator-trend-chart"] svg[role="img"]')
+      const chart = panel.locator('[data-slot="validator-trend-chart"] [role="img"]')
       await expect(chart).toHaveCount(1)
+      await expect(chart.locator('svg')).toHaveCount(1)
+      await expect(chart).toHaveAttribute('data-gap-bands', '1')
+      await expect(chart).toHaveAttribute('data-gap-crossed', '0')
       const chartLabel = await chart.getAttribute('aria-label')
       expect(chartLabel).toContain('Rank of this Validator over ' + answer.answeredFromLocalDate)
       expect(chartLabel).toContain('in ' + TIMEZONE)

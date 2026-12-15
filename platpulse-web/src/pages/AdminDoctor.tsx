@@ -12,10 +12,8 @@ import { DOCTOR_RUN_REFUSALS, mutationOutcome } from '../api/mutationOutcome'
 import { useAuth } from '../auth/AuthContext'
 import { StatusBadge, formatObservedAt } from '../components/StatusBadge'
 import { Button } from '../components/ui/button'
-import { CardX } from '../components/ui/card-x'
 import { Empty } from '../components/ui/empty'
 import {
-  CARD_SURFACE,
   DetailItem,
   DetailList,
   FormFeedbackNote,
@@ -27,7 +25,14 @@ import {
   shortId,
   type FormFeedback,
 } from './operationsShared'
-import { ADMIN_PAGE_TITLE } from '../components/AdminPage'
+import {
+  ADMIN_ROW,
+  ADMIN_SECONDARY,
+  ADMIN_TD,
+  ADMIN_TH,
+  AdminPageHeader,
+  AdminPanel,
+} from '../components/AdminPage'
 import { StorageBackendFacts } from './storageShared'
 
 /**
@@ -67,7 +72,7 @@ function RunPanel({
   }
 
   return (
-    <CardX size="medium" className={CARD_SURFACE} title="Run Doctor">
+    <AdminPanel title="Run Doctor">
       <div className="space-y-3">
         <p className="text-sm text-muted-foreground">
           A run is queued on the Server and executed by its worker. It only reads: it never repairs, deletes,
@@ -84,7 +89,7 @@ function RunPanel({
         </Button>
         <FormFeedbackNote feedback={feedback} />
       </div>
-    </CardX>
+    </AdminPanel>
   )
 }
 
@@ -121,22 +126,19 @@ export default function AdminDoctor() {
 
   return (
     <section className="w-full min-w-0 space-y-4">
-      <div className="space-y-3">
-        <h1 className={ADMIN_PAGE_TITLE}>Doctor</h1>
-        <p className="text-sm text-muted-foreground">
-          Doctor diagnoses the Server and reports what it finds. It never repairs anything, so a failing check
-          is information to act on from the page that owns the setting — not a fix this page performs.
-        </p>
-      </div>
+      <AdminPageHeader
+        title="Doctor"
+        description="Doctor diagnoses the Server and reports what it finds. It never repairs anything, so a failing check is information to act on from the page that owns the setting — not a fix this page performs."
+      />
 
       <RunPanel onQueued={onQueued} feedback={feedback} />
 
       {/* The backend shapes what Doctor can even check: on PostgreSQL the
           backup and capacity checks do not apply, so the report above is read
           against this identity rather than in the abstract (issue #256). */}
-      <CardX size="medium" className={CARD_SURFACE} title="Storage Backend">
+      <AdminPanel title="Storage Backend">
         <StorageBackendFacts generation={generation} />
-      </CardX>
+      </AdminPanel>
 
       {!overview && doctor.isPending && (
         <p role="status" className="text-sm">
@@ -158,12 +160,7 @@ export default function AdminDoctor() {
       )}
 
       {overview && currentRun && (
-        <CardX
-          size="medium"
-          className={CARD_SURFACE}
-          title="Run in flight"
-          data-slot="doctor-current-run"
-        >
+        <AdminPanel title="Run in flight" slot="doctor-current-run">
           <div className="space-y-3">
             <DetailList>
               <DetailItem label="Task">
@@ -187,11 +184,11 @@ export default function AdminDoctor() {
                 : 'This run is Running. The report below is still the previous one until this run records its outcome.'}
             </p>
           </div>
-        </CardX>
+        </AdminPanel>
       )}
 
       {overview && (
-        <CardX size="medium" className={CARD_SURFACE} title="Last recorded report">
+        <AdminPanel title="Last recorded report">
           <div className="space-y-3">
             {lastRun ? (
               <>
@@ -228,17 +225,11 @@ export default function AdminDoctor() {
               </p>
             )}
           </div>
-        </CardX>
+        </AdminPanel>
       )}
 
       {overview && (
-        <CardX
-          size="medium"
-          className={CARD_SURFACE}
-          contentClassName="p-0"
-          segmented
-          title={'Checks · ' + String(checks.length)}
-        >
+        <AdminPanel title="Checks" count={checks.length} flush={checks.length > 0}>
           {checks.length === 0 ? (
             <Empty description="No checks are recorded in the last report. Run Doctor to produce one." />
           ) : (
@@ -246,32 +237,32 @@ export default function AdminDoctor() {
               <table data-stack data-slot="doctor-checks-table" className="w-full text-sm">
                 <caption className="sr-only">Checks from the last recorded Doctor report</caption>
                 <thead>
-                  <tr className="border-b">
-                    <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                  <tr className="border-b border-border/60">
+                    <th scope="col" className={ADMIN_TH}>
                       Check
                     </th>
-                    <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                    <th scope="col" className={ADMIN_TH}>
                       Status
                     </th>
-                    <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                    <th scope="col" className={ADMIN_TH}>
                       Detail
                     </th>
                   </tr>
                 </thead>
                 <tbody>
                   {checks.map((check) => (
-                    <tr key={check.checkId} className="border-b border-border/60 align-top">
-                      <th scope="row" data-label="Check" className="min-w-0 px-3 py-3 text-left font-normal">
+                    <tr key={check.checkId} className={ADMIN_ROW}>
+                      <th scope="row" data-label="Check" className={ADMIN_TD + ' min-w-0 text-left font-normal'}>
                         {check.label}
-                        <span className="block font-mono text-xs text-muted-foreground">{check.checkId}</span>
+                        <span className={'block font-mono ' + ADMIN_SECONDARY}>{check.checkId}</span>
                       </th>
-                      <td data-label="Status" className="min-w-0 px-3 py-3">
+                      <td data-label="Status" className={ADMIN_TD + ' min-w-0'}>
                         <StatusBadge
                           status={doctorCheckStatusLabel(check.status)}
                           tone={doctorCheckTone(check.status)}
                         />
                       </td>
-                      <td data-label="Detail" className="min-w-0 px-3 py-3 break-words">
+                      <td data-label="Detail" className={ADMIN_TD + ' min-w-0 break-words'}>
                         {check.detail}
                       </td>
                     </tr>
@@ -280,7 +271,7 @@ export default function AdminDoctor() {
               </table>
             </div>
           )}
-        </CardX>
+        </AdminPanel>
       )}
 
       {overview && checks.length > 0 && (

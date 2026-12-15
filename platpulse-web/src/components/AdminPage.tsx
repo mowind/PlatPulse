@@ -7,7 +7,7 @@
  * no query state and no routing, and they never add hover lift to a static
  * surface. Public Home and Node Detail do not use them.
  */
-import type { ReactNode } from 'react'
+import type { ReactNode, Ref } from 'react'
 import { InfoHint } from './InfoHint'
 import { CardX } from './ui/card-x'
 import { SURFACE_CARD_STATIC } from '../lib/surface'
@@ -26,7 +26,7 @@ export const ADMIN_TH = 'px-3 py-2 text-left text-xs font-medium text-muted-fore
 export const ADMIN_TD =
   'px-3 py-2.5 align-top max-md:in-[table[data-stack]]:px-0 max-md:in-[table[data-stack]]:py-1.5'
 /** Table row separator. */
-export const ADMIN_ROW = 'border-b border-border/60 align-top'
+export const ADMIN_ROW = 'border-b border-border/60 align-top transition-colors hover:bg-muted/40'
 /** Expanded detail row and its body. */
 export const ADMIN_DETAIL_ROW = 'border-b border-border/60 bg-muted/30'
 export const ADMIN_DETAIL_BODY = 'space-y-3 px-3 py-3 sm:px-4'
@@ -38,6 +38,7 @@ export function AdminPageHeader({
   description,
   info,
   actions,
+  headingRef,
   className,
 }: {
   title: ReactNode
@@ -48,6 +49,7 @@ export function AdminPageHeader({
   info?: { label: string; content: ReactNode }
   /** Primary action, refresh, or data time; sits right of the title. */
   actions?: ReactNode
+  headingRef?: Ref<HTMLHeadingElement>
   className?: string
 }) {
   return (
@@ -56,7 +58,7 @@ export function AdminPageHeader({
       className={cn('flex flex-wrap items-start justify-between gap-x-4 gap-y-2', className)}
     >
       <div className="min-w-0 flex-[1_1_18rem] space-y-0.5">
-        <h1 className={ADMIN_PAGE_TITLE}>{title}</h1>
+        <h1 ref={headingRef} tabIndex={headingRef ? -1 : undefined} className={ADMIN_PAGE_TITLE}>{title}</h1>
         {(description || info) && (
           <div className="flex min-w-0 items-start gap-1 text-sm text-muted-foreground">
             {description && <p className="min-w-0">{description}</p>}

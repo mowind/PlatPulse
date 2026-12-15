@@ -44,11 +44,13 @@ async function importECharts(): Promise<EChartsCore> {
     charts.BarChart,
     charts.MapChart,
     charts.ScatterChart,
+    charts.CustomChart,
     components.GridComponent,
     components.GeoComponent,
     components.TooltipComponent,
     components.AxisPointerComponent,
     components.LegendComponent,
+    components.MarkAreaComponent,
     renderers.CanvasRenderer,
     renderers.SVGRenderer,
   ])

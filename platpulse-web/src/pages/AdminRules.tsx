@@ -13,12 +13,10 @@ import {
 import { useAuth } from '../auth/AuthContext'
 import { Alert, AlertDescription, AlertTitle } from '../components/ui/alert'
 import { Button } from '../components/ui/button'
-import { CardX } from '../components/ui/card-x'
 import { Empty } from '../components/ui/empty'
 import { Checkbox, Input, Select } from '../components/ui/input'
 import { StatusBadge, formatObservedAt } from '../components/StatusBadge'
 import { cn } from '../lib/utils'
-import { SURFACE_CARD_STATIC, SURFACE_TOOLBAR } from '../lib/surface'
 import { severityLabel, severityTone } from '../lib/severity'
 import type {
   AlertRuleDetail,
@@ -28,7 +26,14 @@ import type {
   RulePreviewSubject,
   RuleStateDto,
 } from '../api/generated'
-import { ADMIN_PAGE_TITLE } from '../components/AdminPage'
+import {
+  ADMIN_PAGE_TITLE,
+  ADMIN_ROW,
+  ADMIN_TD,
+  ADMIN_TH,
+  AdminPageHeader,
+  AdminPanel,
+} from '../components/AdminPage'
 
 /**
  * PAGE-ADMIN-RULES and PAGE-ADMIN-RULE-DETAIL (parent #202, issue #204;
@@ -41,8 +46,6 @@ import { ADMIN_PAGE_TITLE } from '../components/AdminPage'
  * an Incident. Editing or disabling a Rule never rewrites an Incident's
  * opening rule version or evidence, and never clears an acknowledgment.
  */
-
-const CARD_SURFACE = cn('rounded-md border-none', SURFACE_CARD_STATIC)
 
 const SEVERITIES = ['info', 'warning', 'critical'] as const
 
@@ -163,13 +166,10 @@ export default function AdminRulesList() {
 
   return (
     <section className="w-full min-w-0 space-y-4">
-      <div className="space-y-1">
-        <h1 className={ADMIN_PAGE_TITLE}>Alert Rules</h1>
-        <p className="text-sm text-muted-foreground">
-          The typed Rule catalog. Open a Rule to read its effective inherited configuration and its
-          Network/Node overrides, preview a change, or save a typed edit under version safety.
-        </p>
-      </div>
+      <AdminPageHeader
+        title="Alert Rules"
+        description="The typed Rule catalog. Open a Rule to read its effective inherited configuration and its Network/Node overrides, preview a change, or save a typed edit under version safety."
+      />
 
       {query.isPending && (
         <p className="flex items-center gap-2 text-sm text-muted-foreground" role="status">
@@ -194,52 +194,54 @@ export default function AdminRulesList() {
       )}
 
       {rules.length > 0 && (
-        <div className="overflow-x-auto rounded-md border border-border/60">
-          <table data-stack className="w-full text-left text-sm" aria-label="Alert Rules">
-            <thead className={cn('text-xs uppercase tracking-wide text-muted-foreground', SURFACE_TOOLBAR)}>
-              <tr>
-                <th scope="col" className="px-3 py-2 font-medium">Rule</th>
-                <th scope="col" className="px-3 py-2 font-medium">Subject</th>
-                <th scope="col" className="px-3 py-2 font-medium">State</th>
-                <th scope="col" className="px-3 py-2 font-medium">Severity</th>
-                <th scope="col" className="px-3 py-2 font-medium">Version</th>
-                <th scope="col" className="px-3 py-2 font-medium">Open Incidents</th>
-                <th scope="col" className="px-3 py-2 font-medium">Subjects firing / pending</th>
-              </tr>
-            </thead>
-            <tbody>
-              {rules.map((rule) => (
-                <tr key={rule.ruleKey} className="border-t border-border/60">
-                  <th scope="row" data-label="Rule" className="min-w-0 px-3 py-2 font-medium">
-                    <Link
-                      className="inline-flex min-h-11 items-center underline-offset-4 hover:underline"
-                      to={'/admin/alerts/rules/' + encodeURIComponent(rule.ruleKey)}
-                    >
-                      {rule.ruleKey}
-                    </Link>
-                  </th>
-                  <td data-label="Subject" className="min-w-0 px-3 py-2">{rule.subjectKind}</td>
-                  <td data-label="State" className="min-w-0 px-3 py-2">
-                    <StatusBadge
-                      status={rule.enabled ? 'Enabled' : 'Disabled'}
-                      tone={rule.enabled ? 'ok' : 'neutral'}
-                    />
-                  </td>
-                  <td data-label="Severity" className="min-w-0 px-3 py-2">
-                    <StatusBadge status={severityLabel(rule.severity)} tone={severityTone(rule.severity)} />
-                  </td>
-                  <td data-label="Version" className="min-w-0 px-3 py-2 tabular-nums">{rule.version}</td>
-                  <td data-label="Open Incidents" className="min-w-0 px-3 py-2 tabular-nums">{rule.openIncidents}</td>
-                  <td data-label="Subjects firing / pending" className="min-w-0 px-3 py-2 tabular-nums">
-                    {rule.evaluation.evaluationUnavailable
-                      ? 'Unavailable'
-                      : rule.evaluation.firing + ' / ' + rule.evaluation.pending}
-                  </td>
+        <AdminPanel title="Alert Rules" count={rules.length} flush>
+          <div className="overflow-x-auto">
+            <table data-stack className="w-full text-left text-sm" aria-label="Alert Rules">
+              <thead>
+                <tr className="border-b border-border/60">
+                  <th scope="col" className={ADMIN_TH}>Rule</th>
+                  <th scope="col" className={ADMIN_TH}>Subject</th>
+                  <th scope="col" className={ADMIN_TH}>State</th>
+                  <th scope="col" className={ADMIN_TH}>Severity</th>
+                  <th scope="col" className={ADMIN_TH}>Version</th>
+                  <th scope="col" className={ADMIN_TH}>Open Incidents</th>
+                  <th scope="col" className={ADMIN_TH}>Subjects firing / pending</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
+              </thead>
+              <tbody>
+                {rules.map((rule) => (
+                  <tr key={rule.ruleKey} className={ADMIN_ROW}>
+                    <th scope="row" data-label="Rule" className={ADMIN_TD + ' min-w-0 font-medium'}>
+                      <Link
+                        className="inline-flex min-h-11 items-center underline-offset-4 hover:underline"
+                        to={'/admin/alerts/rules/' + encodeURIComponent(rule.ruleKey)}
+                      >
+                        {rule.ruleKey}
+                      </Link>
+                    </th>
+                    <td data-label="Subject" className={ADMIN_TD + ' min-w-0'}>{rule.subjectKind}</td>
+                    <td data-label="State" className={ADMIN_TD + ' min-w-0'}>
+                      <StatusBadge
+                        status={rule.enabled ? 'Enabled' : 'Disabled'}
+                        tone={rule.enabled ? 'ok' : 'neutral'}
+                      />
+                    </td>
+                    <td data-label="Severity" className={ADMIN_TD + ' min-w-0'}>
+                      <StatusBadge status={severityLabel(rule.severity)} tone={severityTone(rule.severity)} />
+                    </td>
+                    <td data-label="Version" className={ADMIN_TD + ' min-w-0 tabular-nums'}>{rule.version}</td>
+                    <td data-label="Open Incidents" className={ADMIN_TD + ' min-w-0 tabular-nums'}>{rule.openIncidents}</td>
+                    <td data-label="Subjects firing / pending" className={ADMIN_TD + ' min-w-0 tabular-nums'}>
+                      {rule.evaluation.evaluationUnavailable
+                        ? 'Unavailable'
+                        : rule.evaluation.firing + ' / ' + rule.evaluation.pending}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </AdminPanel>
       )}
     </section>
   )
@@ -378,7 +380,7 @@ function OverridesCard({
   }
 
   return (
-    <CardX size="medium" className={CARD_SURFACE} title="Network and Node overrides">
+    <AdminPanel title="Network and Node overrides">
       <div className="space-y-4">
         <p className="text-sm text-muted-foreground">{INHERITANCE_NOTE}</p>
         {rule.overrides.length === 0 ? (
@@ -386,22 +388,22 @@ function OverridesCard({
         ) : (
           <div className="overflow-x-auto rounded-md border border-border/60">
             <table data-stack className="w-full text-left text-sm" aria-label="Rule overrides">
-              <thead className={cn('text-xs uppercase tracking-wide text-muted-foreground', SURFACE_TOOLBAR)}>
-                <tr>
-                  <th scope="col" className="px-3 py-2 font-medium">Scope</th>
-                  <th scope="col" className="px-3 py-2 font-medium">Enabled</th>
-                  <th scope="col" className="px-3 py-2 font-medium">Severity</th>
-                  <th scope="col" className="px-3 py-2 font-medium">Condition</th>
-                  <th scope="col" className="px-3 py-2 font-medium">Updated</th>
-                  <th scope="col" className="px-3 py-2 font-medium">Action</th>
+              <thead>
+                <tr className="border-b border-border/60">
+                  <th scope="col" className={ADMIN_TH}>Scope</th>
+                  <th scope="col" className={ADMIN_TH}>Enabled</th>
+                  <th scope="col" className={ADMIN_TH}>Severity</th>
+                  <th scope="col" className={ADMIN_TH}>Condition</th>
+                  <th scope="col" className={ADMIN_TH}>Updated</th>
+                  <th scope="col" className={ADMIN_TH}>Action</th>
                 </tr>
               </thead>
               <tbody>
                 {rule.overrides.map((override) => {
                   const key = override.scopeKind + '/' + override.scopeValue
                   return (
-                    <tr key={key} className="border-t border-border/60 align-top">
-                      <th scope="row" data-label="Scope" className="min-w-0 px-3 py-2 font-medium">
+                    <tr key={key} className={ADMIN_ROW}>
+                      <th scope="row" data-label="Scope" className={ADMIN_TD + ' min-w-0 font-medium'}>
                         {override.scopeKind}: <span className="break-all">{override.scopeValue}</span>
                       </th>
                       <td data-label="Enabled" className="min-w-0 px-3 py-2">
@@ -559,7 +561,7 @@ function OverridesCard({
           </Button>
         </form>
       </div>
-    </CardX>
+    </AdminPanel>
   )
 }
 
@@ -600,7 +602,7 @@ function PreviewCard({
   }
 
   return (
-    <CardX size="medium" className={CARD_SURFACE} title="Preview this configuration">
+    <AdminPanel title="Preview this configuration">
       <div className="space-y-3">
         <p className="text-sm text-muted-foreground">
           Preview evaluates the unsaved form values against current facts. It is not a save: it
@@ -623,30 +625,30 @@ function PreviewCard({
         {subjects && subjects.length > 0 && (
           <div className="overflow-x-auto rounded-md border border-border/60">
             <table data-stack className="w-full text-left text-sm" aria-label="Previewed subjects">
-              <thead className={cn('text-xs uppercase tracking-wide text-muted-foreground', SURFACE_TOOLBAR)}>
-                <tr>
-                  <th scope="col" className="px-3 py-2 font-medium">Subject</th>
-                  <th scope="col" className="px-3 py-2 font-medium">Current state</th>
-                  <th scope="col" className="px-3 py-2 font-medium">Projected state</th>
-                  <th scope="col" className="px-3 py-2 font-medium">Would fire</th>
-                  <th scope="col" className="px-3 py-2 font-medium">Note</th>
+              <thead>
+                <tr className="border-b border-border/60">
+                  <th scope="col" className={ADMIN_TH}>Subject</th>
+                  <th scope="col" className={ADMIN_TH}>Current state</th>
+                  <th scope="col" className={ADMIN_TH}>Projected state</th>
+                  <th scope="col" className={ADMIN_TH}>Would fire</th>
+                  <th scope="col" className={ADMIN_TH}>Note</th>
                 </tr>
               </thead>
               <tbody>
                 {subjects.map((subject) => (
-                  <tr key={subject.subjectKind + '/' + subject.subjectKey} className="border-t border-border/60">
-                    <th scope="row" data-label="Subject" className="min-w-0 px-3 py-2 font-medium break-all">
+                  <tr key={subject.subjectKind + '/' + subject.subjectKey} className={ADMIN_ROW}>
+                    <th scope="row" data-label="Subject" className={ADMIN_TD + ' min-w-0 font-medium break-all'}>
                       {subject.subjectKind}: {subject.subjectKey}
                     </th>
-                    <td data-label="Current state" className="min-w-0 px-3 py-2">{subject.currentState}</td>
-                    <td data-label="Projected state" className="min-w-0 px-3 py-2">{subject.projectedState}</td>
-                    <td data-label="Would fire" className="min-w-0 px-3 py-2">
+                    <td data-label="Current state" className={ADMIN_TD + ' min-w-0'}>{subject.currentState}</td>
+                    <td data-label="Projected state" className={ADMIN_TD + ' min-w-0'}>{subject.projectedState}</td>
+                    <td data-label="Would fire" className={ADMIN_TD + ' min-w-0'}>
                       <StatusBadge
                         status={subject.wouldFire ? 'Yes' : 'No'}
                         tone={subject.wouldFire ? 'warning' : 'neutral'}
                       />
                     </td>
-                    <td data-label="Note" className="min-w-0 px-3 py-2">{subject.note}</td>
+                    <td data-label="Note" className={ADMIN_TD + ' min-w-0'}>{subject.note}</td>
                   </tr>
                 ))}
               </tbody>
@@ -654,13 +656,13 @@ function PreviewCard({
           </div>
         )}
       </div>
-    </CardX>
+    </AdminPanel>
   )
 }
 
 function VersionsCard({ rule }: { rule: AlertRuleDetail }) {
   return (
-    <CardX size="medium" className={CARD_SURFACE} title="Immutable version history">
+    <AdminPanel title="Immutable version history">
       <div className="space-y-2">
         <p className="text-sm text-muted-foreground">
           Every configuration change, including an override change, appends an immutable composed
@@ -668,84 +670,84 @@ function VersionsCard({ rule }: { rule: AlertRuleDetail }) {
         </p>
         <div className="overflow-x-auto rounded-md border border-border/60">
           <table data-stack className="w-full text-left text-sm" aria-label="Rule versions">
-            <thead className={cn('text-xs uppercase tracking-wide text-muted-foreground', SURFACE_TOOLBAR)}>
-              <tr>
-                <th scope="col" className="px-3 py-2 font-medium">Version</th>
-                <th scope="col" className="px-3 py-2 font-medium">Severity</th>
-                <th scope="col" className="px-3 py-2 font-medium">Condition</th>
-                <th scope="col" className="px-3 py-2 font-medium">Saved</th>
+            <thead>
+              <tr className="border-b border-border/60">
+                <th scope="col" className={ADMIN_TH}>Version</th>
+                <th scope="col" className={ADMIN_TH}>Severity</th>
+                <th scope="col" className={ADMIN_TH}>Condition</th>
+                <th scope="col" className={ADMIN_TH}>Saved</th>
               </tr>
             </thead>
             <tbody>
               {rule.versions.map((version) => (
-                <tr key={version.version} className="border-t border-border/60">
-                  <th scope="row" data-label="Version" className="min-w-0 px-3 py-2 font-medium tabular-nums">
+                <tr key={version.version} className={ADMIN_ROW}>
+                  <th scope="row" data-label="Version" className={ADMIN_TD + ' min-w-0 font-medium tabular-nums'}>
                     {version.version}
                   </th>
-                  <td data-label="Severity" className="min-w-0 px-3 py-2">
+                  <td data-label="Severity" className={ADMIN_TD + ' min-w-0'}>
                     <StatusBadge status={severityLabel(version.severity)} tone={severityTone(version.severity)} />
                   </td>
-                  <td data-label="Condition" className="min-w-0 px-3 py-2">{conditionSummary(version.condition)}</td>
-                  <td data-label="Saved" className="min-w-0 px-3 py-2">{formatObservedAt(version.createdAt)}</td>
+                  <td data-label="Condition" className={ADMIN_TD + ' min-w-0'}>{conditionSummary(version.condition)}</td>
+                  <td data-label="Saved" className={ADMIN_TD + ' min-w-0'}>{formatObservedAt(version.createdAt)}</td>
                 </tr>
               ))}
             </tbody>
           </table>
         </div>
       </div>
-    </CardX>
+    </AdminPanel>
   )
 }
 
 function StatesCard({ rule }: { rule: AlertRuleDetail }) {
   const states: RuleStateDto[] = rule.states
   return (
-    <CardX size="medium" className={CARD_SURFACE} title="Evaluated subject state">
+    <AdminPanel title="Evaluated subject state">
       {states.length === 0 ? (
         <Empty description="No subject has evaluated state for this Rule yet." />
       ) : (
         <div className="overflow-x-auto rounded-md border border-border/60">
           <table data-stack className="w-full text-left text-sm" aria-label="Rule subject states">
-            <thead className={cn('text-xs uppercase tracking-wide text-muted-foreground', SURFACE_TOOLBAR)}>
-              <tr>
-                <th scope="col" className="px-3 py-2 font-medium">Subject</th>
-                <th scope="col" className="px-3 py-2 font-medium">State</th>
-                <th scope="col" className="px-3 py-2 font-medium">Input</th>
-                <th scope="col" className="px-3 py-2 font-medium">Since</th>
-                <th scope="col" className="px-3 py-2 font-medium">Last evaluated</th>
-                <th scope="col" className="px-3 py-2 font-medium">Open Incidents</th>
+            <thead>
+              <tr className="border-b border-border/60">
+                <th scope="col" className={ADMIN_TH}>Subject</th>
+                <th scope="col" className={ADMIN_TH}>State</th>
+                <th scope="col" className={ADMIN_TH}>Input</th>
+                <th scope="col" className={ADMIN_TH}>Since</th>
+                <th scope="col" className={ADMIN_TH}>Last evaluated</th>
+                <th scope="col" className={ADMIN_TH}>Open Incidents</th>
               </tr>
             </thead>
             <tbody>
               {states.map((state) => (
-                <tr key={state.subjectKind + '/' + state.subjectKey} className="border-t border-border/60">
-                  <th scope="row" data-label="Subject" className="min-w-0 px-3 py-2 font-medium break-all">
+                <tr key={state.subjectKind + '/' + state.subjectKey} className={ADMIN_ROW}>
+                  <th scope="row" data-label="Subject" className={ADMIN_TD + ' min-w-0 font-medium break-all'}>
                     {state.subjectKind}: {state.subjectKey}
                   </th>
-                  <td data-label="State" className="min-w-0 px-3 py-2">
+                  <td data-label="State" className={ADMIN_TD + ' min-w-0'}>
                     {state.evaluationUnavailable ? (
                       <StatusBadge status="Unavailable" tone="neutral" />
                     ) : (
                       state.state
                     )}
                   </td>
-                  <td data-label="Input" className="min-w-0 px-3 py-2">
+                  <td data-label="Input" className={ADMIN_TD + ' min-w-0'}>
                     {state.evaluationUnavailable
                       ? 'Unknown (never treat unknown as 0)'
                       : state.inputValue === null || state.inputValue === undefined
                         ? state.inputKind
                         : state.inputKind + ' = ' + state.inputValue}
                   </td>
-                  <td data-label="Since" className="min-w-0 px-3 py-2">{formatObservedAt(state.since)}</td>
-                  <td data-label="Last evaluated" className="min-w-0 px-3 py-2">{formatObservedAt(state.lastEvaluatedAt)}</td>
-                  <td data-label="Open Incidents" className="min-w-0 px-3 py-2 tabular-nums">{state.openIncidents}</td>
+                  <td data-label="Since" className={ADMIN_TD + ' min-w-0'}>{formatObservedAt(state.since)}</td>
+                  <td data-label="Last evaluated" className={ADMIN_TD + ' min-w-0'}>{formatObservedAt(state.lastEvaluatedAt)}</td>
+                  <td data-label="Open Incidents" className={ADMIN_TD + ' min-w-0 tabular-nums'}>{state.openIncidents}</td>
                 </tr>
               ))}
             </tbody>
           </table>
         </div>
       )}
-    </CardX>
+    </AdminPanel>
   )
 }
 
@@ -882,31 +884,37 @@ export function AdminRuleDetailPage() {
 
   return (
     <section className="w-full min-w-0 space-y-4">
-      <div className="space-y-1">
-        <h1 className={ADMIN_PAGE_TITLE}>Alert Rule {rule.ruleKey}</h1>
-        <p className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground">
-          <StatusBadge status={rule.enabled ? 'Enabled' : 'Disabled'} tone={rule.enabled ? 'ok' : 'neutral'} />
-          <StatusBadge status={severityLabel(rule.severity)} tone={severityTone(rule.severity)} />
-          <span>Composed version {rule.version}</span>
-          <span>·</span>
-          <span>{rule.openIncidents} open Incident(s)</span>
-        </p>
-        <Link
-          className="inline-flex min-h-11 items-center text-sm font-medium underline-offset-4 hover:underline"
-          to="/admin/alerts/rules"
-        >
-          Back to Alert Rules
-        </Link>
-      </div>
+      <AdminPageHeader
+        title={'Alert Rule ' + rule.ruleKey}
+        description={
+          <span className="flex flex-wrap items-center gap-2">
+            <StatusBadge status={rule.enabled ? 'Enabled' : 'Disabled'} tone={rule.enabled ? 'ok' : 'neutral'} />
+            <StatusBadge status={severityLabel(rule.severity)} tone={severityTone(rule.severity)} />
+            <span>Composed version {rule.version}</span>
+            <span>·</span>
+            <span>{rule.openIncidents} open Incident(s)</span>
+          </span>
+        }
+        actions={
+          <Link
+            className="inline-flex min-h-11 items-center text-sm font-medium underline-offset-4 hover:underline"
+            to="/admin/alerts/rules"
+          >
+            Back to Alert Rules
+          </Link>
+        }
+      />
 
       {query.isRefetchError && (
-        <p role="alert" className="rounded-md border border-destructive/40 bg-destructive/5 p-3 text-sm text-destructive">
-          Failed to refresh; showing the last successful Rule values.
-        </p>
+        <Alert variant="destructive">
+          <AlertDescription>
+            Failed to refresh; showing the last successful Rule values.
+          </AlertDescription>
+        </Alert>
       )}
 
       {!draft.enabled && (
-        <Alert>
+        <Alert variant="info">
           <AlertTitle>This Rule is disabled</AlertTitle>
           <AlertDescription>
             New Incidents will not open while it is disabled. Disabling does not resolve, retract, or
@@ -916,7 +924,7 @@ export function AdminRuleDetailPage() {
         </Alert>
       )}
 
-      <CardX size="medium" className={CARD_SURFACE} title="Baseline configuration">
+      <AdminPanel title="Baseline configuration">
         <dl className="grid gap-3 sm:grid-cols-2">
           <div>
             <dt className="text-xs uppercase tracking-wide text-muted-foreground">Subject kind</dt>
@@ -944,11 +952,11 @@ export function AdminRuleDetailPage() {
           </div>
         </dl>
         <p className="mt-3 text-sm text-muted-foreground">{INHERITANCE_NOTE}</p>
-      </CardX>
+      </AdminPanel>
 
       {conflict && <ConflictNotice onReload={() => void reloadConfiguration()} busy={reloading} />}
 
-      <CardX size="medium" className={CARD_SURFACE} title="Edit this Rule">
+      <AdminPanel title="Edit this Rule">
         <form className="space-y-3" onSubmit={(event) => void save(event)} aria-label="Edit the Alert Rule">
           <label className="flex items-center gap-2 text-sm">
             <Checkbox
@@ -1020,7 +1028,7 @@ export function AdminRuleDetailPage() {
             Save Rule
           </Button>
         </form>
-      </CardX>
+      </AdminPanel>
 
       <PreviewCard rule={rule} draft={draft} csrfToken={csrfToken} disabled={conflict} />
 

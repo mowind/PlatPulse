@@ -11,7 +11,13 @@ export const alertVariants = cva(
       variant: {
         default: 'bg-background text-foreground',
         destructive:
-          'text-destructive bg-background *:data-[slot=alert-description]:text-destructive/90 *:[svg]:text-current',
+          'border-destructive/40 bg-destructive/5 text-destructive-text *:data-[slot=alert-description]:text-destructive-text/90 *:[svg]:text-current',
+        warning:
+          'border-warning/40 bg-warning/10 text-warning-text *:data-[slot=alert-description]:text-warning-text/90 *:[svg]:text-current',
+        success:
+          'border-emerald-600/30 bg-emerald-500/10 text-success-text *:data-[slot=alert-description]:text-success-text/90 *:[svg]:text-current',
+        info:
+          'border-sky-600/30 bg-sky-500/10 text-sky-700 dark:border-sky-400/30 dark:bg-sky-400/10 dark:text-sky-300 *:data-[slot=alert-description]:text-sky-700/90 dark:*:data-[slot=alert-description]:text-sky-300/90 *:[svg]:text-current',
       },
     },
     defaultVariants: { variant: 'default' },

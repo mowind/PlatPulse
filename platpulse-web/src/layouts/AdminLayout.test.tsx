@@ -144,4 +144,25 @@ describe('Admin navigation drawer across the sidebar breakpoint', () => {
     expect(menu.getAttribute('aria-expanded')).toBe('false')
     expect(document.body.style.overflow).toBe('scroll')
   })
+
+  it('uses Emerald active sidebar styling, compact desktop nav height, and places server notices in main rather than header', async () => {
+    installViewport(true)
+    await renderAdmin()
+    const nav = screen.getByRole('navigation', { name: 'Admin' })
+    expect(nav.className).toContain('lg:gap-0')
+    expect(nav.className).toContain('lg:py-2')
+
+    const activeLink = screen.getByRole('link', { name: 'Sessions' })
+    expect(activeLink.getAttribute('aria-current')).toBe('page')
+    expect(activeLink.className).toContain('bg-emerald-500/12')
+    expect(activeLink.className).toContain('text-emerald-700')
+    expect(activeLink.className).toContain('before:bg-emerald-600')
+
+    const header = document.querySelector('[data-slot="admin-header"]')!
+    expect(screen.getByRole('group', { name: 'Admin connection status' }).closest('[data-slot="admin-header"]')).toBe(header)
+
+    const notice = await screen.findByText('Server is temporarily unavailable. Retrying automatically.')
+    expect(header.contains(notice)).toBe(false)
+    expect(notice.closest('main')).not.toBeNull()
+  })
 })

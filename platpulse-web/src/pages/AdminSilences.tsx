@@ -9,14 +9,21 @@ import {
 import { useAuth } from '../auth/AuthContext'
 import { Alert, AlertDescription, AlertTitle } from '../components/ui/alert'
 import { Button } from '../components/ui/button'
-import { CardX } from '../components/ui/card-x'
 import { Empty } from '../components/ui/empty'
 import { Input, Select } from '../components/ui/input'
 import { StatusBadge, formatObservedAt } from '../components/StatusBadge'
 import { cn } from '../lib/utils'
-import { SURFACE_CARD_STATIC, SURFACE_TOOLBAR } from '../lib/surface'
 import type { SilenceDto } from '../api/generated'
-import { ADMIN_PAGE_TITLE } from '../components/AdminPage'
+import {
+  ADMIN_ROW,
+  ADMIN_SECONDARY,
+  ADMIN_TD,
+  ADMIN_TH,
+  AdminPageHeader,
+  AdminPanel,
+  AdminToolbar,
+  AdminToolbarField,
+} from '../components/AdminPage'
 
 /**
  * PAGE-ADMIN-SILENCES (issue #205; webui.md §15.8). Owners list every Silence
@@ -32,8 +39,6 @@ import { ADMIN_PAGE_TITLE } from '../components/AdminPage'
  * sanitized Server error. A transport failure is reported as an unknown outcome
  * with a reconciliation instruction, never as a failed mutation.
  */
-
-const CARD_SURFACE = cn('rounded-md border-none', SURFACE_CARD_STATIC)
 
 const MATCHER_KINDS = ['all', 'agent', 'node', 'network'] as const
 
@@ -241,15 +246,13 @@ export default function AdminSilencesList() {
 
   return (
     <section className="w-full min-w-0 space-y-4">
-      <div className="space-y-1">
-        <h1 ref={headingRef} tabIndex={-1} className={ADMIN_PAGE_TITLE}>Silences</h1>
-        <p className="text-sm text-muted-foreground">
-          Each row is one time-bounded Silence with the Server-owned status and the recorded
-          authorship. Creating or cancelling one is an audited Owner action.
-        </p>
-      </div>
+      <AdminPageHeader
+        headingRef={headingRef}
+        title="Silences"
+        description="Each row is one time-bounded Silence with the Server-owned status and the recorded authorship. Creating or cancelling one is an audited Owner action."
+      />
 
-      <Alert>
+      <Alert variant="info">
         <AlertTitle>What a Silence does and does not do</AlertTitle>
         <AlertDescription>
           A Silence suppresses delivery only. It never stops Alert evaluation and never deletes an
@@ -259,14 +262,8 @@ export default function AdminSilencesList() {
         </AlertDescription>
       </Alert>
 
-      <form
-        className={cn('flex flex-wrap items-end gap-3 rounded-md border-none p-3', SURFACE_TOOLBAR)}
-        role="group"
-        aria-label="Silence filters"
-        onSubmit={(event) => event.preventDefault()}
-      >
-        <label className="flex flex-col gap-1 text-xs font-medium tracking-wider text-muted-foreground">
-          Status
+      <AdminToolbar label="Silence filters">
+        <AdminToolbarField label="Status">
           <Select
             className="w-auto min-w-36"
             value={statusFilter}
@@ -277,10 +274,10 @@ export default function AdminSilencesList() {
             <option value="expired">Expired</option>
             <option value="cancelled">Cancelled</option>
           </Select>
-        </label>
-      </form>
+        </AdminToolbarField>
+      </AdminToolbar>
 
-      <CardX size="medium" className={CARD_SURFACE} title="Create Silence">
+      <AdminPanel title="Create Silence">
         <form className="space-y-3" onSubmit={submit} aria-label="Create Silence">
           <div className="grid gap-3 sm:grid-cols-2">
             <label className="space-y-1 text-sm">
@@ -394,7 +391,7 @@ export default function AdminSilencesList() {
           </Button>
           <FormFeedbackNote feedback={feedback} />
         </form>
-      </CardX>
+      </AdminPanel>
 
       {!query.data && query.isPending && (
         <p className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground" role="status">
@@ -403,109 +400,101 @@ export default function AdminSilencesList() {
       )}
 
       {!query.data && query.isError && (
-        <div
-          className="flex flex-wrap items-center gap-2 rounded-md border border-destructive/40 bg-destructive/5 p-3 text-sm"
-          role="alert"
-        >
-          <StatusBadge status="Error" tone="error" />
-          <span className="min-w-0 break-words">
-            {errorMessage(query.error, 'Unable to load the Silences')}
-          </span>
-          <Button variant="link" size="sm" onClick={() => void query.refetch()}>
-            Try again
-          </Button>
-        </div>
+        <Alert variant="destructive">
+          <AlertDescription className="flex flex-wrap items-center gap-2">
+            <StatusBadge status="Error" tone="error" />
+            <span className="min-w-0 break-words">
+              {errorMessage(query.error, 'Unable to load the Silences')}
+            </span>
+            <Button variant="link" size="sm" onClick={() => void query.refetch()}>
+              Try again
+            </Button>
+          </AlertDescription>
+        </Alert>
       )}
 
       {query.data && query.isRefetchError && (
-        <div
-          className="flex flex-wrap items-center gap-2 rounded-md border border-destructive/40 bg-destructive/5 p-3 text-sm"
-          role="alert"
-        >
-          <StatusBadge status="Error" tone="error" /> Failed to refresh; showing the last successful
-          Silence values.
-        </div>
+        <Alert variant="destructive">
+          <AlertDescription className="flex flex-wrap items-center gap-2">
+            <StatusBadge status="Error" tone="error" /> Failed to refresh; showing the last successful
+            Silence values.
+          </AlertDescription>
+        </Alert>
       )}
 
       {query.data && silences.length === 0 && (
-        <CardX size="medium" className={CARD_SURFACE}>
+        <AdminPanel title="Silences" count={0}>
           <Empty description="No Silences match these filters." />
-        </CardX>
+        </AdminPanel>
       )}
 
       {query.data && silences.length > 0 && (
-        <CardX
-          size="medium"
-          className={CARD_SURFACE}
-          contentClassName="p-0"
-          segmented
-          title={'Silences · ' + silences.length}
-        >
+        <AdminPanel title="Silences" count={silences.length} flush>
           <div className="overflow-x-auto">
             <table data-stack data-slot="silence-table" className="w-full text-sm">
               <caption className="sr-only">Silences</caption>
               <thead>
-                <tr className="border-b">
-                  <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                <tr className="border-b border-border/60">
+                  <th scope="col" className={ADMIN_TH}>
                     Silence
                   </th>
-                  <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                  <th scope="col" className={ADMIN_TH}>
                     Matcher
                   </th>
-                  <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                  <th scope="col" className={ADMIN_TH}>
                     Reason
                   </th>
-                  <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                  <th scope="col" className={ADMIN_TH}>
                     Window
                   </th>
-                  <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                  <th scope="col" className={ADMIN_TH}>
                     Created
                   </th>
-                  <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                  <th scope="col" className={ADMIN_TH}>
                     Cancelled
                   </th>
-                  <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                  <th scope="col" className={ADMIN_TH}>
                     Action
                   </th>
                 </tr>
               </thead>
               <tbody>
                 {silences.map((silence) => (
-                  <tr key={silence.silenceId} className="border-b border-border/60 align-top">
-                    <th scope="row" data-label="Silence" className="min-w-0 px-3 py-3 text-left">
+                  <tr key={silence.silenceId} className={ADMIN_ROW}>
+                    <th scope="row" data-label="Silence" className={ADMIN_TD + ' min-w-0 text-left'}>
                       <span className="break-all font-medium">{shortId(silence.silenceId)}</span>
                       <span className="mt-1 block">
                         <StatusBadge status={capitalize(silence.status)} tone={statusTone(silence.status)} />
                       </span>
                     </th>
-                    <td data-label="Matcher" className="min-w-0 px-3 py-3">
+                    <td data-label="Matcher" className={ADMIN_TD + ' min-w-0'}>
                       <span className="font-medium">{capitalize(silence.matcherKind)}</span>
-                      <span className="mt-1 block break-words text-muted-foreground">
+                      <span className={'mt-1 block break-words ' + ADMIN_SECONDARY}>
                         {silence.matcherValue ?? 'All alerts'}
                       </span>
                     </td>
-                    <td data-label="Reason" className="min-w-0 px-3 py-3 break-words">
+                    <td data-label="Reason" className={ADMIN_TD + ' min-w-0 break-words'}>
                       {silence.reason}
                     </td>
-                    <td data-label="Window" className="min-w-0 px-3 py-3">
+                    <td data-label="Window" className={ADMIN_TD + ' min-w-0'}>
                       <span className="block">{formatObservedAt(silence.startsAt)}</span>
-                      <span className="block text-muted-foreground">
+                      <span className={'block ' + ADMIN_SECONDARY}>
                         to {formatObservedAt(silence.endsAt)}
                       </span>
                     </td>
-                    <td data-label="Created" className="min-w-0 px-3 py-3">
+                    <td data-label="Created" className={ADMIN_TD + ' min-w-0'}>
                       <span className="block">{formatObservedAt(silence.createdAt)}</span>
-                      <span className="mt-1 block break-all text-muted-foreground">
+                      <span className={'mt-1 block break-all ' + ADMIN_SECONDARY}>
                         by {silence.createdBy}
                       </span>
                     </td>
-                    <td data-label="Cancelled" className="min-w-0 px-3 py-3">
+                    <td data-label="Cancelled" className={ADMIN_TD + ' min-w-0'}>
                       <span className="block">{formatOptional(silence.cancelledAt)}</span>
-                      <span className="mt-1 block break-all text-muted-foreground">
+                      <span className={'mt-1 block break-all ' + ADMIN_SECONDARY}>
                         {silence.cancelledBy ? 'by ' + silence.cancelledBy : ''}
                       </span>
                     </td>
-                    <td data-label="Action" className="min-w-0 px-3 py-3">
+                    <td data-label="Action" className={ADMIN_TD + ' min-w-0'}>
                       {silence.status === 'active' ? (
                         confirming === silence.silenceId ? (
                           <span
@@ -564,7 +553,7 @@ export default function AdminSilencesList() {
               </tbody>
             </table>
           </div>
-        </CardX>
+        </AdminPanel>
       )}
     </section>
   )

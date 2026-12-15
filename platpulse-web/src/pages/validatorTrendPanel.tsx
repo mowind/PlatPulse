@@ -22,6 +22,7 @@ import { useAdminValidatorTrend } from '../api/admin'
 import { useAuth } from '../auth/AuthContext'
 import { DetailItem, DetailList } from '../components/DetailList'
 import { StatusBadge, formatObservedAt } from '../components/StatusBadge'
+import ValidatorTrendChart from '../components/ValidatorTrendChart'
 import { Button } from '../components/ui/button'
 import { CardX } from '../components/ui/card-x'
 import { Select } from '../components/ui/input'
@@ -33,14 +34,12 @@ import {
   VALIDATOR_TREND_SERIES,
   validatorTrendAssociationLabel,
   validatorTrendAssociationNotice,
-  validatorTrendChartGeometry,
   validatorTrendCounterNotice,
   validatorTrendCoverage,
   validatorTrendDayWindow,
   validatorTrendDelay,
   validatorTrendForeignNotice,
   validatorTrendGapNotice,
-  validatorTrendLinePath,
   validatorTrendMonthWindow,
   validatorTrendRange,
   validatorTrendSampleTimeLabel,
@@ -51,9 +50,8 @@ import {
 } from '../validatorTrend'
 import type {
   AdminValidatorTrendPoint,
-  AdminValidatorTrendResponse,
 } from '../api/generated'
-import { ADMIN_SECTION_TITLE } from '../components/AdminPage'
+import { ADMIN_ROW, ADMIN_SECTION_TITLE, ADMIN_TD, ADMIN_TH } from '../components/AdminPage'
 
 const CARD_SURFACE = cn('rounded-md border-none', SURFACE_CARD_STATIC)
 
@@ -96,94 +94,6 @@ export function useValidatorTrendWindow(initialDays = 30): ValidatorTrendWindow 
   }
 }
 
-/** The drawing of one series. A gap is a band, a missing value is a break, and
- *  the values are never filled in: the plot shows the evidence it has. */
-function TrendChart({
-  page,
-  series,
-}: {
-  page: AdminValidatorTrendResponse
-  series: ValidatorTrendSeries
-}) {
-  const chart = validatorTrendChartGeometry(page, series)
-  const definition = VALIDATOR_TREND_SERIES.find((item) => item.value === series)
-  const label =
-    definition?.label +
-    ' of this Validator over ' +
-    page.answeredFromLocalDate +
-    ' to ' +
-    page.answeredToLocalDate +
-    ' in ' +
-    page.timezone
-  return (
-    <figure className="mt-3" data-slot="validator-trend-chart">
-      <svg
-        className="h-40 w-full text-foreground"
-        viewBox={'0 0 ' + chart.width + ' ' + (chart.bottom + 8)}
-        role="img"
-        aria-label={
-          label +
-          ': ' +
-          chart.columns.length +
-          ' stored day(s) drawn, ' +
-          chart.unknownDays +
-          ' configured local day(s) without a snapshot and ' +
-          chart.unknownValues +
-          ' stored day(s) whose row carries no value for this series'
-        }
-        preserveAspectRatio="none"
-      >
-        {chart.gapBands.map((band) => (
-          <rect
-            key={band.key}
-            x={band.x}
-            y={chart.top}
-            width={band.width}
-            height={chart.bottom - chart.top}
-            className="fill-muted-foreground/20"
-          />
-        ))}
-        {chart.segments.map((segment) =>
-          segment.length > 1 ? (
-            <path
-              key={'line-' + segment[0].localDate}
-              d={validatorTrendLinePath(segment)}
-              className="stroke-current"
-              fill="none"
-              strokeWidth={1.5}
-            />
-          ) : null,
-        )}
-        {chart.columns.map((column) => (
-          <circle
-            key={column.localDate}
-            cx={column.x}
-            cy={column.y}
-            r={2}
-            className="fill-current"
-          />
-        ))}
-      </svg>
-      <figcaption className="mt-1 text-xs text-muted-foreground">
-        {label}. {chart.columns.length} stored day(s) are drawn
-        {chart.unknownDays > 0
-          ? '; ' +
-            chart.unknownDays +
-            ' configured local day(s) of this stretch hold no snapshot and are drawn as silence'
-          : ''}
-        {chart.unknownValues > 0
-          ? '; ' +
-            chart.unknownValues +
-            ' stored day(s) whose row carries no ' +
-            (definition?.label.toLowerCase() ?? 'value') +
-            ' are left blank'
-          : ''}
-        . Shaded bands are silences, and the line breaks across them rather than drawing through.
-      </figcaption>
-    </figure>
-  )
-}
-
 function PointsTable({
   points,
   timezone,
@@ -201,32 +111,32 @@ function PointsTable({
           Provider counters carried
         </caption>
         <thead>
-          <tr className="border-b">
-            <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+          <tr className="border-b border-border/60">
+            <th scope="col" className={ADMIN_TH}>
               Local day ({timezone})
             </th>
-            <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+            <th scope="col" className={ADMIN_TH}>
               Rank
             </th>
-            <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+            <th scope="col" className={ADMIN_TH}>
               Stake
             </th>
-            <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+            <th scope="col" className={ADMIN_TH}>
               Delegators
             </th>
-            <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+            <th scope="col" className={ADMIN_TH}>
               Reward (cumulative)
             </th>
-            <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+            <th scope="col" className={ADMIN_TH}>
               Blocks (cumulative)
             </th>
-            <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+            <th scope="col" className={ADMIN_TH}>
               Sample time
             </th>
-            <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+            <th scope="col" className={ADMIN_TH}>
               Delay
             </th>
-            <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+            <th scope="col" className={ADMIN_TH}>
               Source
             </th>
           </tr>
@@ -235,8 +145,8 @@ function PointsTable({
           {points.map((point) => {
             const window = validatorTrendDayWindow(point)
             return (
-              <tr key={point.localDate + point.observationKey} className="border-b border-border/60 align-top">
-                <th scope="row" data-label="Local day" className="min-w-0 px-3 py-3 text-left">
+              <tr key={point.localDate + point.observationKey} className={ADMIN_ROW}>
+                <th scope="row" data-label="Local day" className={ADMIN_TD + ' min-w-0 text-left'}>
                   <span className="block font-medium">{point.localDate}</span>
                   <span className="mt-0.5 block text-[11px] text-muted-foreground break-all">
                     {window.from} → {window.to}
@@ -246,22 +156,22 @@ function PointsTable({
                     Month {point.monthKey}
                   </span>
                 </th>
-                <td data-label="Rank" className="min-w-0 px-3 py-3">
+                <td data-label="Rank" className={ADMIN_TD + ' min-w-0'}>
                   {point.rank ?? 'Unknown'}
                 </td>
-                <td data-label="Stake" className="min-w-0 px-3 py-3">
+                <td data-label="Stake" className={ADMIN_TD + ' min-w-0'}>
                   {formatAmountExact(point.stakeAmount)}
                 </td>
-                <td data-label="Delegators" className="min-w-0 px-3 py-3">
+                <td data-label="Delegators" className={ADMIN_TD + ' min-w-0'}>
                   {point.delegatorCount ?? 'Unknown'}
                 </td>
-                <td data-label="Reward (cumulative)" className="min-w-0 px-3 py-3">
+                <td data-label="Reward (cumulative)" className={ADMIN_TD + ' min-w-0'}>
                   {formatAmountExact(point.rewardAmount)}
                 </td>
-                <td data-label="Blocks (cumulative)" className="min-w-0 px-3 py-3">
+                <td data-label="Blocks (cumulative)" className={ADMIN_TD + ' min-w-0'}>
                   {point.blockCount ?? 'Unknown'}
                 </td>
-                <td data-label="Sample time" className="min-w-0 px-3 py-3">
+                <td data-label="Sample time" className={ADMIN_TD + ' min-w-0'}>
                   <span className="block">{validatorTrendSampleTimeLabel(point.sampleTime)}</span>
                   {validatorTrendTimestamps(point).map((stamp) => (
                     <span
@@ -272,10 +182,10 @@ function PointsTable({
                     </span>
                   ))}
                 </td>
-                <td data-label="Delay" className="min-w-0 px-3 py-3">
+                <td data-label="Delay" className={ADMIN_TD + ' min-w-0'}>
                   {validatorTrendDelay(point.delaySeconds, point.clockSuspect)}
                 </td>
-                <td data-label="Source" className="min-w-0 px-3 py-3">
+                <td data-label="Source" className={ADMIN_TD + ' min-w-0'}>
                   <span className="block break-all">{point.source}</span>
                   <span className="mt-0.5 block text-[11px] text-muted-foreground break-all">
                     Epoch {point.epoch ?? 'Unknown'}
@@ -453,7 +363,7 @@ export function ValidatorTrendPanel({ validatorId }: { validatorId: string }) {
                 </DetailItem>
               </DetailList>
             </div>
-            <TrendChart page={data} series={series} />
+            <ValidatorTrendChart page={data} series={series} />
             <div className="mt-3 flex flex-wrap gap-2" role="group" aria-label="Trend paging">
               <Button
                 variant="outline"
@@ -506,34 +416,34 @@ export function ValidatorTrendPanel({ validatorId }: { validatorId: string }) {
                     boundaries really fall on
                   </caption>
                   <thead>
-                    <tr className="border-b">
-                      <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                    <tr className="border-b border-border/60">
+                      <th scope="col" className={ADMIN_TH}>
                         Month
                       </th>
-                      <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                      <th scope="col" className={ADMIN_TH}>
                         Configured boundary in UTC
                       </th>
-                      <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                      <th scope="col" className={ADMIN_TH}>
                         Observed days
                       </th>
-                      <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                      <th scope="col" className={ADMIN_TH}>
                         First / last observed
                       </th>
                     </tr>
                   </thead>
                   <tbody>
                     {data.months.map((month) => (
-                      <tr key={month.monthKey} className="border-b border-border/60 align-top">
-                        <th scope="row" data-label="Month" className="min-w-0 px-3 py-3 text-left font-medium">
+                      <tr key={month.monthKey} className={ADMIN_ROW}>
+                        <th scope="row" data-label="Month" className={ADMIN_TD + ' min-w-0 text-left font-medium'}>
                           {month.monthKey}
                         </th>
-                        <td data-label="Configured boundary in UTC" className="min-w-0 px-3 py-3 break-all">
+                        <td data-label="Configured boundary in UTC" className={ADMIN_TD + ' min-w-0 break-all'}>
                           {validatorTrendMonthWindow(month)}
                         </td>
-                        <td data-label="Observed days" className="min-w-0 px-3 py-3">
+                        <td data-label="Observed days" className={ADMIN_TD + ' min-w-0'}>
                           {month.observedDays}
                         </td>
-                        <td data-label="First / last observed" className="min-w-0 px-3 py-3">
+                        <td data-label="First / last observed" className={ADMIN_TD + ' min-w-0'}>
                           {(month.firstLocalDate ?? 'Unknown') + ' / ' + (month.lastLocalDate ?? 'Unknown')}
                         </td>
                       </tr>

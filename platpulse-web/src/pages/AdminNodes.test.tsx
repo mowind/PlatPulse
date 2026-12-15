@@ -458,10 +458,10 @@ describe('PAGE-ADMIN-NODES (Node inventory)', () => {
       'Node', 'Health', 'Freshness', 'Head / Sync', 'Row Details',
     ])
     const rowA = await screen.findByRole('row', { name: /Node A/ })
-    expect(rowA.textContent).toContain('healthy')
+    expect(rowA.textContent).toContain('Healthy')
     expect(rowA.textContent).toContain('Current')
     expect(rowA.textContent).toContain('PlatON E2E Network')
-    expect(rowA.textContent).toContain('12842019')
+    expect(rowA.textContent).toContain('12,842,019')
     // A normal row carries no reason, identity, visibility, endpoint or revision.
     expect(rowA.textContent).not.toContain('RPC, sync, and consensus are current')
     expect(rowA.textContent).not.toContain('Matched')
@@ -471,7 +471,7 @@ describe('PAGE-ADMIN-NODES (Node inventory)', () => {
     expect(within(rowA).getByRole('link', { name: 'PlatON E2E Network' }).getAttribute('href')).toBe('/admin/networks/platon-e2e')
     // An exceptional row keeps its reason and an independent identity summary.
     const rowB = screen.getByRole('row', { name: /Node B \(private\)/ })
-    expect(rowB.textContent).toContain('unhealthy')
+    expect(rowB.textContent).toContain('Unhealthy')
     expect(rowB.textContent).toContain('Stale')
     expect(rowB.textContent).toContain('Mismatched')
     expect(rowB.textContent).toContain('chain_id')
@@ -707,7 +707,7 @@ describe('PAGE-ADMIN-NODES (Node inventory)', () => {
     // Header: independent Node dimensions, the Agent-owned Spool backlog the
     // Agent link names, and the full Node ID behind a disclosure.
     const dimensions = screen.getByLabelText('Current Node and Agent dimensions')
-    expect(dimensions.textContent).toContain('healthy')
+    expect(dimensions.textContent).toContain('Healthy')
     expect(dimensions.textContent).toContain('Current')
     expect(dimensions.textContent).toContain('as of 2026-08-12 08:00:00 UTC')
     expect(dimensions.textContent).toContain('Matched')
@@ -2194,14 +2194,13 @@ function metricHistoryFixture(overrides: Record<string, unknown> = {}) {
     expect(screen.getByText(/24 observation\(s\) skipped/)).toBeTruthy()
     const chart = document.querySelector('[data-slot="metric-history-chart"]')
     expect(chart).not.toBeNull()
-    expect(document.querySelectorAll('[data-slot="metric-history-gap-band"]')).toHaveLength(1)
-    expect(document.querySelectorAll('[data-slot="metric-history-line"]').length).toBeGreaterThan(0)
+    expect(chart?.getAttribute('data-gap-bands')).toBe('1')
+    expect(Number(chart?.getAttribute('data-line-runs'))).toBeGreaterThan(0)
+    expect(chart?.getAttribute('data-gap-crossed')).toBe('0')
     // The observation before the pause sits alone in its column, so it is drawn
     // as a whisker spanning that column's own minimum and maximum rather than
     // bridged to the next column across the silence.
-    expect(
-      document.querySelectorAll('[data-slot="metric-history-whisker"]').length,
-    ).toBeGreaterThan(0)
+    expect(Number(chart?.getAttribute('data-whiskers'))).toBeGreaterThan(0)
 
     // Per-sample timing evidence stays attached to its own observation.
     expect(screen.getByText(/stamped 6s after the Server received it/)).toBeTruthy()
@@ -2214,7 +2213,7 @@ function metricHistoryFixture(overrides: Record<string, unknown> = {}) {
     expect(screen.getByText(/30 days · older stretches are answered by buckets/)).toBeTruthy()
     // A raw-only answer explains no tiers and offers no older page.
     expect(document.querySelector('[data-slot="metric-history-tiers"]')).toBeNull()
-    expect(document.querySelector('[data-slot="metric-history-bucket"]')).toBeNull()
+    expect(chart?.getAttribute('data-buckets')).toBe('0')
     expect(screen.queryByRole('button', { name: 'Load older points' })).toBeNull()
 
     // Another series this Node never reported is named as absent: no chart,
@@ -2230,9 +2229,6 @@ function metricHistoryFixture(overrides: Record<string, unknown> = {}) {
     ).toBeTruthy()
     expect(
       document.querySelector('[data-slot="metric-history-chart"]'),
-    ).toBeNull()
-    expect(
-      document.querySelector('[data-slot="metric-history-gap-band"]'),
     ).toBeNull()
     expect(
       document.querySelector('[data-slot="metric-history-segments"]'),
@@ -2284,19 +2280,11 @@ function metricHistoryFixture(overrides: Record<string, unknown> = {}) {
     expect(screen.getByText(/stamped 300s after the Server received it/)).toBeTruthy()
 
     // Three observations share one column, whose maximum of 90 is the spike the
-    // single plotted point would otherwise hide. The whisker spans that column
-    // (top above bottom), and the point stays between its ends.
-    const whisker = document.querySelector('[data-slot="metric-history-whisker"]')
-    const point = document.querySelector('[data-slot="metric-history-point"]')
-    expect(whisker).not.toBeNull()
-    expect(point).not.toBeNull()
-    const top = Number(whisker?.getAttribute('y1'))
-    const bottom = Number(whisker?.getAttribute('y2'))
-    const newest = Number(point?.getAttribute('cy'))
-    expect(bottom - top).toBeGreaterThan(50)
-    expect(newest).toBeGreaterThan(top)
-    expect(newest).toBeLessThan(bottom)
-    expect(whisker?.getAttribute('x1')).toBe(whisker?.getAttribute('x2'))
+    // single plotted point would otherwise hide. The whisker spans that column.
+    const chart = document.querySelector('[data-slot="metric-history-chart"]')
+    expect(chart).not.toBeNull()
+    expect(chart?.getAttribute('data-whiskers')).toBe('1')
+    expect(chart?.getAttribute('data-points')).toBe('1')
   })
   it('reports a range the raw window no longer holds, and pages an older answer without faking samples', async () => {
     // The coordinate is named once and handed to both sides: the mocked Server
@@ -2567,9 +2555,7 @@ function metricHistoryFixture(overrides: Record<string, unknown> = {}) {
     expect(chart?.getAttribute('aria-label')).toContain('at 1 minute grain')
 
     // A bucket is drawn as a square marker, and the plot says what it stands for.
-    expect(
-      document.querySelectorAll('[data-slot="metric-history-bucket"]').length,
-    ).toBeGreaterThan(0)
+    expect(Number(chart?.getAttribute('data-buckets'))).toBeGreaterThan(0)
     // The legend explains the square markers (the chart description says the
     // same thing, so the legend is named rather than searched for by text).
     expect(
@@ -2630,17 +2616,15 @@ function metricHistoryFixture(overrides: Record<string, unknown> = {}) {
     expect(hole.textContent).toContain('so no line is drawn across it')
     // Every bucket is drawn, and only the one that proved a hole carries the
     // mark that says so.
-    expect(document.querySelectorAll('[data-slot="metric-history-bucket"]').length).toBe(4)
-    expect(
-      document.querySelectorAll('[data-slot="metric-history-bucket"][data-hole="proved"]').length,
-    ).toBe(1)
+    const chart = document.querySelector('[data-slot="metric-history-chart"]')
+    expect(chart?.getAttribute('data-buckets')).toBe('4')
+    expect(chart?.getAttribute('data-holed-buckets')).toBe('1')
 
     // The columns on either side of the holed bucket are not joined across it:
     // one stretch of the two columns before it, and the column after it stands
     // alone (three joined points would be one line of four columns).
-    const lines = Array.from(document.querySelectorAll('[data-slot="metric-history-line"]'))
-    expect(lines.length).toBe(1)
-    expect(lines[0].getAttribute('d')?.match(/L/g)?.length).toBe(1)
+    expect(chart?.getAttribute('data-line-runs')).toBe('1')
+    expect(chart?.getAttribute('data-line-edges')).toBe('1')
     expect(
       document.querySelector('[data-slot="metric-history-buckets"]')?.textContent,
     ).toContain('1 of them measured a hole inside their own stretch')

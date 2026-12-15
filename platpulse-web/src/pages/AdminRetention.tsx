@@ -25,7 +25,6 @@ import { CardX } from '../components/ui/card-x'
 import { Empty } from '../components/ui/empty'
 import { Input } from '../components/ui/input'
 import {
-  CARD_SURFACE,
   DetailItem,
   DetailList,
   OperationProgress,
@@ -34,7 +33,16 @@ import {
   recordedAge,
   shortId,
 } from './operationsShared'
-import { ADMIN_PAGE_TITLE, ADMIN_SECTION_TITLE } from '../components/AdminPage'
+import {
+  ADMIN_PANEL_SURFACE,
+  ADMIN_ROW,
+  ADMIN_SECONDARY,
+  ADMIN_SECTION_TITLE,
+  ADMIN_TD,
+  ADMIN_TH,
+  AdminPageHeader,
+  AdminPanel,
+} from '../components/AdminPage'
 
 /**
  * PAGE-ADMIN-RETENTION (issue #210). The Server owns retention: the catalogue,
@@ -180,15 +188,10 @@ export default function AdminRetention() {
 
   return (
     <section data-slot="retention-page" className="w-full min-w-0 space-y-4 pb-12">
-      <div className="space-y-3">
-        <h1 className={ADMIN_PAGE_TITLE}>Retention</h1>
-        <p className="text-sm text-muted-foreground">
-          The Server owns retention. This page reads the bound each family is kept under, changes one value at a
-          time, composes the impact preview a run is bound to, and queues that run. No count here is a promise
-          about rows: a preview&apos;s numbers are Server estimates (upper bounds) computed when the preview was
-          composed, and a run executes the plan that preview froze.
-        </p>
-      </div>
+      <AdminPageHeader
+        title="Retention"
+        description="The Server owns retention. This page reads the bound each family is kept under, changes one value at a time, composes the impact preview a run is bound to, and queues that run. No count here is a promise about rows: a preview's numbers are Server estimates (upper bounds) computed when the preview was composed, and a run executes the plan that preview froze."
+      />
 
       {!data && overview.isPending && (
         <p role="status" className="text-sm">
@@ -277,13 +280,19 @@ function PoliciesCard({
   onDeselect: () => void
 }) {
   return (
-    <CardX
-      size="medium"
-      className={CARD_SURFACE}
-      contentClassName="p-0"
-      segmented
-      title={'Retention policies · ' + String(policies.length)}
-      data-slot="retention-policies"
+    <AdminPanel
+      title="Retention policies"
+      count={policies.length}
+      slot="retention-policies"
+      flush={policies.length > 0}
+      footer={
+        <p className="text-xs text-muted-foreground">
+          A family the Server does not implement, or one it has switched off, is not actionable: the page never
+          claims history is retained that the Server does not keep. Every minimum already includes the safety floor
+          the Server enforces, and a longer existing retention is never shortened by anything except an explicit
+          edit like this one.
+        </p>
+      }
     >
       {policies.length === 0 ? (
         <Empty description="The Server reports no retention families. Nothing can be edited until it does." />
@@ -295,38 +304,38 @@ function PoliciesCard({
               can act on it
             </caption>
             <thead>
-              <tr className="border-b">
-                <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+              <tr className="border-b border-border/60">
+                <th scope="col" className={ADMIN_TH}>
                   Family
                 </th>
-                <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                <th scope="col" className={ADMIN_TH}>
                   Retained
                 </th>
-                <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                <th scope="col" className={ADMIN_TH}>
                   Allowed range
                 </th>
-                <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                <th scope="col" className={ADMIN_TH}>
                   Default
                 </th>
-                <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                <th scope="col" className={ADMIN_TH}>
                   State
                 </th>
-                <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                <th scope="col" className={ADMIN_TH}>
                   Updated
                 </th>
-                <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                <th scope="col" className={ADMIN_TH}>
                   Edit
                 </th>
               </tr>
             </thead>
             <tbody>
               {policies.map((policy) => (
-                <tr key={policy.family} className="border-b border-border/60 align-top">
-                  <th scope="row" data-label="Family" className="min-w-0 px-3 py-3 text-left font-normal">
+                <tr key={policy.family} className={ADMIN_ROW}>
+                  <th scope="row" data-label="Family" className={ADMIN_TD + ' min-w-0 text-left font-normal'}>
                     {policy.label}
-                    <span className="block font-mono text-xs text-muted-foreground">{policy.family}</span>
+                    <span className={'block font-mono ' + ADMIN_SECONDARY}>{policy.family}</span>
                   </th>
-                  <td data-label="Retained" className="min-w-0 px-3 py-3">
+                  <td data-label="Retained" className={ADMIN_TD + ' min-w-0'}>
                     {policy.supported ? (
                       formatRetention(policy.retentionDays)
                     ) : (
@@ -335,13 +344,13 @@ function PoliciesCard({
                       </span>
                     )}
                   </td>
-                  <td data-label="Allowed range" className="min-w-0 px-3 py-3">
+                  <td data-label="Allowed range" className={ADMIN_TD + ' min-w-0'}>
                     {formatBounds(policy)}
                   </td>
-                  <td data-label="Default" className="min-w-0 px-3 py-3">
+                  <td data-label="Default" className={ADMIN_TD + ' min-w-0'}>
                     {formatRetention(policy.defaultDays)}
                   </td>
-                  <td data-label="State" className="min-w-0 px-3 py-3">
+                  <td data-label="State" className={ADMIN_TD + ' min-w-0'}>
                     {isActionable(policy) ? (
                       <StatusBadge status="Current" tone="ok" />
                     ) : policy.supported ? (
@@ -350,11 +359,11 @@ function PoliciesCard({
                       <StatusBadge status="Unsupported" tone="warning" />
                     )}
                   </td>
-                  <td data-label="Updated" className="min-w-0 px-3 py-3">
+                  <td data-label="Updated" className={ADMIN_TD + ' min-w-0'}>
                     {formatObservedAt(policy.updatedAt)}
-                    {policy.updatedBy ? <span className="block text-xs text-muted-foreground">by {policy.updatedBy}</span> : null}
+                    {policy.updatedBy ? <span className={'block ' + ADMIN_SECONDARY}>by {policy.updatedBy}</span> : null}
                   </td>
-                  <td data-label="Edit" className="min-w-0 px-3 py-3">
+                  <td data-label="Edit" className={ADMIN_TD + ' min-w-0'}>
                     {isActionable(policy) ? (
                       <Button
                         variant="outline"
@@ -378,13 +387,7 @@ function PoliciesCard({
           </table>
         </div>
       )}
-      <p className="px-3 py-3 text-xs text-muted-foreground">
-        A family the Server does not implement, or one it has switched off, is not actionable: the page never
-        claims history is retained that the Server does not keep. Every minimum already includes the safety floor
-        the Server enforces, and a longer existing retention is never shortened by anything except an explicit
-        edit like this one.
-      </p>
-    </CardX>
+    </AdminPanel>
   )
 }
 
@@ -499,7 +502,7 @@ function PolicyEditor({
       data-slot="retention-edit"
       aria-labelledby="retention-edit-heading"
       bordered={false}
-      className={CARD_SURFACE}
+      className={ADMIN_PANEL_SURFACE}
       header={
         <div className="flex min-w-0 flex-1 flex-wrap items-start justify-between gap-2">
           <div className="min-w-0">
@@ -670,7 +673,7 @@ function PreviewPanel({
   const expired = preview ? isExpired(preview) : false
 
   return (
-    <CardX size="medium" className={CARD_SURFACE} title="Impact preview" data-slot="retention-preview">
+    <AdminPanel title="Impact preview" slot="retention-preview">
       <div className="space-y-3">
         <p className="text-sm text-muted-foreground">
           A run is queued by preview id. The Server freezes the policy versions, the scope, and a per-family
@@ -739,17 +742,17 @@ function PreviewPanel({
                     estimate
                   </caption>
                   <thead>
-                    <tr className="border-b">
-                      <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                    <tr className="border-b border-border/60">
+                      <th scope="col" className={ADMIN_TH}>
                         Family
                       </th>
-                      <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                      <th scope="col" className={ADMIN_TH}>
                         Retention
                       </th>
-                      <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                      <th scope="col" className={ADMIN_TH}>
                         Cutoff
                       </th>
-                      <th scope="col" className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                      <th scope="col" className={ADMIN_TH}>
                         Estimated rows
                       </th>
                     </tr>
@@ -760,18 +763,18 @@ function PreviewPanel({
                         key={family.family}
                         data-slot="retention-preview-family"
                         data-family={family.family}
-                        className="border-b border-border/60 align-top"
+                        className={ADMIN_ROW}
                       >
-                        <th scope="row" data-label="Family" className="min-w-0 px-3 py-3 text-left font-normal">
+                        <th scope="row" data-label="Family" className={ADMIN_TD + ' min-w-0 text-left font-normal'}>
                           {family.family}
                         </th>
-                        <td data-label="Retention" className="min-w-0 px-3 py-3">
+                        <td data-label="Retention" className={ADMIN_TD + ' min-w-0'}>
                           {formatRetention(family.retentionDays)}
                         </td>
-                        <td data-label="Cutoff" className="min-w-0 px-3 py-3">
+                        <td data-label="Cutoff" className={ADMIN_TD + ' min-w-0'}>
                           {formatObservedAt(family.cutoff)}
                         </td>
-                        <td data-label="Estimated rows" className="min-w-0 px-3 py-3">
+                        <td data-label="Estimated rows" className={ADMIN_TD + ' min-w-0'}>
                           {String(family.estimatedRows)}
                         </td>
                       </tr>
@@ -823,7 +826,7 @@ function PreviewPanel({
           {composing ? 'Composing…' : preview ? 'Compose a new preview' : 'Compose preview'}
         </Button>
       </div>
-    </CardX>
+    </AdminPanel>
   )
 }
 
@@ -931,7 +934,7 @@ function RunPanel({
   }
 
   return (
-    <CardX size="medium" className={CARD_SURFACE} title="Run retention" data-slot="retention-run">
+    <AdminPanel title="Run retention" slot="retention-run">
       <div className="space-y-3">
         {preview ? (
           <p className="text-sm">
@@ -1000,14 +1003,14 @@ function RunPanel({
           the run.
         </p>
       </div>
-    </CardX>
+    </AdminPanel>
   )
 }
 
 /** State the Server never releases, whatever the policies say. */
 function ProtectedStateCard({ states }: { states: string[] }) {
   return (
-    <CardX size="medium" className={CARD_SURFACE} title="Protected state" data-slot="retention-protected-state">
+    <AdminPanel title="Protected state" slot="retention-protected-state">
       <div className="space-y-3">
         {states.length === 0 ? (
           <p className="text-sm text-muted-foreground">
@@ -1030,14 +1033,14 @@ function ProtectedStateCard({ states }: { states: string[] }) {
           </>
         )}
       </div>
-    </CardX>
+    </AdminPanel>
   )
 }
 
 /** The last retention run the Server recorded, with its Operation link. */
 function LastRunCard({ lastRun }: { lastRun: OperationSummary | null }) {
   return (
-    <CardX size="medium" className={CARD_SURFACE} title="Last recorded retention run" data-slot="retention-last-run">
+    <AdminPanel title="Last recorded retention run" slot="retention-last-run">
       <div className="space-y-3">
         {lastRun ? (
           <>
@@ -1068,6 +1071,6 @@ function LastRunCard({ lastRun }: { lastRun: OperationSummary | null }) {
           </p>
         )}
       </div>
-    </CardX>
+    </AdminPanel>
   )
 }

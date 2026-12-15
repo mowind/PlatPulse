@@ -1,4 +1,4 @@
-import { ArrowUpRight, LoaderCircle } from 'lucide-react'
+import { Activity, Archive, ArrowUpRight, LoaderCircle, Network, Server } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import { Link } from 'react-router'
 import {
@@ -219,28 +219,40 @@ function SetupGuide() {
   )
 }
 
+function countLabel(count: number, singular: string, plural = singular + 's'): string {
+  return `${count} ${count === 1 ? singular : plural}`
+}
+
 function SummaryCards({ summary }: { summary: AdminOverview['summary'] }) {
   const cards = [
     {
       label: 'Agents',
+      icon: Server,
+      anomaly: summary.agents.offline > 0 || summary.agents.unknown > 0,
       value: summary.agents.total,
       legend: `${summary.agents.online} current · ${summary.agents.offline} error · ${summary.agents.unknown} unknown`,
       href: '/admin/agents',
     },
     {
       label: 'Active Nodes',
+      icon: Activity,
+      anomaly: summary.nodes.unhealthy > 0 || summary.nodes.unknown > 0,
       value: summary.nodes.active,
       legend: `${summary.nodes.healthy} healthy · ${summary.nodes.unhealthy} unhealthy · ${summary.nodes.unknown} unknown`,
       href: '/admin/nodes?lifecycle=active',
     },
     {
       label: 'Retired Nodes',
+      icon: Archive,
+      anomaly: false,
       value: summary.nodes.retired,
       legend: 'Excluded from live health buckets',
       href: '/admin/nodes?lifecycle=retired',
     },
     {
       label: 'Networks',
+      icon: Network,
+      anomaly: summary.networks.with_identity_mismatch > 0,
       value: summary.networks.total,
       legend: `${summary.networks.with_identity_mismatch} with Network Identity Mismatch`,
       href: '/admin/networks',
@@ -248,29 +260,37 @@ function SummaryCards({ summary }: { summary: AdminOverview['summary'] }) {
   ]
   return (
     <nav aria-label="Overview summaries" className="grid grid-cols-2 gap-2 md:grid-cols-4 md:gap-3">
-      {cards.map((card) => (
-        <Link
-          key={card.label}
-          data-slot="summary-card"
-          to={card.href}
-          className={cn(
-            'flex min-h-[6.5rem] min-w-0 flex-col justify-between gap-2 rounded-md p-3 text-foreground no-underline transition-all',
-            SURFACE_CARD,
-            'hover:-translate-y-0.5 hover:ring-0 hover:shadow-[0_0_20px,0_0_0_1px] hover:shadow-emerald-600/10',
-          )}
-        >
-          <span className="flex items-center justify-between gap-2">
-            <span className={EYEBROW}>{card.label}</span>
-            <ArrowUpRight size={16} aria-hidden="true" className="shrink-0 text-muted-foreground" />
-          </span>
-          <strong className="text-2xl font-bold leading-none tracking-tight tabular-nums md:text-3xl">
-            {card.value}
-          </strong>
-          <span className="text-xs leading-snug break-words text-muted-foreground">
-            {card.legend}
-          </span>
-        </Link>
-      ))}
+      {cards.map((card) => {
+        const Icon = card.icon
+        return (
+          <Link
+            key={card.label}
+            data-slot="summary-card"
+            data-anomaly={card.anomaly ? 'true' : undefined}
+            to={card.href}
+            className={cn(
+              'flex min-h-[6.5rem] min-w-0 flex-col justify-between gap-2 rounded-md p-3 text-foreground no-underline transition-all',
+              SURFACE_CARD,
+              card.anomaly && 'ring-1 ring-amber-500/35 dark:ring-amber-400/30',
+              'hover:-translate-y-0.5 hover:ring-0 hover:shadow-[0_0_20px,0_0_0_1px] hover:shadow-emerald-600/10',
+            )}
+          >
+            <span className="flex items-center justify-between gap-2">
+              <span className={cn('inline-flex items-center gap-1.5', EYEBROW)}>
+                <Icon size={14} aria-hidden="true" className="shrink-0 text-emerald-600 dark:text-emerald-400" />
+                {card.label}
+              </span>
+              <ArrowUpRight size={16} aria-hidden="true" className="shrink-0 text-muted-foreground" />
+            </span>
+            <strong className="text-2xl font-bold leading-none tracking-tight tabular-nums md:text-3xl">
+              {card.value}
+            </strong>
+            <span className="text-xs leading-snug break-words text-muted-foreground">
+              {card.legend}
+            </span>
+          </Link>
+        )
+      })}
     </nav>
   )
 }
@@ -287,7 +307,11 @@ function AttentionPanel({ query }: { query: OverviewQuery }) {
   const attentionLength = data?.attention.length
   useEffect(() => {
     if (attentionLength === undefined) return
-    if (previousCount.current !== null && previousCount.current !== attentionLength) setAnnouncement(`Attention queue updated: ${attentionLength} items need attention.`)
+    if (previousCount.current !== null && previousCount.current !== attentionLength) {
+      setAnnouncement(
+        `Attention queue updated: ${attentionLength === 1 ? '1 item needs' : `${attentionLength} items need`} attention.`,
+      )
+    }
     previousCount.current = attentionLength
   }, [attentionLength])
   const groups = groupAttention(data?.attention ?? [])
@@ -337,7 +361,7 @@ function AttentionPanel({ query }: { query: OverviewQuery }) {
             <p className="text-sm text-muted-foreground">No attention items. Nothing needs an Owner right now.</p>
           )}
         </div>
-        {data && <Badge variant="secondary" className="tabular-nums">{data.attention.length} items</Badge>}
+        {data && <Badge variant="secondary" className="tabular-nums">{countLabel(data.attention.length, 'item')}</Badge>}
       </div>
       <p className="sr-only" role="status">{announcement}</p>
       {!data && query.isPending && (
@@ -374,7 +398,7 @@ function AttentionPanel({ query }: { query: OverviewQuery }) {
       {data && data.attention.length > 0 && (
         <>
           <p className="mt-3 text-xs text-muted-foreground">
-            {data.attention.length} items across {groups.length} subjects · {criticalCount} Critical
+            {countLabel(data.attention.length, 'item')} across {countLabel(groups.length, 'subject')} · {criticalCount} Critical
           </p>
           <ul className="mt-2 grid list-none gap-2 p-0">
             {visibleGroups.map((group) => (

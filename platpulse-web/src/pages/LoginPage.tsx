@@ -1,4 +1,5 @@
 import { useState, type FormEvent } from 'react'
+import { Eye, EyeOff } from 'lucide-react'
 import { Link, Navigate, useLocation, useNavigate } from 'react-router'
 import { useAuth } from '../auth/AuthContext'
 import { AuthApiError } from '../api/auth'
@@ -6,8 +7,11 @@ import BackgroundDecoration from '../components/BackgroundDecoration'
 import ThemeToggle from '../components/ThemeToggle'
 import { Alert, AlertDescription } from '../components/ui/alert'
 import { Button } from '../components/ui/button'
+import { CardX } from '../components/ui/card-x'
 import { Input } from '../components/ui/input'
+import { Spinner } from '../components/ui/spinner'
 import { useIsScrolled } from '../hooks/use-is-scrolled'
+import { SURFACE_CARD_STATIC } from '../lib/surface'
 import { cn } from '../lib/utils'
 import platpulseMark from '../../../assets/platpulse-mark.png'
 
@@ -27,8 +31,18 @@ export default function LoginPage() {
   const scrolled = useIsScrolled()
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
+  const [showPassword, setShowPassword] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [submitting, setSubmitting] = useState(false)
+
+  if (status.state === 'loading') {
+    return (
+      <div className="relative flex min-h-dvh items-center justify-center" data-slot="login-page">
+        <BackgroundDecoration />
+        <Spinner label="Checking access" className="static bg-transparent backdrop-blur-none" />
+      </div>
+    )
+  }
 
   if (status.state === 'authenticated') {
     return <Navigate to="/" replace />
@@ -50,7 +64,7 @@ export default function LoginPage() {
       const message =
         caught instanceof AuthApiError
           ? loginErrorMessage(caught.code, caught.message)
-          : 'login failed; try again'
+          : 'Login failed; try again.'
       setError(message)
       setSubmitting(false)
     }
@@ -75,7 +89,11 @@ export default function LoginPage() {
         </div>
       </header>
       <main className="mx-auto flex w-full max-w-[1280px] flex-1 items-center justify-center px-4 py-12">
-        <section className="w-full max-w-sm" aria-labelledby="login-heading">
+        <CardX
+          bordered={false}
+          className={cn('w-full max-w-sm p-6', SURFACE_CARD_STATIC)}
+        >
+          <section className="w-full" aria-labelledby="login-heading">
           <h1 id="login-heading" className="text-lg font-semibold">
             Sign in to PlatPulse
           </h1>
@@ -121,21 +139,35 @@ export default function LoginPage() {
               >
                 Password
               </label>
-              <Input
-                id="login-password"
-                name="password"
-                type="password"
-                autoComplete="current-password"
-                required
-                value={password}
-                onChange={(event) => setPassword(event.target.value)}
-              />
+              <div className="flex items-center gap-1">
+                <Input
+                  id="login-password"
+                  name="password"
+                  type={showPassword ? 'text' : 'password'}
+                  autoComplete="current-password"
+                  required
+                  value={password}
+                  onChange={(event) => setPassword(event.target.value)}
+                />
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-sm"
+                  className="min-h-11 min-w-11 shrink-0"
+                  aria-label={showPassword ? 'Hide password' : 'Show password'}
+                  aria-pressed={showPassword}
+                  onClick={() => setShowPassword((current) => !current)}
+                >
+                  {showPassword ? <EyeOff size={16} aria-hidden="true" /> : <Eye size={16} aria-hidden="true" />}
+                </Button>
+              </div>
             </div>
             <Button type="submit" className="w-full" disabled={submitting}>
               {submitting ? 'Signing in…' : 'Sign in'}
             </Button>
           </form>
-        </section>
+          </section>
+        </CardX>
       </main>
     </div>
   )
