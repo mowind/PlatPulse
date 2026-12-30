@@ -17,8 +17,8 @@ use super::identity::{
     observe_block_identity_sample, prune_expired_block_identity, trim_block_identity_window,
 };
 use super::{
-    GapSettlement, TouchedRange, backfill_admitted, close_coverage_height, mark_covered_height,
-    open_gaps_containing, open_uncovered_gap, settle_touched_history_gaps,
+    GapSettlement, TouchedRange, backfill_admitted, close_coverage_height, mark_covered_range,
+    open_gaps_overlapping, open_uncovered_gap, settle_touched_history_gaps,
 };
 
 /// Why the Server refused a sample, or every sample of a Node, outright.
@@ -201,9 +201,70 @@ struct NodeHistory {
     added_txs: i64,
     added_self_seals: i64,
     max_accepted_height: Option<i64>,
+    accepted_heights: Vec<u64>,
 }
 
 impl NodeHistory {
+    async fn flush_accepted_heights(
+        &mut self,
+        tx: &mut Transaction<'_, Any>,
+        node_id: &str,
+        received_at: &str,
+        touched: &mut Vec<TouchedRange>,
+    ) -> Result<(), sqlx::Error> {
+        if self.accepted_heights.is_empty() {
+            return Ok(());
+        }
+        let mut heights = std::mem::take(&mut self.accepted_heights);
+        heights.sort_unstable();
+        heights.dedup();
+        let min_h = heights[0];
+        let max_h = heights[heights.len() - 1];
+        let open_gaps = open_gaps_overlapping(tx, node_id, min_h, max_h).await?;
+        if !open_gaps.is_empty() {
+            for height in &heights {
+                let matching: Vec<i64> = open_gaps
+                    .iter()
+                    .filter(|(_, first, last)| *height >= *first && *height <= *last)
+                    .map(|(id, _, _)| *id)
+                    .collect();
+                if !matching.is_empty() {
+                    let live_gaps = if heights.len() > 1 {
+                        open_gaps_overlapping(tx, node_id, *height, *height)
+                            .await?
+                            .into_iter()
+                            .map(|(id, _, _)| id)
+                            .collect()
+                    } else {
+                        matching
+                    };
+                    for coverage_id in live_gaps {
+                        close_coverage_height(tx, coverage_id, *height, received_at).await?;
+                    }
+                    touched.push(TouchedRange {
+                        node_id: node_id.to_owned(),
+                        from_height: *height,
+                        to_height: *height,
+                    });
+                }
+            }
+        }
+        // Merge sorted heights into contiguous [start..=end] runs.
+        let mut run_start = heights[0];
+        let mut run_end = heights[0];
+        for height in heights.into_iter().skip(1) {
+            if height == run_end.saturating_add(1) {
+                run_end = height;
+            } else {
+                mark_covered_range(tx, node_id, run_start, run_end, received_at).await?;
+                run_start = height;
+                run_end = height;
+            }
+        }
+        mark_covered_range(tx, node_id, run_start, run_end, received_at).await?;
+        Ok(())
+    }
+
     async fn load<I: ReportInventory>(
         tx: &mut Transaction<'_, Any>,
         report: &AgentReport<I>,
@@ -237,6 +298,7 @@ impl NodeHistory {
             added_txs: 0,
             added_self_seals: 0,
             max_accepted_height: None,
+            accepted_heights: Vec::new(),
         })
     }
 }
@@ -305,11 +367,15 @@ pub(crate) async fn admit<I: ReportInventory>(
         samples.push(outcome);
     }
 
-    // Batch-flush observed_network_heads, block_history_state, and block_aggregates.
+    // Batch-flush accepted height coverage, observed_network_heads,
+    // block_history_state, and block_aggregates.
     let mut head_rows: Vec<(String, i64, String, String)> = Vec::new();
     let mut state_rows: Vec<(String, i64, i64, i64, i64)> = Vec::new();
-    for (node_id, history) in &histories {
+    for (node_id, history) in &mut histories {
         let node_id_str = node_id.to_string();
+        history
+            .flush_accepted_heights(tx, &node_id_str, received_at, &mut touched)
+            .await?;
         if let Some((height, block_hash, observed_at)) = &history.latest_subscription_head {
             head_rows.push((
                 node_id_str.clone(),
@@ -332,10 +398,9 @@ pub(crate) async fn admit<I: ReportInventory>(
     }
     head_rows.sort_by(|a, b| a.0.cmp(&b.0));
     for chunk in head_rows.chunks(100) {
-        let values =
-            std::iter::repeat_n("(?,?,?,?,'unknown','[\\\"subscription\\\"]')", chunk.len())
-                .collect::<Vec<_>>()
-                .join(",");
+        let values = std::iter::repeat_n("(?,?,?,?,'unknown','[\"subscription\"]')", chunk.len())
+            .collect::<Vec<_>>()
+            .join(",");
         let sql = crate::database::number_placeholders(&format!(
             "INSERT INTO observed_network_heads (node_id, block_number, block_hash, observed_at, confidence, eligible_sources) VALUES {values} ON CONFLICT(node_id) DO UPDATE SET block_number=excluded.block_number, block_hash=excluded.block_hash, observed_at=excluded.observed_at, confidence=excluded.confidence, eligible_sources=excluded.eligible_sources"
         ));
@@ -488,6 +553,9 @@ async fn admit_sample(
     let height = sample.block_number as i64;
     match sample.source {
         BlockSource::GapBackfill => {
+            history
+                .flush_accepted_heights(tx, &node_id, received_at, touched)
+                .await?;
             if !backfill_admitted(tx, &node_id, sample.block_number).await? {
                 return Ok(BlockOutcome::OutsideOpenGap);
             }
@@ -514,21 +582,7 @@ async fn admit_sample(
     if !insert_summary(tx, sample, observed_at, received_at).await? {
         return Ok(BlockOutcome::AlreadyRecorded);
     }
-    // Any accepted height leaves the open gap that contained it (a live
-    // summary can land inside a declared range too) and becomes covered, so it
-    // can never be admitted, rewritten, or counted again.
-    let open_gaps = open_gaps_containing(tx, &node_id, sample.block_number).await?;
-    if !open_gaps.is_empty() {
-        for coverage_id in open_gaps {
-            close_coverage_height(tx, coverage_id, sample.block_number, received_at).await?;
-        }
-        touched.push(TouchedRange {
-            node_id: node_id.clone(),
-            from_height: sample.block_number,
-            to_height: sample.block_number,
-        });
-    }
-    mark_covered_height(tx, &node_id, sample.block_number, received_at).await?;
+    history.accepted_heights.push(sample.block_number);
 
     // Only the live subscription reports the head; a backfilled hole lies
     // below it and must never move the observed network head backwards.

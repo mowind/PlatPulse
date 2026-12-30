@@ -507,6 +507,9 @@ pub struct AppState {
     /// Agent, Node and notification channel (ADR 0007, ADR 0013); see
     /// `http::write_fence`.
     write_fences: Arc<WriteFences>,
+    /// Leader-follower durable group commit coordinator for SQLite Report
+    /// Ingestion.
+    report_group_commit: Arc<crate::http::report_ingestion::SqliteGroupCommit>,
 }
 
 impl AppState {
@@ -683,6 +686,7 @@ impl AppState {
             metrics: crate::metrics::MetricsRegistry::new(),
             capacity,
             write_fences: Arc::new(WriteFences::new()),
+            report_group_commit: Arc::new(crate::http::report_ingestion::SqliteGroupCommit::new()),
         }
     }
 
@@ -703,6 +707,10 @@ impl AppState {
     /// `http::write_fence`).
     pub(crate) fn write_fences(&self) -> &WriteFences {
         &self.write_fences
+    }
+
+    pub(crate) fn report_group_commit(&self) -> &crate::http::report_ingestion::SqliteGroupCommit {
+        &self.report_group_commit
     }
 
     pub(crate) fn begin_shutdown(&self) {

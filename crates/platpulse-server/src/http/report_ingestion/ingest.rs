@@ -1,5 +1,4 @@
 //! The report handlers and the transactional ingestion of one AgentReport.
-use crate::http::realtime::{AdminResource, PublicResource};
 use std::collections::HashSet;
 use std::str::FromStr;
 
@@ -8,6 +7,7 @@ use axum::extract::{Extension, State};
 use axum::http::StatusCode;
 use axum::response::Response;
 use sha2::{Digest, Sha256};
+use sqlx::{Any, Transaction};
 
 use crate::enrollment::AgentAuthInfo;
 use crate::http::{AppState, RequestId};
@@ -66,7 +66,14 @@ pub(super) async fn handler(
             );
         }
     };
-    ingest_report(state, auth, request_id, body, parsed).await
+    ingest_report(
+        state,
+        auth,
+        request_id,
+        body,
+        PendingReportPayload::V1(Box::new(parsed)),
+    )
+    .await
 }
 
 /// v2 ingestion entry point: the report declares Inventory content only and the
@@ -88,18 +95,23 @@ pub(super) async fn handler_v2(
             );
         }
     };
-    ingest_report(state, auth, request_id, body, parsed).await
+    ingest_report(
+        state,
+        auth,
+        request_id,
+        body,
+        PendingReportPayload::V2(Box::new(parsed)),
+    )
+    .await
 }
 
-async fn ingest_report<I: ReportInventory>(
+async fn ingest_report(
     state: AppState,
     auth: AgentAuthInfo,
     request_id: RequestId,
     body: Bytes,
-    parsed: AgentReport<I>,
+    payload: PendingReportPayload,
 ) -> Response {
-    // Only the authenticated Agent identity is trusted before validation; the
-    // report identity is attached once the report validated and matched it.
     let span = tracing::Span::current();
     span.record("agent_id", auth.agent_id.as_str());
     if state.is_shutting_down() {
@@ -120,7 +132,11 @@ async fn ingest_report<I: ReportInventory>(
     }
     let digest = Sha256::digest(&body);
     let hash = Sha256Hex::from_str(&format!("0x{digest:x}")).expect("SHA-256 output is valid");
-    if parsed.validate().is_err() {
+    let (valid, report_agent_id, node_obs_count) = match &payload {
+        PendingReportPayload::V1(r) => (r.validate().is_ok(), r.agent_id, r.nodes.len()),
+        PendingReportPayload::V2(r) => (r.validate().is_ok(), r.agent_id, r.nodes.len()),
+    };
+    if !valid {
         return error(
             &request_id.0,
             StatusCode::BAD_REQUEST,
@@ -128,7 +144,7 @@ async fn ingest_report<I: ReportInventory>(
             "Agent report is invalid",
         );
     }
-    if parsed.agent_id.to_string() != auth.agent_id {
+    if report_agent_id.to_string() != auth.agent_id {
         return error(
             &request_id.0,
             StatusCode::FORBIDDEN,
@@ -136,17 +152,19 @@ async fn ingest_report<I: ReportInventory>(
             "Agent identity is not authorized",
         );
     }
-    span.record("boot_id", tracing::field::display(&parsed.boot_id));
-    span.record("report_id", tracing::field::display(&parsed.report_id));
-    span.record("report_sequence", parsed.report_sequence);
-    tracing::debug!(
-        "report received with {} Node observation(s)",
-        parsed.nodes.len()
-    );
-    // Issue #192: a converted deployment stays gated until the explicit cutover
-    // resume. No collection/ingestion, Admin mutation or external-effect worker
-    // is authorized before then, so a converted database can never be served as
-    // if the switch had happened.
+    match &payload {
+        PendingReportPayload::V1(r) => {
+            span.record("boot_id", tracing::field::display(&r.boot_id));
+            span.record("report_id", tracing::field::display(&r.report_id));
+            span.record("report_sequence", r.report_sequence);
+        }
+        PendingReportPayload::V2(r) => {
+            span.record("boot_id", tracing::field::display(&r.boot_id));
+            span.record("report_id", tracing::field::display(&r.report_id));
+            span.record("report_sequence", r.report_sequence);
+        }
+    }
+    tracing::debug!("report received with {node_obs_count} Node observation(s)");
     let cutover = state.db().inventory_cutover();
     if cutover.business_writes_blocked() {
         return error(
@@ -156,51 +174,47 @@ async fn ingest_report<I: ReportInventory>(
             "Converted deployment awaits the coordinated Inventory cutover; stop the Server and run 'platpulse-server cutover resume'",
         );
     }
-    // Acceptance below reads this Agent's active Boot, last accepted sequence
-    // and Inventory revision and then writes the next state from them, which is
-    // a read-then-write invariant two concurrent Reports of one Agent would
-    // break (ADR 0007, ADR 0013): the newer Report could commit first and the
-    // older one afterwards, moving the sequence and the Current Projection
-    // backwards. The fence is taken before the transaction so a waiting Report
-    // holds no connection, and it is per Agent, so Reports of different Agents
-    // still ingest in parallel. SQLite's single write connection made this hold
-    // already; the PostgreSQL work connections do not.
     let fences = state.write_fences();
     let _agent_fence = fences.agents.hold(&auth.agent_id).await;
-    // Node admission is a read-then-write invariant across Agents and the
-    // Owner (issue #280): the receipt reads a Node's purge tombstone and owner
-    // and then upserts its projection. Two Agents first declaring one Node, or
-    // a Purge or Transfer committing between that read and the upsert, would
-    // otherwise let a Report take over another Agent's Node or rebuild a
-    // purged one. Every Node this Report names is held, in ascending order,
-    // before any connection is taken.
-    let _node_fences = fences
-        .nodes
-        .hold_all(
-            parsed
-                .inventory
-                .nodes()
-                .iter()
-                .map(|node| node.node_id.to_string())
-                .chain(parsed.nodes.iter().map(|node| node.node_id.to_string()))
-                .chain(
-                    parsed
-                        .block_summaries
-                        .iter()
-                        .map(|sample| sample.node_id.to_string()),
-                )
-                .chain(
-                    parsed
-                        .history_gaps
-                        .iter()
-                        .map(|gap| gap.node_id.to_string()),
-                ),
-        )
-        .await;
-    // Hold the retention sweep off this receipt: retention and ingestion write
-    // the same series-state rows, and on PostgreSQL the deadlock that follows
-    // may abort the Report. Hygiene must never be able to refuse a Report, so
-    // the sweep waits for the receipts in flight instead.
+    let node_ids: Vec<String> = match &payload {
+        PendingReportPayload::V1(r) => r
+            .inventory
+            .nodes()
+            .iter()
+            .map(|node| node.node_id.to_string())
+            .chain(r.nodes.iter().map(|node| node.node_id.to_string()))
+            .chain(r.block_summaries.iter().map(|s| s.node_id.to_string()))
+            .chain(r.history_gaps.iter().map(|g| g.node_id.to_string()))
+            .collect(),
+        PendingReportPayload::V2(r) => r
+            .inventory
+            .nodes()
+            .iter()
+            .map(|node| node.node_id.to_string())
+            .chain(r.nodes.iter().map(|node| node.node_id.to_string()))
+            .chain(r.block_summaries.iter().map(|s| s.node_id.to_string()))
+            .chain(r.history_gaps.iter().map(|g| g.node_id.to_string()))
+            .collect(),
+    };
+    let _node_fences = fences.nodes.hold_all(node_ids).await;
+
+    if state.db().backend() == crate::database::StorageBackend::Sqlite {
+        return state
+            .report_group_commit()
+            .submit(
+                &state,
+                PendingReportInput {
+                    auth,
+                    request_id,
+                    hash,
+                    cutover,
+                    payload,
+                },
+            )
+            .await;
+    }
+
+    // PostgreSQL path: run directly on the pool with no group commit wrapper.
     let _sweep_off = crate::retention::hold_sweep_off().await;
     let mut tx = match crate::database::begin(state.db().pool()).await {
         Ok(tx) => tx,
@@ -208,12 +222,6 @@ async fn ingest_report<I: ReportInventory>(
             return storage_failure(&state, &request_id.0, "begin report transaction", &db_error);
         }
     };
-    // Take the ingestion guard only once the receipt transaction exists. It
-    // must not be held while waiting for the SQLite write connection or the
-    // retention gate: that wait is not a critical section, and stretching
-    // the guard across it makes graceful shutdown drain work that has not
-    // begun. If shutdown starts before this point, the untouched
-    // transaction is rolled back and the request returns 503.
     let _ingestion = match state.ingestion_guard() {
         Some(guard) => guard,
         None => {
@@ -225,54 +233,150 @@ async fn ingest_report<I: ReportInventory>(
             );
         }
     };
+    let outcome = match &payload {
+        PendingReportPayload::V1(r) => {
+            execute_report_in_tx(&state, &mut tx, &auth, &request_id, &hash, r, cutover).await
+        }
+        PendingReportPayload::V2(r) => {
+            execute_report_in_tx(&state, &mut tx, &auth, &request_id, &hash, r, cutover).await
+        }
+    };
+    match outcome {
+        ReportTxOutcome::RollbackAndRespond(response) => response,
+        ReportTxOutcome::SequenceTaken { response, agent_id } => {
+            let _ = tx.rollback().await;
+            let mut event_tx = match crate::database::begin(state.db().pool()).await {
+                Ok(tx) => tx,
+                Err(failure) => {
+                    return storage_failure(
+                        &state,
+                        &request_id.0,
+                        "begin security event",
+                        &failure,
+                    );
+                }
+            };
+            if let Err(failure) = record_security_event(&mut event_tx, &agent_id).await {
+                return storage_failure(&state, &request_id.0, "record security event", &failure);
+            }
+            if let Err(failure) = event_tx.commit().await {
+                return storage_failure(&state, &request_id.0, "commit security event", &failure);
+            }
+            response
+        }
+        ReportTxOutcome::CommitAndRespond { response, events } => {
+            if let Err(commit_failure) = tx.commit().await {
+                return storage_failure(
+                    &state,
+                    &request_id.0,
+                    "commit report transaction",
+                    &commit_failure,
+                );
+            }
+            events.publish_single(&state);
+            response
+        }
+    }
+}
 
-    let admission = match admit_report(&mut tx, &auth.agent_id, &parsed, &hash, cutover).await {
+pub(super) async fn execute_report_in_tx<I: ReportInventory>(
+    state: &AppState,
+    tx: &mut Transaction<'_, Any>,
+    auth: &AgentAuthInfo,
+    request_id: &RequestId,
+    hash: &Sha256Hex,
+    parsed: &AgentReport<I>,
+    cutover: crate::cutover::InventoryCutover,
+) -> ReportTxOutcome {
+    let admission = match admit_report(tx, &auth.agent_id, parsed, hash, cutover).await {
         Ok(ReportVerdict::Admitted(admission)) => admission,
-        Ok(ReportVerdict::Replay(replay)) => return replay.into_response(&request_id.0),
+        Ok(ReportVerdict::Replay(replay)) => {
+            return ReportTxOutcome::RollbackAndRespond(replay.into_response(&request_id.0));
+        }
         Ok(ReportVerdict::Refused(ReportRefusal::NotReplayable)) => {
-            return error(
+            return ReportTxOutcome::RollbackAndRespond(error(
                 &request_id.0,
                 StatusCode::CONFLICT,
                 "report_not_replayable",
                 "Frozen v1 Reports are replay-only after the Inventory cutover; new Reports must use protocol v2",
-            );
+            ));
         }
         Ok(ReportVerdict::Refused(ReportRefusal::AgentRemoved)) => {
-            return error(
+            return ReportTxOutcome::RollbackAndRespond(error(
                 &request_id.0,
                 StatusCode::UNAUTHORIZED,
                 "agent_auth_required",
                 "Agent credential is invalid",
-            );
+            ));
         }
         Ok(ReportVerdict::Refused(ReportRefusal::SequenceTaken)) => {
-            return refuse_sequence_taken(&state, tx, &auth.agent_id, &request_id.0).await;
+            return ReportTxOutcome::SequenceTaken {
+                response: error(
+                    &request_id.0,
+                    StatusCode::CONFLICT,
+                    "conflicting_boot",
+                    "Boot sequence conflicts with a stored report",
+                ),
+                agent_id: auth.agent_id.clone(),
+            };
         }
         Ok(ReportVerdict::Rejected(rejection)) => {
             if rejection.security_event
-                && let Err(failure) = record_security_event(&mut tx, &auth.agent_id).await
+                && let Err(failure) = record_security_event(tx, &auth.agent_id).await
             {
-                return storage_failure(&state, &request_id.0, "record security event", &failure);
+                return ReportTxOutcome::RollbackAndRespond(storage_failure(
+                    state,
+                    &request_id.0,
+                    "record security event",
+                    &failure,
+                ));
             }
-            return store_rejected(
-                &state,
-                tx,
-                &parsed,
+            let receipt = into_ingest_receipt::<I>(rejected(
+                parsed.report_id,
                 hash.clone(),
-                rejected(parsed.report_id, hash, rejection.code, rejection.reason),
-                &request_id.0,
-            )
-            .await;
+                rejection.code,
+                rejection.reason,
+            ));
+            let evidence = RejectionEvidence::of(parsed, &receipt);
+            let received_at = now().to_string();
+            return match store_receipt(tx, parsed, hash, &receipt, &received_at, Some(evidence))
+                .await
+            {
+                Ok(StoreOutcome::Stored) => ReportTxOutcome::CommitAndRespond {
+                    response: receipt_response(receipt),
+                    events: PostCommitEvents {
+                        rejected_agent_id: Some(parsed.agent_id.to_string()),
+                        ..Default::default()
+                    },
+                },
+                Ok(StoreOutcome::Replay(replay)) => {
+                    ReportTxOutcome::RollbackAndRespond(replay.into_response(&request_id.0))
+                }
+                Ok(StoreOutcome::SequenceTaken) => ReportTxOutcome::SequenceTaken {
+                    response: error(
+                        &request_id.0,
+                        StatusCode::CONFLICT,
+                        "conflicting_boot",
+                        "Boot sequence conflicts with a stored report",
+                    ),
+                    agent_id: parsed.agent_id.to_string(),
+                },
+                Err(failure) => ReportTxOutcome::RollbackAndRespond(storage_failure(
+                    state,
+                    &request_id.0,
+                    "store rejection receipt",
+                    &failure,
+                )),
+            };
         }
-        Err(failure) => return failure.into_response(&state, &request_id.0),
+        Err(failure) => {
+            return ReportTxOutcome::RollbackAndRespond(
+                failure.into_response(state, &request_id.0),
+            );
+        }
     };
-    // The report is admitted from here on; only per-Node refusals remain.
     let mut admission = admission;
     let now_text = now().to_string();
-    // Every observation instant this Report contributes is read through the
-    // stamp: the Report's own measured skew turns Agent-clock instants into
-    // Server-clock ones, and an unmeasured skew falls back to the same-Report
-    // relative time received + (observed − generated_at) (ADR 0014, #398).
     let stamp = ReportStamp::new(
         &now_text,
         parsed.host.clock_skew.latest,
@@ -280,23 +384,25 @@ async fn ingest_report<I: ReportInventory>(
     );
     let capabilities =
         serde_json::to_string(&parsed.agent_capabilities).expect("capabilities serialize");
-    let mut ownership_contradiction = match admission
-        .apply(&mut tx, &auth.agent_id, &parsed, &now_text)
-        .await
-    {
-        Ok(InventoryApplied::Applied {
-            ownership_contradiction,
-        }) => ownership_contradiction,
-        Ok(InventoryApplied::OwnerChanged) => {
-            return error(
-                &request_id.0,
-                StatusCode::SERVICE_UNAVAILABLE,
-                "unavailable",
-                "Node ownership changed while the report was admitted; retry the report",
-            );
-        }
-        Err(failure) => return failure.into_response(&state, &request_id.0),
-    };
+    let mut ownership_contradiction =
+        match admission.apply(tx, &auth.agent_id, parsed, &now_text).await {
+            Ok(InventoryApplied::Applied {
+                ownership_contradiction,
+            }) => ownership_contradiction,
+            Ok(InventoryApplied::OwnerChanged) => {
+                return ReportTxOutcome::RollbackAndRespond(error(
+                    &request_id.0,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "unavailable",
+                    "Node ownership changed while the report was admitted; retry the report",
+                ));
+            }
+            Err(failure) => {
+                return ReportTxOutcome::RollbackAndRespond(
+                    failure.into_response(state, &request_id.0),
+                );
+            }
+        };
     let Admission {
         agent,
         declared_revision,
@@ -309,52 +415,50 @@ async fn ingest_report<I: ReportInventory>(
     projection_report
         .nodes
         .retain(|node| node_admission.admits(node.node_id));
-    // Block history is admitted on its own below, sample by sample.
     projection_report.block_summaries.clear();
     projection_report.history_gaps.clear();
     let geo_provider = state.geo_config().provider;
-    // The low-space gate is read once from memory for this Report. It is never
-    // read through the pool: ingestion already holds the single write
-    // connection, and a second acquire inside the transaction would deadlock.
     let history = state.capacity().history_gate();
     if let Err(save_error) =
-        save_current(&mut tx, &history, &projection_report, stamp, geo_provider).await
+        save_current(tx, &history, &projection_report, stamp, geo_provider).await
     {
-        return storage_failure(
-            &state,
+        return ReportTxOutcome::RollbackAndRespond(storage_failure(
+            state,
             &request_id.0,
             "save current observations",
             &save_error,
-        );
+        ));
     }
-    // Every Block Summary is judged once and written as it is admitted; the
-    // Receipt below reads the same outcomes (ADR 0011 decision 4).
-    let block_admission = match admit(&mut tx, &parsed, &node_admission, &now_text, |at| {
+    let block_admission = match admit(tx, parsed, &node_admission, &now_text, |at| {
         stamp.history_at(at)
     })
     .await
     {
         Ok(admission) => admission,
         Err(failure) => {
-            return storage_failure(&state, &request_id.0, "admit block history", &failure);
+            return ReportTxOutcome::RollbackAndRespond(storage_failure(
+                state,
+                &request_id.0,
+                "admit block history",
+                &failure,
+            ));
         }
     };
     if let Some((settlement, elapsed)) = block_admission.settlement {
         observe_gap_settlement(&state.metrics(), "report", settlement, elapsed);
     }
     if block_admission.identity_contradicted {
-        // Identity mismatch is a typed, audited outcome (design §4.5): the
-        // samples are never merged and the Agent's security counter records
-        // the contradiction so the Admin surface can surface it.
         ownership_contradiction = true;
     }
-    if ownership_contradiction {
-        if let Err(failure) = record_security_event(&mut tx, &auth.agent_id).await {
-            return storage_failure(&state, &request_id.0, "record security event", &failure);
-        }
+    if ownership_contradiction && let Err(failure) = record_security_event(tx, &auth.agent_id).await
+    {
+        return ReportTxOutcome::RollbackAndRespond(storage_failure(
+            state,
+            &request_id.0,
+            "record security event",
+            &failure,
+        ));
     }
-    // Only admitted Nodes feed the Network-scoped reference head; a purged
-    // Node's unvalidated Network key must not reach shared Network state.
     let network_keys = projection_report
         .inventory
         .nodes()
@@ -362,8 +466,13 @@ async fn ingest_report<I: ReportInventory>(
         .filter(|node| node_admission.admits(node.node_id))
         .map(|node| node.network_key.to_string())
         .collect::<Vec<_>>();
-    if let Err(failure) = update_network_references(&mut tx, &network_keys, &now_text).await {
-        return storage_failure(&state, &request_id.0, "update network references", &failure);
+    if let Err(failure) = update_network_references(tx, &network_keys, &now_text).await {
+        return ReportTxOutcome::RollbackAndRespond(storage_failure(
+            state,
+            &request_id.0,
+            "update network references",
+            &failure,
+        ));
     }
     let nodes: Vec<NodeReceipt> = parsed
         .inventory
@@ -537,28 +646,35 @@ async fn ingest_report<I: ReportInventory>(
             samples,
         }))
     };
-    match store_receipt(&mut tx, &parsed, &hash, &receipt, &now_text, None).await {
+    match store_receipt(tx, parsed, hash, &receipt, &now_text, None).await {
         Ok(StoreOutcome::Stored) => {}
-        Ok(StoreOutcome::Replay(replay)) => return replay.into_response(&request_id.0),
+        Ok(StoreOutcome::Replay(replay)) => {
+            return ReportTxOutcome::RollbackAndRespond(replay.into_response(&request_id.0));
+        }
         Ok(StoreOutcome::SequenceTaken) => {
-            return refuse_sequence_taken(&state, tx, &auth.agent_id, &request_id.0).await;
+            return ReportTxOutcome::SequenceTaken {
+                response: error(
+                    &request_id.0,
+                    StatusCode::CONFLICT,
+                    "conflicting_boot",
+                    "Boot sequence conflicts with a stored report",
+                ),
+                agent_id: auth.agent_id.clone(),
+            };
         }
         Err(failure) => {
-            return storage_failure(&state, &request_id.0, "store report receipt", &failure);
+            return ReportTxOutcome::RollbackAndRespond(storage_failure(
+                state,
+                &request_id.0,
+                "store report receipt",
+                &failure,
+            ));
         }
     }
     let lifecycle_status = match parsed.boot_transition {
         platpulse_core::BootTransition::Closing => "closed",
         _ => "active",
     };
-    // `agent_boots_one_active` permits at most one active/closing Boot per
-    // (agent_id, agent_epoch). Activating a Boot must be a single atomic write
-    // rather than one that relies on `agents.active_boot_status` and the Boot
-    // row already agreeing: a manual repair or a crash/fork window can leave a
-    // stale active row behind, and the new Boot's first `drained_previous`
-    // report would then hard-fail the upsert forever (issue #179). Close every
-    // other active/closing row in this epoch first. For any accepted report the
-    // only such row is the previous Boot, which this transaction is replacing.
     if let Err(stale_failure) = sqlx::query(
         "UPDATE agent_boots SET status='closed', closed_at=COALESCE(closed_at, $1), updated_at=$2 \
          WHERE agent_id=$3 AND agent_epoch=$4 AND boot_id<>$5 AND status IN ('active','closing')",
@@ -568,15 +684,15 @@ async fn ingest_report<I: ReportInventory>(
     .bind(&auth.agent_id)
     .bind(parsed.agent_epoch as i64)
     .bind(parsed.boot_id.to_string())
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await
     {
-        return storage_failure(
-            &state,
+        return ReportTxOutcome::RollbackAndRespond(storage_failure(
+            state,
             &request_id.0,
             "close stale agent boot",
             &stale_failure,
-        );
+        ));
     }
     let boot_upsert = sqlx::query("INSERT INTO agent_boots (agent_id, agent_epoch, boot_id, status, previous_boot_id, last_sequence, close_report_id, closed_at, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, CASE WHEN $7='closed' THEN $8 ELSE NULL END, CASE WHEN $9='closed' THEN $10 ELSE NULL END, $11, $12) ON CONFLICT(agent_id, agent_epoch, boot_id) DO UPDATE SET status=excluded.status, previous_boot_id=COALESCE(excluded.previous_boot_id, agent_boots.previous_boot_id), last_sequence=CASE WHEN agent_boots.last_sequence >= excluded.last_sequence THEN agent_boots.last_sequence ELSE excluded.last_sequence END, close_report_id=COALESCE(excluded.close_report_id, agent_boots.close_report_id), closed_at=COALESCE(excluded.closed_at, agent_boots.closed_at), updated_at=excluded.updated_at")
         .bind(&auth.agent_id)
@@ -591,10 +707,15 @@ async fn ingest_report<I: ReportInventory>(
         .bind(&now_text)
         .bind(&now_text)
         .bind(&now_text)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await;
     if let Err(boot_failure) = boot_upsert {
-        return storage_failure(&state, &request_id.0, "upsert agent boot", &boot_failure);
+        return ReportTxOutcome::RollbackAndRespond(storage_failure(
+            state,
+            &request_id.0,
+            "upsert agent boot",
+            &boot_failure,
+        ));
     }
     let clock_skew_ms = parsed.host.clock_skew.latest;
     let clock_status = match clock_skew_ms {
@@ -646,53 +767,60 @@ async fn ingest_report<I: ReportInventory>(
         .bind(&now_text)
         .bind(&now_text)
         .bind(&auth.agent_id)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await;
     if let Err(update_failure) = updated {
-        return storage_failure(
-            &state,
+        return ReportTxOutcome::RollbackAndRespond(storage_failure(
+            state,
             &request_id.0,
             "update agent report state",
             &update_failure,
-        );
+        ));
     }
     if should_activate_new_boot {
         if let Err(failure) = sqlx::query("UPDATE agents SET active_boot_status='active', previous_boot_id=$1, close_applied_at=$2 WHERE agent_id=$3")
             .bind(parsed.previous_boot_id.map(|v| v.to_string()))
             .bind(&now_text)
             .bind(&auth.agent_id)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await
         {
-            return storage_failure(&state, &request_id.0, "activate new boot", &failure);
+            return ReportTxOutcome::RollbackAndRespond(storage_failure(
+                state,
+                &request_id.0,
+                "activate new boot",
+                &failure,
+            ));
         }
         if let Err(failure) = sqlx::query("UPDATE agent_boots SET status='closed', closed_at=$1, updated_at=$2 WHERE agent_id=$3 AND agent_epoch=$4 AND boot_id=$5")
             .bind(&now_text).bind(&now_text).bind(&auth.agent_id)
             .bind(parsed.agent_epoch as i64)
             .bind(parsed.previous_boot_id.map(|v| v.to_string()))
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await
         {
-            return storage_failure(&state, &request_id.0, "close previous boot", &failure);
+            return ReportTxOutcome::RollbackAndRespond(storage_failure(
+                state,
+                &request_id.0,
+                "close previous boot",
+                &failure,
+            ));
         }
     }
-    // Alert evaluation runs in the same transaction as the accepted
-    // projection (design §8.3: Alert input and invalidation belong to the
-    // report transaction), so a transition is never observed without its
-    // accepted facts. The sweep re-evaluates the remaining subjects. Only
-    // Nodes owned by this Agent may be evaluated: a partially accepted or
-    // hostile report must never advance another Agent's Node alert state.
-    // Fail safe: without ownership proof no reported Node is evaluated here;
-    // the sweep re-evaluates owned subjects on its own schedule.
     let owned: Vec<String> =
         match sqlx::query_scalar("SELECT node_id FROM nodes WHERE agent_id = $1")
             .bind(&auth.agent_id)
-            .fetch_all(&mut *tx)
+            .fetch_all(&mut **tx)
             .await
         {
             Ok(owned) => owned,
             Err(failure) => {
-                return storage_failure(&state, &request_id.0, "load owned nodes", &failure);
+                return ReportTxOutcome::RollbackAndRespond(storage_failure(
+                    state,
+                    &request_id.0,
+                    "load owned nodes",
+                    &failure,
+                ));
             }
         };
     let node_ids: Vec<String> = parsed
@@ -702,7 +830,7 @@ async fn ingest_report<I: ReportInventory>(
         .filter(|node_id| owned.contains(node_id))
         .collect();
     let alert_changes = match crate::alerts::evaluate_report(
-        &mut tx,
+        tx,
         &auth.agent_id,
         &node_ids,
         state.channels(),
@@ -712,91 +840,54 @@ async fn ingest_report<I: ReportInventory>(
     {
         Ok(changes) => changes,
         Err(crate::alerts::AlertError::Database(failure)) => {
-            return storage_failure(&state, &request_id.0, "evaluate report alerts", &failure);
+            return ReportTxOutcome::RollbackAndRespond(storage_failure(
+                state,
+                &request_id.0,
+                "evaluate report alerts",
+                &failure,
+            ));
         }
-        // Validation guards Admin input; an ingested Report reaching it is a
-        // Server defect, refused for retry rather than half-committed.
         Err(crate::alerts::AlertError::Validation(reason)) => {
             tracing::error!(error = %reason, "report ingestion alert evaluation failed");
-            return error(
+            return ReportTxOutcome::RollbackAndRespond(error(
                 &request_id.0,
                 StatusCode::SERVICE_UNAVAILABLE,
                 "unavailable",
                 "Server database is unavailable",
-            );
+            ));
         }
     };
     let peer_component_present = parsed.nodes.iter().any(|node| node.chain.peers.is_some());
-    let public_node_ids = projection_report
-        .nodes
-        .iter()
-        .map(|node| node.node_id.to_string())
-        .collect::<Vec<_>>();
+    let public_node_all = inventory_changed || parsed.inventory.nodes().is_empty();
+    let public_node_ids = if !public_node_all {
+        projection_report
+            .nodes
+            .iter()
+            .map(|node| node.node_id.to_string())
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
     let public_network_keys = projection_report
         .inventory
         .nodes()
         .iter()
         .map(|node| node.network_key.to_string())
-        .collect::<HashSet<_>>();
-    if let Err(commit_failure) = tx.commit().await {
-        return storage_failure(
-            &state,
-            &request_id.0,
-            "commit report transaction",
-            &commit_failure,
-        );
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    ReportTxOutcome::CommitAndRespond {
+        response: receipt_response(receipt),
+        events: PostCommitEvents {
+            admin_node: true,
+            public_node_all,
+            public_node_ids,
+            public_network_keys,
+            peer_component_present,
+            alert_changes: alert_changes > 0,
+            rejected_agent_id: None,
+        },
     }
-    // Retention sweeps (issues #213/#214/#217) are bounded hygiene rather than
-    // part of the receipt, so they run on the crate::retention::run_worker
-    // cadence instead of here. Sweeping inside this handler made a cleanup
-    // statement and a concurrent Report lock the same node_metric_series_state
-    // / host_metric_series_state rows in opposite orders, which PostgreSQL
-    // resolved as a deadlock (40P01) whose victim could have been the Report.
-    // Peer references are cache hygiene rather than part of the receipt too:
-    // `crate::geo::cleanup_cache` refreshes them, drops the addresses no
-    // current Peer references, and applies the cache bound on its own
-    // maintenance cycle (issue #271). A Report neither scans nor rewrites the
-    // Geo cache, so cache hygiene can never refuse one.
-    // Every committed report can change the Owner-side Node/Agent health
-    // projection (including host-only reports), while the Public projection
-    // changes only when the report contains a Node observation.
-    state
-        .admin_realtime()
-        .publish(AdminResource::Node, None::<String>);
-    if inventory_changed || parsed.inventory.nodes().is_empty() {
-        state
-            .public_realtime()
-            .publish(PublicResource::Node, None::<String>);
-    }
-    if !inventory_changed && !public_node_ids.is_empty() {
-        for node_id in &public_node_ids {
-            state
-                .public_realtime()
-                .publish(PublicResource::Node, Some(node_id.clone()));
-        }
-    }
-    for network_key in &public_network_keys {
-        state
-            .public_realtime()
-            .publish(PublicResource::Network, Some(network_key.clone()));
-    }
-    if peer_component_present {
-        // A new Peer reference is a reason to resolve its country now; the
-        // background path is woken instead of resolving inside this receipt.
-        state.notify_geo_backfill();
-        state
-            .admin_realtime()
-            .publish(AdminResource::Peer, None::<String>);
-        state
-            .admin_realtime()
-            .publish(AdminResource::Geo, None::<String>);
-    }
-    if alert_changes > 0 {
-        state
-            .admin_realtime()
-            .publish(AdminResource::Alerts, None::<String>);
-    }
-    receipt_response(receipt)
 }
 
 #[cfg(test)]
@@ -2458,6 +2549,131 @@ mod tests {
             after - before,
             2,
             "a single-network report with peers must publish Node and Network once each, not duplicate Network"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg_attr(storage_postgres, ignore = "SQLite-only group commit")]
+    async fn sqlite_group_commit_commits_concurrent_agents_in_shared_transaction_and_isolates_failure()
+     {
+        let (_dir, state, first_agent) = state_with_agent().await;
+        let now_text = "2026-08-12T08:00:00Z";
+
+        let mut agent_ids = vec![first_agent];
+        for i in 1..9_usize {
+            let agent_id = format!("0195f2a1-2000-4000-8000-{i:012}");
+            sqlx::query(
+                "INSERT INTO agents (agent_id, agent_epoch, active_boot_id, last_report_sequence, last_received_at, created_at, updated_at) VALUES ($1, 1, NULL, NULL, NULL, $2, $3)",
+            )
+            .bind(&agent_id)
+            .bind(now_text)
+            .bind(now_text)
+            .execute(state.db().pool())
+            .await
+            .unwrap();
+            agent_ids.push(agent_id);
+        }
+
+        let make_body = |idx: usize, report_id_suffix: usize, boot_id: &str, sequence: u64| {
+            let node_id = format!("0195f2a1-3000-4000-8000-{idx:012}");
+            let endpoint = format!("ws://127.0.0.1:{}", 6800 + idx);
+            let mut val: serde_json::Value = serde_json::from_slice(&v2_report_body(
+                &format!("0195f2a1-4000-4000-8000-{report_id_suffix:012}"),
+                sequence,
+                1,
+                boot_id,
+                &[&endpoint],
+            ))
+            .unwrap();
+            val["agent_id"] = serde_json::json!(agent_ids[idx]);
+            val["inventory"]["nodes"][0]["node_id"] = serde_json::json!(node_id);
+            val["nodes"][0]["node_id"] = serde_json::json!(node_id);
+            serde_json::to_vec(&val).unwrap()
+        };
+
+        // Seed agent 8 with boot A at sequence 1 so a concurrent report on the
+        // same (agent, epoch, sequence) with a different report_id triggers
+        // SequenceTaken inside the shared group-commit batch.
+        let conflict_agent_idx = 8;
+        let seed_receipt = submit_v2(
+            &state,
+            &agent_ids[conflict_agent_idx],
+            make_body(conflict_agent_idx, 900, V2_BOOT_ID, 1),
+        )
+        .await;
+        assert_eq!(seed_receipt.disposition, ReceiptDisposition::Accepted);
+
+        state.report_group_commit().reset_stats();
+
+        // Hold an exclusive SQLite write transaction briefly so the first
+        // arriving report becomes the leader waiting on BEGIN IMMEDIATE while
+        // the remaining 8 reports enqueue behind leader_lock and drain into
+        // one shared batch once the lock is released.
+        let hold_tx = crate::database::begin(state.db().pool()).await.unwrap();
+
+        let mut handles = Vec::with_capacity(agent_ids.len());
+        for (idx, agent_id) in agent_ids.iter().enumerate() {
+            let st = state.clone();
+            let agent = agent_id.clone();
+            let body = if idx == conflict_agent_idx {
+                make_body(idx, 901, V2_BOOT_ID, 1)
+            } else {
+                make_body(idx, 100 + idx, V2_BOOT_ID, 1)
+            };
+            handles.push(tokio::spawn(async move {
+                let (status, bytes) = submit_v2_raw(&st, &agent, body).await;
+                (idx, status, bytes)
+            }));
+        }
+
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        hold_tx.rollback().await.unwrap();
+
+        let mut ok_count = 0_usize;
+        let mut conflict_count = 0_usize;
+        for handle in handles {
+            let (idx, status, bytes) = handle.await.unwrap();
+            if idx == conflict_agent_idx {
+                assert_eq!(
+                    status,
+                    StatusCode::CONFLICT,
+                    "conflicting sibling must return 409: {}",
+                    String::from_utf8_lossy(&bytes)
+                );
+                let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(json["error"]["code"], "conflicting_boot");
+                conflict_count += 1;
+            } else {
+                assert_eq!(
+                    status,
+                    StatusCode::OK,
+                    "valid sibling {idx} must commit despite conflicting sibling: {}",
+                    String::from_utf8_lossy(&bytes)
+                );
+                let resp: ReportResponseV2 = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(resp.receipt.disposition, ReceiptDisposition::Accepted);
+                ok_count += 1;
+            }
+        }
+        assert_eq!((ok_count, conflict_count), (8, 1));
+
+        let commits = state.report_group_commit().group_commits();
+        let grouped = state.report_group_commit().grouped_reports();
+        assert_eq!(grouped, 8, "all 8 valid reports must be durably committed");
+        assert!(
+            commits < grouped,
+            "expected shared group commit batching (commits={commits}, grouped={grouped})"
+        );
+
+        let security_events: i64 =
+            sqlx::query_scalar("SELECT security_event_count FROM agents WHERE agent_id = $1")
+                .bind(&agent_ids[conflict_agent_idx])
+                .fetch_one(state.db().pool())
+                .await
+                .unwrap();
+        assert_eq!(
+            security_events, 1,
+            "conflicting sibling must record its security event without aborting neighbors"
         );
     }
 }

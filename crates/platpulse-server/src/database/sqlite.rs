@@ -317,9 +317,15 @@ async fn configure_session(
             "PRAGMA journal_mode = WAL",
             "PRAGMA foreign_keys = ON",
             "PRAGMA synchronous = FULL",
+            "PRAGMA cache_size = -65536",
+            "PRAGMA temp_store = MEMORY",
+            "PRAGMA wal_autocheckpoint = 4000",
         ]
         .map(str::to_owned),
     );
+    if policy.exclusive_locking {
+        statements.push("PRAGMA mmap_size = 268435456".to_owned());
+    }
     for statement in &statements {
         loop {
             match sqlx::Executor::execute(&mut *connection, statement.as_str()).await {

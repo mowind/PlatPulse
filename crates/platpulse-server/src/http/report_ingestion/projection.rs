@@ -3,7 +3,6 @@
 
 use sqlx::{Any, Transaction};
 
-use crate::peer_history::PeerPresenceDelta;
 use platpulse_core::component::{ComponentKey, ComponentObservation, ComponentStatus};
 use platpulse_core::observation::PeerDirection;
 use platpulse_core::{AgentReport, ReportInventory, Rfc3339};
@@ -510,6 +509,77 @@ pub(super) async fn save_current<I: ReportInventory>(
     }
 
     let mut node_deliveries = Vec::new();
+    let mut state_items: Vec<(&str, &str, crate::state_history::StateObservation)> = Vec::new();
+    let mut peer_batch = PeerWriteBatch::default();
+
+    let node_id_refs: Vec<&str> = node_id_strings.iter().map(String::as_str).collect();
+    let peer_snapshot_node_ids: Vec<&str> = report
+        .nodes
+        .iter()
+        .zip(node_id_refs.iter())
+        .filter(|(node, _)| {
+            node.chain
+                .peers
+                .as_ref()
+                .is_some_and(|p| p.status == ComponentStatus::Ok && p.latest.is_some())
+        })
+        .map(|(_, nid)| *nid)
+        .collect();
+    let mut stored_peers_by_node = if peer_snapshot_node_ids.is_empty() {
+        std::collections::HashMap::new()
+    } else {
+        load_stored_peers_batch(tx, &peer_snapshot_node_ids).await?
+    };
+    let mut open_presence_by_node = if peer_snapshot_node_ids.is_empty() {
+        std::collections::HashMap::new()
+    } else {
+        load_open_presence_batch(tx, &peer_snapshot_node_ids).await?
+    };
+
+    let rpc_node_ids: Vec<&str> = report
+        .nodes
+        .iter()
+        .zip(node_id_refs.iter())
+        .filter(|(node, _)| node.chain.rpc.latest.is_some())
+        .map(|(_, nid)| *nid)
+        .collect();
+    let mut existing_rpc_ns: std::collections::HashMap<String, std::collections::BTreeSet<String>> =
+        std::collections::HashMap::new();
+    let mut existing_rpc_methods: std::collections::HashMap<
+        String,
+        std::collections::BTreeSet<String>,
+    > = std::collections::HashMap::new();
+    for chunk in rpc_node_ids.chunks(500) {
+        let ph = crate::database::placeholder_list(chunk.len());
+        let ns_sql = crate::database::number_placeholders(&format!(
+            "SELECT node_id, namespace FROM current_node_rpc_namespaces WHERE node_id IN ({ph})"
+        ));
+        let mut ns_q = sqlx::query_as::<_, (String, String)>(&ns_sql);
+        for nid in chunk {
+            ns_q = ns_q.bind(*nid);
+        }
+        for (nid, ns) in ns_q.fetch_all(&mut **tx).await? {
+            existing_rpc_ns.entry(nid).or_default().insert(ns);
+        }
+        let m_sql = crate::database::number_placeholders(&format!(
+            "SELECT node_id, method FROM current_node_rpc_methods WHERE node_id IN ({ph})"
+        ));
+        let mut m_q = sqlx::query_as::<_, (String, String)>(&m_sql);
+        for nid in chunk {
+            m_q = m_q.bind(*nid);
+        }
+        for (nid, method) in m_q.fetch_all(&mut **tx).await? {
+            existing_rpc_methods.entry(nid).or_default().insert(method);
+        }
+    }
+
+    let mut process_rows: Vec<(&str, platpulse_core::observation::ProcessCurrent)> = Vec::new();
+    let mut data_dir_upserts: Vec<(&str, i64, Option<i64>)> = Vec::new();
+    let mut data_dir_cap_updates: Vec<(&str, i64)> = Vec::new();
+    let mut chain_obs_rows: Vec<(&str, &platpulse_core::observation::NodeChainObservation)> =
+        Vec::new();
+    let mut head_upserts: Vec<(&str, i64, String, String)> = Vec::new();
+
     for (node, node_id_ref) in report.nodes.iter().zip(node_id_strings.iter()) {
         let node_id = node_id_ref.as_str();
         components.push(
@@ -587,15 +657,7 @@ pub(super) async fn save_current<I: ReportInventory>(
             )),
             received_instant(received_at, report.generated_at),
         );
-        crate::state_history::record_state(
-            tx,
-            history,
-            node_id,
-            crate::state_history::COMPONENT_SYNC,
-            &sync_state,
-            &state_cutoff,
-        )
-        .await?;
+        state_items.push((node_id, crate::state_history::COMPONENT_SYNC, sync_state));
         let consensus_retained = post_save_retained_value_at(
             &node.chain.consensus,
             prior_node_components.get(&(
@@ -613,15 +675,11 @@ pub(super) async fn save_current<I: ReportInventory>(
             )),
             received_instant(received_at, report.generated_at),
         );
-        crate::state_history::record_state(
-            tx,
-            history,
+        state_items.push((
             node_id,
             crate::state_history::COMPONENT_CONSENSUS,
-            &consensus_state,
-            &state_cutoff,
-        )
-        .await?;
+            consensus_state,
+        ));
         components.push(
             &agent_id,
             "node",
@@ -650,9 +708,10 @@ pub(super) async fn save_current<I: ReportInventory>(
                 && prior_node_components
                     .get(&(node_id_ref.clone(), "peers".to_owned()))
                     .is_some_and(|(_, value_received_at)| value_received_at.is_some());
-            let stored_peers = match snapshot {
-                None => StoredPeerState::default(),
-                Some(_) => load_stored_peers(tx, node_id).await?,
+            let stored_peers = if snapshot.is_some() {
+                stored_peers_by_node.remove(node_id).unwrap_or_default()
+            } else {
+                StoredPeerState::default()
             };
             components.push(
                 &agent_id,
@@ -663,40 +722,41 @@ pub(super) async fn save_current<I: ReportInventory>(
                 peers,
                 stamp,
             );
-            // A Peer Snapshot says what was seen at one instant on the Server
-            // clock; the presence interval and the history bucket both belong to
-            // that instant, so a replayed snapshot produces its own window instead
-            // of one stretched across the catch-up (ADR 0014, #274).
-            //
-            // The snapshot carries its own observation instant, so the history
-            // instant is taken without the receipt-time fallback that freshness
-            // allows: borrowing the receipt instant here is exactly the
-            // compression of history this rule forbids. Only a snapshot that
-            // names no instant at all falls back, and then the receipt instant is
-            // the only instant the Server can defend.
             let peers_observed_at = match peers.latest_observed_at.or(peers.attempted_at) {
                 Some(observed) => stamp.history_at(observed).to_string(),
                 None => stamp.observed_at(None),
             };
-            let presence_delta = match snapshot {
-                None => PeerPresenceDelta::default(),
-                Some(snapshot) => {
-                    save_peer_presence(
-                        tx,
-                        node_id,
-                        snapshot,
-                        &peers_observed_at,
-                        had_previous_successful_snapshot,
-                        &stored_peers,
-                    )
-                    .await?
-                }
-            };
             if let Some(snapshot) = snapshot {
-                // The current Peer set is a projection write under an idempotent
-                // report: it keeps the receipt instant, the freshness of its value
-                // comes from the peers component's own observation stamp.
-                save_current_peers(tx, node_id, snapshot, received_at, &stored_peers).await?;
+                let redacted_ids: Vec<String> = snapshot
+                    .peers
+                    .iter()
+                    .map(|peer| crate::redaction::redact_peer_identity(&peer.peer_id))
+                    .collect();
+                let open_ids = if had_previous_successful_snapshot {
+                    open_presence_by_node.remove(node_id).unwrap_or_default()
+                } else {
+                    std::collections::HashSet::new()
+                };
+                let presence_delta = save_peer_presence_with_preloaded(
+                    tx,
+                    node_id,
+                    snapshot,
+                    &redacted_ids,
+                    &peers_observed_at,
+                    had_previous_successful_snapshot,
+                    &stored_peers,
+                    open_ids,
+                )
+                .await?;
+                diff_current_peers_into(
+                    tx,
+                    node_id,
+                    snapshot,
+                    &redacted_ids,
+                    &stored_peers,
+                    &mut peer_batch,
+                )
+                .await?;
                 let local_head = node.chain.sync.latest.map(|sync| sync.current_block);
                 crate::peer_history::record_successful_snapshot(
                     tx,
@@ -714,32 +774,23 @@ pub(super) async fn save_current<I: ReportInventory>(
             }
         }
         if let Some(process) = node.process.latest {
-            sqlx::query("INSERT INTO current_node_process_observations (node_id, pid, started_at, cpu_percent, memory_bytes, uptime_ms, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT(node_id) DO UPDATE SET pid=excluded.pid, started_at=excluded.started_at, cpu_percent=excluded.cpu_percent, memory_bytes=excluded.memory_bytes, uptime_ms=excluded.uptime_ms, updated_at=excluded.updated_at")
-                .bind(node_id).bind(process.pid as i64).bind(process.started_at.to_string()).bind(process.cpu_percent).bind(process.memory_bytes as i64).bind(process.uptime_ms as i64).bind(received_at).execute(&mut **tx).await?;
+            process_rows.push((node_id, process));
         }
-        if let Some(size_bytes) = node
-            .data_directory_size_bytes
-            .as_ref()
-            .and_then(|observation| observation.latest)
-        {
-            sqlx::query("INSERT INTO current_node_data_directory_observations (node_id, size_bytes, updated_at) VALUES ($1, $2, $3) ON CONFLICT(node_id) DO UPDATE SET size_bytes=excluded.size_bytes, updated_at=excluded.updated_at")
-                .bind(node_id)
-                .bind(size_bytes as i64)
-                .bind(received_at)
-                .execute(&mut **tx)
-                .await?;
-        }
-        if let Some(capacity_bytes) = node
-            .data_directory_capacity_bytes
-            .as_ref()
-            .and_then(|observation| observation.latest)
-        {
-            sqlx::query("UPDATE current_node_data_directory_observations SET capacity_bytes=$1, updated_at=$2 WHERE node_id=$3")
-                .bind(capacity_bytes as i64)
-                .bind(received_at)
-                .bind(node_id)
-                .execute(&mut **tx)
-                .await?;
+        match (
+            node.data_directory_size_bytes
+                .as_ref()
+                .and_then(|observation| observation.latest),
+            node.data_directory_capacity_bytes
+                .as_ref()
+                .and_then(|observation| observation.latest),
+        ) {
+            (Some(size_bytes), cap) => {
+                data_dir_upserts.push((node_id, size_bytes as i64, cap.map(|v| v as i64)));
+            }
+            (None, Some(capacity_bytes)) => {
+                data_dir_cap_updates.push((node_id, capacity_bytes as i64));
+            }
+            (None, None) => {}
         }
         if let (Some(process), Some(observed_at)) =
             (node.process.latest, metric_observed_at(&node.process))
@@ -835,50 +886,8 @@ pub(super) async fn save_current<I: ReportInventory>(
         if let Some(sync) = node.chain.sync.latest {
             let current = sync.current_block as i64;
             let current_timestamp = report.generated_at.to_string();
-            // `observation_at` answers "when was this head seen" and is the instant
-            // head freshness and head-lag evidence are judged on; `updated_at` stays
-            // the receipt instant because the resync grace window measures how long
-            // the Server has been watching the episode (ADR 0014, issue #274).
             let head_observed_at = stamp.observed_at(metric_observed_at(&node.chain.sync));
-            // Only a head that actually advances is progress. Every report
-            // re-sends the latest sample, so bumping the timestamp
-            // unconditionally would turn the "(last progress ...)" diagnostic
-            // into a clock instead of an answer.
-            sqlx::query("INSERT INTO block_history_state (node_id, current_head, resync_state, resync_last_progress_at, updated_at, observation_at) VALUES ($1, $2, 'normal', $3, $4, $5) ON CONFLICT(node_id) DO UPDATE SET current_head=excluded.current_head, resync_last_progress_at=CASE WHEN excluded.current_head IS NOT NULL AND (block_history_state.current_head IS NULL OR excluded.current_head > block_history_state.current_head) THEN excluded.resync_last_progress_at ELSE block_history_state.resync_last_progress_at END, updated_at=excluded.updated_at, observation_at=excluded.observation_at")
-                .bind(node_id)
-                .bind(current)
-                .bind(&current_timestamp)
-                .bind(received_at)
-                .bind(&head_observed_at)
-                .execute(&mut **tx)
-                .await?;
-            // The polled Chain Head can trail the subscribed Block History by
-            // the blocks that arrived between polls, so a single
-            // below-high-water sample is observation skew, not a resync. An
-            // episode has to persist for the grace window before it flips the
-            // projection; resync_started_at marks the episode start and is
-            // cleared once the head re-reaches the high-water mark.
-            // Whether the open episode has outlasted the grace window is judged
-            // on parsed instants; an episode or update instant that cannot be
-            // parsed has not outlasted it.
-            let episode: Option<(Option<String>, String)> = sqlx::query_as(
-                "SELECT resync_started_at, updated_at FROM block_history_state WHERE node_id=$1",
-            )
-            .bind(node_id)
-            .fetch_optional(&mut **tx)
-            .await?;
-            let grace_elapsed = episode.is_some_and(|(started_at, updated_at)| {
-                let started_at = started_at.as_deref().and_then(crate::auth::parse_rfc3339);
-                let updated_at = crate::auth::parse_rfc3339(&updated_at);
-                matches!((started_at, updated_at), (Some(started_at), Some(updated_at))
-                    if updated_at - started_at
-                        >= time::Duration::seconds(RESYNC_TRANSITION_GRACE_SECONDS))
-            });
-            sqlx::query("UPDATE block_history_state SET resync_state=CASE WHEN current_head IS NULL OR historical_high_watermark IS NULL THEN resync_state WHEN current_head >= historical_high_watermark THEN 'normal' WHEN resync_started_at IS NOT NULL AND $1 = 1 THEN 'resyncing' ELSE resync_state END, resync_started_at=CASE WHEN current_head IS NULL OR historical_high_watermark IS NULL THEN resync_started_at WHEN current_head >= historical_high_watermark THEN NULL ELSE COALESCE(resync_started_at, updated_at) END WHERE node_id=$2")
-                .bind(i64::from(grace_elapsed))
-                .bind(node_id)
-                .execute(&mut **tx)
-                .await?;
+            head_upserts.push((node_id, current, current_timestamp, head_observed_at));
         }
         if node.chain.rpc.latest.is_some()
             || node.chain.sync.latest.is_some()
@@ -886,24 +895,10 @@ pub(super) async fn save_current<I: ReportInventory>(
             || node.chain.network_identity.latest.is_some()
             || node.chain.static_metadata.latest.is_some()
         {
-            let rpc = node.chain.rpc.latest.as_ref();
-            let sync = node.chain.sync.latest;
-            let consensus = node.chain.consensus.latest;
-            let identity = node.chain.network_identity.latest.as_ref();
-            let metadata = node.chain.static_metadata.latest.as_ref();
-            sqlx::query("INSERT INTO current_node_chain_observations (node_id, rpc_client_version, syncing, current_block, highest_block, pulled_states, known_states, consensus_epoch, consensus_view_number, consensus_validator, consensus_highest_qc_block, consensus_highest_lock_block, consensus_highest_commit_block, network_genesis_hash, network_chain_id, network_p2p_network_id, network_address_hrp, node_key_fingerprint, enode, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20) ON CONFLICT(node_id) DO UPDATE SET rpc_client_version=COALESCE(excluded.rpc_client_version, current_node_chain_observations.rpc_client_version), syncing=COALESCE(excluded.syncing, current_node_chain_observations.syncing), current_block=COALESCE(excluded.current_block, current_node_chain_observations.current_block), highest_block=COALESCE(excluded.highest_block, current_node_chain_observations.highest_block), pulled_states=COALESCE(excluded.pulled_states, current_node_chain_observations.pulled_states), known_states=COALESCE(excluded.known_states, current_node_chain_observations.known_states), consensus_epoch=COALESCE(excluded.consensus_epoch, current_node_chain_observations.consensus_epoch), consensus_view_number=COALESCE(excluded.consensus_view_number, current_node_chain_observations.consensus_view_number), consensus_validator=COALESCE(excluded.consensus_validator, current_node_chain_observations.consensus_validator), consensus_highest_qc_block=COALESCE(excluded.consensus_highest_qc_block, current_node_chain_observations.consensus_highest_qc_block), consensus_highest_lock_block=COALESCE(excluded.consensus_highest_lock_block, current_node_chain_observations.consensus_highest_lock_block), consensus_highest_commit_block=COALESCE(excluded.consensus_highest_commit_block, current_node_chain_observations.consensus_highest_commit_block), network_genesis_hash=COALESCE(excluded.network_genesis_hash, current_node_chain_observations.network_genesis_hash), network_chain_id=COALESCE(excluded.network_chain_id, current_node_chain_observations.network_chain_id), network_p2p_network_id=COALESCE(excluded.network_p2p_network_id, current_node_chain_observations.network_p2p_network_id), network_address_hrp=COALESCE(excluded.network_address_hrp, current_node_chain_observations.network_address_hrp), node_key_fingerprint=COALESCE(excluded.node_key_fingerprint, current_node_chain_observations.node_key_fingerprint), enode=COALESCE(excluded.enode, current_node_chain_observations.enode), updated_at=excluded.updated_at")
-                .bind(node_id).bind(rpc.map(|v| &v.client_version)).bind(sync.map(|v| v.syncing as i64)).bind(sync.map(|v| v.current_block as i64)).bind(sync.map(|v| v.highest_block as i64)).bind(sync.map(|v| v.pulled_states as i64)).bind(sync.map(|v| v.known_states as i64)).bind(consensus.map(|v| v.epoch as i64)).bind(consensus.map(|v| v.view_number as i64)).bind(consensus.map(|v| v.validator as i64)).bind(consensus.map(|v| v.highest_qc_block as i64)).bind(consensus.map(|v| v.highest_lock_block as i64)).bind(consensus.map(|v| v.highest_commit_block as i64)).bind(identity.map(|v| v.genesis_hash.to_string())).bind(identity.map(|v| v.chain_id as i64)).bind(identity.map(|v| v.p2p_network_id as i64)).bind(identity.and_then(|v| v.address_hrp.as_deref())).bind(metadata.map(|v| v.node_key_fingerprint.to_string())).bind(metadata.and_then(|v| v.enode.as_deref())).bind(received_at).execute(&mut **tx).await?;
-            if let Some(rpc) = rpc {
-                // Skip rewriting unchanged RPC namespaces/methods to avoid
-                // steady-state DELETE+INSERT write amplification on every Report.
-                let existing_namespaces: std::collections::BTreeSet<String> = sqlx::query_scalar(
-                    "SELECT namespace FROM current_node_rpc_namespaces WHERE node_id = $1",
-                )
-                .bind(node_id)
-                .fetch_all(&mut **tx)
-                .await?
-                .into_iter()
-                .collect();
+            chain_obs_rows.push((node_id, &node.chain));
+            if let Some(rpc) = node.chain.rpc.latest.as_ref() {
+                let empty_set = std::collections::BTreeSet::new();
+                let existing_namespaces = existing_rpc_ns.get(node_id).unwrap_or(&empty_set);
                 let incoming_namespaces: std::collections::BTreeSet<&str> =
                     rpc.namespaces.iter().map(String::as_str).collect();
                 let namespaces_changed = existing_namespaces.len() != incoming_namespaces.len()
@@ -927,14 +922,7 @@ pub(super) async fn save_current<I: ReportInventory>(
                         statement.execute(&mut **tx).await?;
                     }
                 }
-                let existing_methods: std::collections::BTreeSet<String> = sqlx::query_scalar(
-                    "SELECT method FROM current_node_rpc_methods WHERE node_id = $1",
-                )
-                .bind(node_id)
-                .fetch_all(&mut **tx)
-                .await?
-                .into_iter()
-                .collect();
+                let existing_methods = existing_rpc_methods.get(node_id).unwrap_or(&empty_set);
                 let incoming_methods: std::collections::BTreeSet<&str> =
                     rpc.methods.iter().map(String::as_str).collect();
                 let methods_changed = existing_methods.len() != incoming_methods.len()
@@ -961,6 +949,150 @@ pub(super) async fn save_current<I: ReportInventory>(
             }
         }
     }
+
+    // Batch-flush process, data_directory, chain, block_history_state, peers, state_history, components, metrics.
+    for chunk in process_rows.chunks(80) {
+        let values = crate::database::row_placeholders(7, chunk.len());
+        let sql = crate::database::number_placeholders(&format!(
+            "INSERT INTO current_node_process_observations (node_id, pid, started_at, cpu_percent, memory_bytes, uptime_ms, updated_at) VALUES {values} ON CONFLICT(node_id) DO UPDATE SET pid=excluded.pid, started_at=excluded.started_at, cpu_percent=excluded.cpu_percent, memory_bytes=excluded.memory_bytes, uptime_ms=excluded.uptime_ms, updated_at=excluded.updated_at"
+        ));
+        let mut query = sqlx::query(&sql);
+        for (node_id, process) in chunk {
+            query = query
+                .bind(*node_id)
+                .bind(process.pid as i64)
+                .bind(process.started_at.to_string())
+                .bind(process.cpu_percent)
+                .bind(process.memory_bytes as i64)
+                .bind(process.uptime_ms as i64)
+                .bind(received_at);
+        }
+        query.execute(&mut **tx).await?;
+    }
+    for chunk in data_dir_upserts.chunks(100) {
+        let values = crate::database::row_placeholders(4, chunk.len());
+        let sql = crate::database::number_placeholders(&format!(
+            "INSERT INTO current_node_data_directory_observations (node_id, size_bytes, capacity_bytes, updated_at) VALUES {values} ON CONFLICT(node_id) DO UPDATE SET size_bytes=excluded.size_bytes, capacity_bytes=COALESCE(excluded.capacity_bytes, current_node_data_directory_observations.capacity_bytes), updated_at=excluded.updated_at"
+        ));
+        let mut query = sqlx::query(&sql);
+        for (node_id, size_bytes, cap) in chunk {
+            query = query
+                .bind(*node_id)
+                .bind(*size_bytes)
+                .bind(*cap)
+                .bind(received_at);
+        }
+        query.execute(&mut **tx).await?;
+    }
+    for (node_id, capacity_bytes) in data_dir_cap_updates {
+        sqlx::query("UPDATE current_node_data_directory_observations SET capacity_bytes=$1, updated_at=$2 WHERE node_id=$3")
+            .bind(capacity_bytes)
+            .bind(received_at)
+            .bind(node_id)
+            .execute(&mut **tx)
+            .await?;
+    }
+    for chunk in chain_obs_rows.chunks(40) {
+        let values = crate::database::row_placeholders(20, chunk.len());
+        let sql = crate::database::number_placeholders(&format!(
+            "INSERT INTO current_node_chain_observations (node_id, rpc_client_version, syncing, current_block, highest_block, pulled_states, known_states, consensus_epoch, consensus_view_number, consensus_validator, consensus_highest_qc_block, consensus_highest_lock_block, consensus_highest_commit_block, network_genesis_hash, network_chain_id, network_p2p_network_id, network_address_hrp, node_key_fingerprint, enode, updated_at) VALUES {values} ON CONFLICT(node_id) DO UPDATE SET rpc_client_version=COALESCE(excluded.rpc_client_version, current_node_chain_observations.rpc_client_version), syncing=COALESCE(excluded.syncing, current_node_chain_observations.syncing), current_block=COALESCE(excluded.current_block, current_node_chain_observations.current_block), highest_block=COALESCE(excluded.highest_block, current_node_chain_observations.highest_block), pulled_states=COALESCE(excluded.pulled_states, current_node_chain_observations.pulled_states), known_states=COALESCE(excluded.known_states, current_node_chain_observations.known_states), consensus_epoch=COALESCE(excluded.consensus_epoch, current_node_chain_observations.consensus_epoch), consensus_view_number=COALESCE(excluded.consensus_view_number, current_node_chain_observations.consensus_view_number), consensus_validator=COALESCE(excluded.consensus_validator, current_node_chain_observations.consensus_validator), consensus_highest_qc_block=COALESCE(excluded.consensus_highest_qc_block, current_node_chain_observations.consensus_highest_qc_block), consensus_highest_lock_block=COALESCE(excluded.consensus_highest_lock_block, current_node_chain_observations.consensus_highest_lock_block), consensus_highest_commit_block=COALESCE(excluded.consensus_highest_commit_block, current_node_chain_observations.consensus_highest_commit_block), network_genesis_hash=COALESCE(excluded.network_genesis_hash, current_node_chain_observations.network_genesis_hash), network_chain_id=COALESCE(excluded.network_chain_id, current_node_chain_observations.network_chain_id), network_p2p_network_id=COALESCE(excluded.network_p2p_network_id, current_node_chain_observations.network_p2p_network_id), network_address_hrp=COALESCE(excluded.network_address_hrp, current_node_chain_observations.network_address_hrp), node_key_fingerprint=COALESCE(excluded.node_key_fingerprint, current_node_chain_observations.node_key_fingerprint), enode=COALESCE(excluded.enode, current_node_chain_observations.enode), updated_at=excluded.updated_at"
+        ));
+        let mut query = sqlx::query(&sql);
+        for (node_id, chain) in chunk {
+            let rpc = chain.rpc.latest.as_ref();
+            let sync = chain.sync.latest;
+            let consensus = chain.consensus.latest;
+            let identity = chain.network_identity.latest.as_ref();
+            let metadata = chain.static_metadata.latest.as_ref();
+            query = query
+                .bind(*node_id)
+                .bind(rpc.map(|v| &v.client_version))
+                .bind(sync.map(|v| v.syncing as i64))
+                .bind(sync.map(|v| v.current_block as i64))
+                .bind(sync.map(|v| v.highest_block as i64))
+                .bind(sync.map(|v| v.pulled_states as i64))
+                .bind(sync.map(|v| v.known_states as i64))
+                .bind(consensus.map(|v| v.epoch as i64))
+                .bind(consensus.map(|v| v.view_number as i64))
+                .bind(consensus.map(|v| v.validator as i64))
+                .bind(consensus.map(|v| v.highest_qc_block as i64))
+                .bind(consensus.map(|v| v.highest_lock_block as i64))
+                .bind(consensus.map(|v| v.highest_commit_block as i64))
+                .bind(identity.map(|v| v.genesis_hash.to_string()))
+                .bind(identity.map(|v| v.chain_id as i64))
+                .bind(identity.map(|v| v.p2p_network_id as i64))
+                .bind(identity.and_then(|v| v.address_hrp.as_deref()))
+                .bind(metadata.map(|v| v.node_key_fingerprint.to_string()))
+                .bind(metadata.and_then(|v| v.enode.as_deref()))
+                .bind(received_at);
+        }
+        query.execute(&mut **tx).await?;
+    }
+    if !head_upserts.is_empty() {
+        for chunk in head_upserts.chunks(100) {
+            let values = std::iter::repeat_n("(?,?,'normal',?,?,?)", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = crate::database::number_placeholders(&format!(
+                "INSERT INTO block_history_state (node_id, current_head, resync_state, resync_last_progress_at, updated_at, observation_at) VALUES {values} ON CONFLICT(node_id) DO UPDATE SET current_head=excluded.current_head, resync_last_progress_at=CASE WHEN excluded.current_head IS NOT NULL AND (block_history_state.current_head IS NULL OR excluded.current_head > block_history_state.current_head) THEN excluded.resync_last_progress_at ELSE block_history_state.resync_last_progress_at END, updated_at=excluded.updated_at, observation_at=excluded.observation_at"
+            ));
+            let mut query = sqlx::query(&sql);
+            for (node_id, current, current_timestamp, head_observed_at) in chunk {
+                query = query
+                    .bind(*node_id)
+                    .bind(*current)
+                    .bind(current_timestamp)
+                    .bind(received_at)
+                    .bind(head_observed_at);
+            }
+            query.execute(&mut **tx).await?;
+        }
+        let head_nids: Vec<&str> = head_upserts.iter().map(|(nid, ..)| *nid).collect();
+        for chunk in head_nids.chunks(500) {
+            let ph = crate::database::placeholder_list(chunk.len());
+            let sql = crate::database::number_placeholders(&format!(
+                "SELECT node_id, current_head, historical_high_watermark, resync_state, resync_started_at, updated_at FROM block_history_state WHERE node_id IN ({ph})"
+            ));
+            let mut query = sqlx::query_as::<
+                _,
+                (
+                    String,
+                    Option<i64>,
+                    Option<i64>,
+                    String,
+                    Option<String>,
+                    String,
+                ),
+            >(&sql);
+            for nid in chunk {
+                query = query.bind(*nid);
+            }
+            for (nid, current_head, hwm, resync_state, started_at, updated_at) in
+                query.fetch_all(&mut **tx).await?
+            {
+                let (Some(cur), Some(mark)) = (current_head, hwm) else {
+                    continue;
+                };
+                if cur >= mark && resync_state == "normal" && started_at.is_none() {
+                    continue;
+                }
+                let grace_elapsed = started_at
+                    .as_deref()
+                    .and_then(crate::auth::parse_rfc3339)
+                    .zip(crate::auth::parse_rfc3339(&updated_at))
+                    .is_some_and(|(s, u)| {
+                        u - s >= time::Duration::seconds(RESYNC_TRANSITION_GRACE_SECONDS)
+                    });
+                sqlx::query("UPDATE block_history_state SET resync_state=CASE WHEN current_head IS NULL OR historical_high_watermark IS NULL THEN resync_state WHEN current_head >= historical_high_watermark THEN 'normal' WHEN resync_started_at IS NOT NULL AND $1 = 1 THEN 'resyncing' ELSE resync_state END, resync_started_at=CASE WHEN current_head IS NULL OR historical_high_watermark IS NULL THEN resync_started_at WHEN current_head >= historical_high_watermark THEN NULL ELSE COALESCE(resync_started_at, updated_at) END WHERE node_id=$2")
+                    .bind(i64::from(grace_elapsed))
+                    .bind(&nid)
+                    .execute(&mut **tx)
+                    .await?;
+            }
+        }
+    }
+    peer_batch.flush(tx, received_at).await?;
+    crate::state_history::record_state_batch(tx, history, &state_items, &state_cutoff).await?;
     components.flush(tx).await?;
     crate::metric_history::record_batch(
         tx,

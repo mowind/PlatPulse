@@ -1467,3 +1467,72 @@ async fn admit_batches_identity_window_deletes_once_per_node_per_report() {
         vec![BlockOutcome::Accepted, BlockOutcome::ChainDivergence]
     );
 }
+
+#[tokio::test]
+async fn mark_covered_range_merges_contiguous_heights_and_bridges_neighbors() {
+    let history = History::new().await;
+    let stamp = "2026-08-12T09:00:00Z";
+
+    let mut tx = crate::database::begin(history.pool()).await.unwrap();
+    super::mark_covered_range(&mut tx, &history.node_id, 10, 12, stamp)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(
+        history.coverage().await,
+        vec![(10, 12, "covered".to_owned())]
+    );
+
+    // Extend downward adjacent to [10, 12].
+    let mut tx = crate::database::begin(history.pool()).await.unwrap();
+    super::mark_covered_range(&mut tx, &history.node_id, 8, 9, stamp)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(
+        history.coverage().await,
+        vec![(8, 12, "covered".to_owned())]
+    );
+
+    // Extend upward adjacent to [8, 12].
+    let mut tx = crate::database::begin(history.pool()).await.unwrap();
+    super::mark_covered_range(&mut tx, &history.node_id, 13, 15, stamp)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(
+        history.coverage().await,
+        vec![(8, 15, "covered".to_owned())]
+    );
+
+    // Insert a disjoint interval [20, 22], then bridge the hole [16, 19].
+    let mut tx = crate::database::begin(history.pool()).await.unwrap();
+    super::mark_covered_range(&mut tx, &history.node_id, 20, 22, stamp)
+        .await
+        .unwrap();
+    super::mark_covered_range(&mut tx, &history.node_id, 16, 19, stamp)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(
+        history.coverage().await,
+        vec![(8, 22, "covered".to_owned())]
+    );
+
+    // open_gaps_overlapping returns only open gaps intersecting the queried range.
+    history.open_gap(1, 3).await;
+    history.open_gap(25, 30).await;
+    history.open_gap(35, 40).await;
+    let mut tx = crate::database::begin(history.pool()).await.unwrap();
+    let overlapping = super::open_gaps_overlapping(&mut tx, &history.node_id, 20, 32)
+        .await
+        .unwrap();
+    tx.rollback().await.unwrap();
+    assert_eq!(
+        overlapping
+            .into_iter()
+            .map(|(_, first, last)| (first, last))
+            .collect::<Vec<_>>(),
+        vec![(25, 30)]
+    );
+}

@@ -1,7 +1,6 @@
 //! Receipt and rejection responses of Report Ingestion: the receipt envelopes,
 //! the receipt store with the exact replay it answers, and the error responses.
 
-use crate::http::realtime::AdminResource;
 use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -96,7 +95,7 @@ pub(super) fn replay_receipt<I: ReportInventory>(body: &[u8]) -> Result<IngestRe
 /// A whole-Inventory rejection is protocol-shape-independent apart from the
 /// Inventory outcome, so the v1 rejection receipt is mapped to the v2 wire form
 /// (which carries no accepted revision/fingerprint).
-fn into_ingest_receipt<I: ReportInventory>(receipt: ReportReceipt) -> IngestReceipt {
+pub(super) fn into_ingest_receipt<I: ReportInventory>(receipt: ReportReceipt) -> IngestReceipt {
     if I::protocol_version() == platpulse_core::protocol::PROTOCOL_VERSION_V2 {
         IngestReceipt::V2(Box::new(ReportReceiptV2 {
             report_id: receipt.report_id,
@@ -396,84 +395,6 @@ pub(super) async fn store_receipt<I: ReportInventory>(
             None => StoreOutcome::SequenceTaken,
         },
     )
-}
-
-/// The one answer to a Report whose sequence another Report of its Boot
-/// already holds: a competing body is never silently accepted. The Report's
-/// own writes are discarded and the security event commits on a fresh
-/// transaction; a failure to record it is a storage failure, not a quiet 409.
-pub(super) async fn refuse_sequence_taken(
-    state: &AppState,
-    tx: Transaction<'_, Any>,
-    agent_id: &str,
-    request_id: &str,
-) -> Response {
-    if let Err(failure) = tx.rollback().await {
-        return storage_failure(state, request_id, "roll back conflicting report", &failure);
-    }
-    let mut event_tx = match crate::database::begin(state.db().pool()).await {
-        Ok(tx) => tx,
-        Err(failure) => {
-            return storage_failure(state, request_id, "begin security event", &failure);
-        }
-    };
-    if let Err(failure) = record_security_event(&mut event_tx, agent_id).await {
-        return storage_failure(state, request_id, "record security event", &failure);
-    }
-    if let Err(failure) = event_tx.commit().await {
-        return storage_failure(state, request_id, "commit security event", &failure);
-    }
-    error(
-        request_id,
-        StatusCode::CONFLICT,
-        "conflicting_boot",
-        "Boot sequence conflicts with a stored report",
-    )
-}
-
-pub(super) async fn store_rejected<I: ReportInventory>(
-    state: &AppState,
-    mut tx: Transaction<'_, Any>,
-    report: &AgentReport<I>,
-    hash: Sha256Hex,
-    receipt: ReportReceipt,
-    request_id: &str,
-) -> Response {
-    let receipt = into_ingest_receipt::<I>(receipt);
-    let evidence = RejectionEvidence::of(report, &receipt);
-    let received_at = now().to_string();
-    match store_receipt(
-        &mut tx,
-        report,
-        &hash,
-        &receipt,
-        &received_at,
-        Some(evidence),
-    )
-    .await
-    {
-        Ok(StoreOutcome::Stored) => {}
-        Ok(StoreOutcome::Replay(replay)) => return replay.into_response(request_id),
-        Ok(StoreOutcome::SequenceTaken) => {
-            return refuse_sequence_taken(state, tx, &report.agent_id.to_string(), request_id)
-                .await;
-        }
-        Err(failure) => {
-            return storage_failure(state, request_id, "store rejection receipt", &failure);
-        }
-    }
-    if let Err(failure) = tx.commit().await {
-        return storage_failure(state, request_id, "commit rejection receipt", &failure);
-    }
-    // A rejection writes no projection row, but it does change derived Admin
-    // state: the Agent's Inventory rejection Attention Item. Without this
-    // signal an already-open Agent page would keep showing the frozen Agent
-    // with no explanation. The realtime layer coalesces same-resource events,
-    // so a rejection every collection interval is not an event flood.
-    state
-        .admin_realtime()
-        .publish(AdminResource::Agent, Some(report.agent_id.to_string()));
-    receipt_response(receipt)
 }
 
 pub(super) async fn record_security_event(

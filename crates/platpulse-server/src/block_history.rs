@@ -144,13 +144,14 @@ async fn open_coverage_gap(
 /// #281), so extending only the newest interval would leave one row per
 /// backfilled height. Merging both neighbours keeps a fully backfilled hole
 /// one interval, which is also what proves a History Gap resolved.
-async fn mark_covered_height(
+async fn mark_covered_range(
     tx: &mut Transaction<'_, Any>,
     node_id: &str,
-    height: u64,
+    first_height: u64,
+    last_height: u64,
     now_text: &str,
 ) -> Result<(), sqlx::Error> {
-    let below = match height.checked_sub(1) {
+    let below = match first_height.checked_sub(1) {
         Some(previous) => sqlx::query_scalar::<_, i64>(
             "SELECT coverage_id FROM block_coverage_intervals WHERE node_id=$1 AND status='covered' AND last_height=$2 ORDER BY coverage_id LIMIT 1",
         )
@@ -160,7 +161,7 @@ async fn mark_covered_height(
         .await?,
         None => None,
     };
-    let above = match height.checked_add(1).and_then(|next| i64::try_from(next).ok()) {
+    let above = match last_height.checked_add(1).and_then(|next| i64::try_from(next).ok()) {
         Some(next) => sqlx::query_as::<_, (i64, i64)>(
             "SELECT coverage_id, last_height FROM block_coverage_intervals WHERE node_id=$1 AND status='covered' AND first_height=$2 ORDER BY coverage_id LIMIT 1",
         )
@@ -170,9 +171,6 @@ async fn mark_covered_height(
         .await?,
         None => None,
     };
-    // A neighbour the coverage compaction merged away concurrently updates no
-    // row; the height is then recorded on its own row, which the next
-    // compaction merges, so a covered height is never lost.
     let extended = match (below, above) {
         (Some(below), Some((above, above_last))) => {
             let extended = sqlx::query("UPDATE block_coverage_intervals SET last_height=$1, updated_at=$2 WHERE coverage_id=$3")
@@ -188,20 +186,40 @@ async fn mark_covered_height(
         }
         (Some(below), None) => {
             sqlx::query("UPDATE block_coverage_intervals SET last_height=$1, updated_at=$2 WHERE coverage_id=$3")
-                .bind(height as i64).bind(now_text).bind(below)
+                .bind(last_height as i64).bind(now_text).bind(below)
                 .execute(&mut **tx).await?.rows_affected() == 1
         }
         (None, Some((above, _))) => {
             sqlx::query("UPDATE block_coverage_intervals SET first_height=$1, updated_at=$2 WHERE coverage_id=$3")
-                .bind(height as i64).bind(now_text).bind(above)
+                .bind(first_height as i64).bind(now_text).bind(above)
                 .execute(&mut **tx).await?.rows_affected() == 1
         }
         (None, None) => false,
     };
     if !extended {
-        insert_covered_interval(tx, node_id, height, height, now_text).await?;
+        insert_covered_interval(tx, node_id, first_height, last_height, now_text).await?;
     }
     Ok(())
+}
+
+async fn open_gaps_overlapping(
+    tx: &mut Transaction<'_, Any>,
+    node_id: &str,
+    min_height: u64,
+    max_height: u64,
+) -> Result<Vec<(i64, u64, u64)>, sqlx::Error> {
+    let rows: Vec<(i64, i64, i64)> = sqlx::query_as(
+        "SELECT coverage_id, first_height, last_height FROM block_coverage_intervals WHERE node_id=$1 AND status='open_recoverable_gap' AND first_height <= $2 AND last_height >= $3 ORDER BY coverage_id",
+    )
+    .bind(node_id)
+    .bind(max_height as i64)
+    .bind(min_height as i64)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, first, last)| (id, first as u64, last as u64))
+        .collect())
 }
 
 async fn insert_covered_interval(
