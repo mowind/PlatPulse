@@ -2436,7 +2436,11 @@ struct Collectors(Vec<String>);
 
 impl Collectors {
     fn of(keys: &[ComponentKey]) -> Self {
-        Collectors(keys.iter().map(|key| component_storage_key(*key)).collect())
+        Collectors(
+            keys.iter()
+                .map(|key| component_storage_key(*key).to_owned())
+                .collect(),
+        )
     }
 
     /// The keys as the collector-row lookup wants them.

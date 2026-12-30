@@ -1918,18 +1918,42 @@ fn evidence_json(
     transition: &Transition,
     now: OffsetDateTime,
 ) -> String {
-    let evidence = serde_json::json!({
-        "input_kind": input.kind_str(),
-        "input_value": input.value(),
-        "input_detail": input.detail(),
-        "firing": input.fires(effective.condition.effective_threshold()),
-        "threshold": effective.condition.effective_threshold(),
-        "rule_severity": effective.severity,
-        "state": transition.state,
-        "note": transition.note,
-        "evaluated_at": format_rfc3339(now),
-    });
-    evidence.to_string()
+    let evaluated_at = format_rfc3339(now);
+    evidence_json_at(input, effective, transition, &evaluated_at)
+}
+
+#[derive(Serialize)]
+struct EvidencePayload<'a> {
+    evaluated_at: &'a str,
+    firing: bool,
+    input_detail: &'a str,
+    input_kind: &'a str,
+    input_value: Option<f64>,
+    note: &'a str,
+    rule_severity: &'a str,
+    state: &'a str,
+    threshold: f64,
+}
+
+fn evidence_json_at(
+    input: &EvalInput,
+    effective: &EffectiveRule,
+    transition: &Transition,
+    evaluated_at: &str,
+) -> String {
+    let threshold = effective.condition.effective_threshold();
+    let payload = EvidencePayload {
+        evaluated_at,
+        firing: input.fires(threshold),
+        input_detail: input.detail(),
+        input_kind: input.kind_str(),
+        input_value: input.value(),
+        note: &transition.note,
+        rule_severity: &effective.severity,
+        state: &transition.state,
+        threshold,
+    };
+    serde_json::to_string(&payload).expect("alert evidence serializes")
 }
 
 /// Evaluate the subjects of one accepted Agent report. Called inside the
@@ -1940,7 +1964,7 @@ struct RawRuleRow {
     enabled: bool,
     severity: String,
     version: i64,
-    condition_json: String,
+    condition: Option<RuleCondition>,
 }
 
 struct OverrideRow {
@@ -1949,12 +1973,13 @@ struct OverrideRow {
     condition_json: Option<String>,
 }
 
-struct ComponentRow {
-    state: String,
-    error_code: Option<String>,
-    error_message: Option<String>,
-    value_revision: i64,
-    observation_at: Option<String>,
+#[derive(Debug, Clone)]
+pub(crate) struct ComponentRow {
+    pub(crate) state: String,
+    pub(crate) error_code: Option<String>,
+    pub(crate) error_message: Option<String>,
+    pub(crate) value_revision: i64,
+    pub(crate) observation_at: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1982,6 +2007,7 @@ pub(crate) struct BlockStateRow {
 /// Report Ingestion into [`evaluate_report_with_preload`] to skip redundant reads.
 #[derive(Debug, Default)]
 pub(crate) struct ReportEvalPreload {
+    pub(crate) agent_last_received_at: Option<String>,
     pub(crate) host_disk: Option<(Option<f64>, Option<String>)>,
     pub(crate) host_memory: Option<(Option<i64>, Option<i64>, Option<String>)>,
     pub(crate) node_networks: HashMap<String, String>,
@@ -1989,6 +2015,10 @@ pub(crate) struct ReportEvalPreload {
     pub(crate) network_reference_heads: HashMap<String, Option<i64>>,
     pub(crate) block_states: HashMap<String, BlockStateRow>,
     pub(crate) chain_obs: HashMap<String, ChainObsRow>,
+    pub(crate) components: HashMap<(String, String), ComponentRow>,
+    pub(crate) node_max_value_received_at: HashMap<String, String>,
+    pub(crate) currency: HashMap<String, crate::node_currency::CurrencyEvidence>,
+    pub(crate) preloaded_component_nodes: std::collections::HashSet<String>,
     pub(crate) cached_states: HashMap<String, std::sync::Arc<HashMap<String, RuleState>>>,
 }
 
@@ -2043,8 +2073,9 @@ impl ReportEvalContext {
             .fetch_all(&mut *executor)
             .await?
         {
+            let condition = serde_json::from_str::<RuleCondition>(&condition_json).ok();
             if rule_key == "node.observation_stale"
-                && let Ok(condition) = serde_json::from_str::<RuleCondition>(&condition_json)
+                && let Some(ref condition) = condition
             {
                 stale_after_secs = condition.threshold.map(|t| t as i64).unwrap_or(120).max(1);
             }
@@ -2054,17 +2085,21 @@ impl ReportEvalContext {
                     enabled: enabled != 0,
                     severity,
                     version,
-                    condition_json,
+                    condition,
                 },
             );
         }
 
-        let agent_last_received_at: Option<String> = sqlx::query_scalar::<_, Option<String>>(
-            "SELECT MAX(received_at) FROM agent_report_receipts WHERE agent_id = $1",
-        )
-        .bind(agent_id)
-        .fetch_one(&mut *executor)
-        .await?;
+        let agent_last_received_at: Option<String> = if preload.agent_last_received_at.is_some() {
+            preload.agent_last_received_at.clone()
+        } else {
+            sqlx::query_scalar::<_, Option<String>>(
+                "SELECT MAX(received_at) FROM agent_report_receipts WHERE agent_id = $1",
+            )
+            .bind(agent_id)
+            .fetch_one(&mut *executor)
+            .await?
+        };
         let host_disk: (Option<f64>, Option<String>) = if let Some(disk) = &preload.host_disk {
             disk.clone()
         } else {
@@ -2095,12 +2130,24 @@ impl ReportEvalContext {
         let mut currency: HashMap<String, crate::node_currency::CurrencyEvidence> = node_ids
             .iter()
             .map(|nid| {
-                (
-                    nid.clone(),
-                    crate::node_currency::CurrencyEvidence::default(),
-                )
+                let ev = if preload.preloaded_component_nodes.contains(nid) {
+                    preload.currency.get(nid).cloned().unwrap_or_default()
+                } else {
+                    crate::node_currency::CurrencyEvidence::default()
+                };
+                (nid.clone(), ev)
             })
             .collect();
+        for (key, row) in &preload.components {
+            if preload.preloaded_component_nodes.contains(&key.0) {
+                components.insert(key.clone(), row.clone());
+            }
+        }
+        for (nid, vr) in &preload.node_max_value_received_at {
+            if preload.preloaded_component_nodes.contains(nid) {
+                node_max_value_received_at.insert(nid.clone(), vr.clone());
+            }
+        }
         let mut block_states = preload.block_states.clone();
         let mut chain_obs = preload.chain_obs.clone();
         let mut networks = preload.networks.clone();
@@ -2191,7 +2238,11 @@ impl ReportEvalContext {
                 }
             }
 
-            for chunk in node_ids.chunks(500) {
+            let missing_component_nodes: Vec<&String> = node_ids
+                .iter()
+                .filter(|nid| !preload.preloaded_component_nodes.contains(*nid))
+                .collect();
+            for chunk in missing_component_nodes.chunks(500) {
                 let ph = crate::database::placeholder_list(chunk.len());
                 let sql = crate::database::bind_placeholders_owned(
                     executor,
@@ -2215,7 +2266,7 @@ impl ReportEvalContext {
                     ),
                 >(&sql);
                 for nid in chunk {
-                    q = q.bind(nid);
+                    q = q.bind(*nid);
                 }
                 for (
                     node_id,
@@ -2518,7 +2569,7 @@ impl ReportEvalContext {
         let raw = self.rules.get(rule_key)?;
         let mut enabled = raw.enabled;
         let mut severity = raw.severity.clone();
-        let mut condition: RuleCondition = serde_json::from_str(&raw.condition_json).ok()?;
+        let mut condition: RuleCondition = raw.condition.clone()?;
         if subject_kind == SubjectKind::Node {
             if let Some(network_key) = self.node_networks.get(subject_key)
                 && let Some(ov) = self.overrides.get(&(
@@ -3053,7 +3104,7 @@ pub(crate) async fn evaluate_report_with_preload(
                     input_kind,
                     input_value,
                     input_detail,
-                    evidence: evidence_json(&input, &effective, &transition, now),
+                    evidence: evidence_json_at(&input, &effective, &transition, &now_text),
                     evaluation_unavailable: i64::from(transition.evaluation_unavailable),
                     last_evaluated_at: now_text.clone(),
                 });
@@ -5240,5 +5291,60 @@ mod tests {
             ),
             "disabled node override must invalidate recovering window"
         );
+    }
+
+    #[test]
+    fn evidence_json_matches_serde_value_layout() {
+        let now = parse_rfc3339("2026-08-12T09:00:00Z").unwrap();
+        let now_text = format_rfc3339(now);
+        let effective = EffectiveRule {
+            rule_key: "node.sync_lag".to_owned(),
+            enabled: true,
+            severity: "warning".to_owned(),
+            condition: RuleCondition::with_threshold(60, 120, 10.0),
+            version: 1,
+        };
+        let transition = Transition {
+            state: "pending".to_owned(),
+            since: now_text.clone(),
+            pending_since: Some(now_text.clone()),
+            firing_since: None,
+            recovering_since: None,
+            evaluation_unavailable: false,
+            opens_incident: false,
+            resolves_incident: false,
+            note: "entered pending".to_owned(),
+        };
+        for input in [
+            EvalInput::Known {
+                value: 15.5,
+                detail: "lag 15.5 blocks".to_owned(),
+            },
+            EvalInput::Unknown {
+                reason: "never observed".to_owned(),
+            },
+            EvalInput::Stale {
+                value: 0.0,
+                age_secs: 300,
+                detail: "sync observation is 300s old".to_owned(),
+            },
+        ] {
+            let expected = serde_json::json!({
+                "input_kind": input.kind_str(),
+                "input_value": input.value(),
+                "input_detail": input.detail(),
+                "firing": input.fires(effective.condition.effective_threshold()),
+                "threshold": effective.condition.effective_threshold(),
+                "rule_severity": effective.severity,
+                "state": transition.state,
+                "note": transition.note,
+                "evaluated_at": &now_text,
+            })
+            .to_string();
+            assert_eq!(
+                evidence_json_at(&input, &effective, &transition, &now_text),
+                expected
+            );
+        }
     }
 }

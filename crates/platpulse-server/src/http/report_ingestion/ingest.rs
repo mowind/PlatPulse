@@ -131,7 +131,16 @@ async fn ingest_report(
         );
     }
     let digest = Sha256::digest(&body);
-    let hash = Sha256Hex::from_str(&format!("0x{digest:x}")).expect("SHA-256 output is valid");
+    let mut hex_buf = [0u8; 66];
+    hex_buf[0] = b'0';
+    hex_buf[1] = b'x';
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for (i, byte) in digest.iter().enumerate() {
+        hex_buf[2 + i * 2] = HEX[(byte >> 4) as usize];
+        hex_buf[2 + i * 2 + 1] = HEX[(byte & 0x0f) as usize];
+    }
+    let hex_str = std::str::from_utf8(&hex_buf).expect("ASCII hex");
+    let hash = Sha256Hex::from_str(hex_str).expect("SHA-256 output is valid");
     let (valid, report_agent_id, node_obs_count) = match &payload {
         PendingReportPayload::V1(r) => (r.validate().is_ok(), r.agent_id, r.nodes.len()),
         PendingReportPayload::V2(r) => (r.validate().is_ok(), r.agent_id, r.nodes.len()),
@@ -176,26 +185,38 @@ async fn ingest_report(
     }
     let fences = state.write_fences();
     let _agent_fence = fences.agents.hold(&auth.agent_id).await;
-    let node_ids: Vec<String> = match &payload {
-        PendingReportPayload::V1(r) => r
-            .inventory
-            .nodes()
-            .iter()
-            .map(|node| node.node_id.to_string())
-            .chain(r.nodes.iter().map(|node| node.node_id.to_string()))
-            .chain(r.block_summaries.iter().map(|s| s.node_id.to_string()))
-            .chain(r.history_gaps.iter().map(|g| g.node_id.to_string()))
-            .collect(),
-        PendingReportPayload::V2(r) => r
-            .inventory
-            .nodes()
-            .iter()
-            .map(|node| node.node_id.to_string())
-            .chain(r.nodes.iter().map(|node| node.node_id.to_string()))
-            .chain(r.block_summaries.iter().map(|s| s.node_id.to_string()))
-            .chain(r.history_gaps.iter().map(|g| g.node_id.to_string()))
-            .collect(),
-    };
+    let mut node_id_set = HashSet::new();
+    match &payload {
+        PendingReportPayload::V1(r) => {
+            for node in r.inventory.nodes() {
+                node_id_set.insert(node.node_id);
+            }
+            for node in &r.nodes {
+                node_id_set.insert(node.node_id);
+            }
+            for s in &r.block_summaries {
+                node_id_set.insert(s.node_id);
+            }
+            for g in &r.history_gaps {
+                node_id_set.insert(g.node_id);
+            }
+        }
+        PendingReportPayload::V2(r) => {
+            for node in r.inventory.nodes() {
+                node_id_set.insert(node.node_id);
+            }
+            for node in &r.nodes {
+                node_id_set.insert(node.node_id);
+            }
+            for s in &r.block_summaries {
+                node_id_set.insert(s.node_id);
+            }
+            for g in &r.history_gaps {
+                node_id_set.insert(g.node_id);
+            }
+        }
+    }
+    let node_ids: Vec<String> = node_id_set.into_iter().map(|id| id.to_string()).collect();
     let _node_fences = fences.nodes.hold_all(node_ids).await;
 
     if state.db().backend() == crate::database::StorageBackend::Sqlite {
@@ -390,25 +411,36 @@ pub(super) async fn execute_report_in_tx<I: ReportInventory>(
     );
     let capabilities =
         serde_json::to_string(&parsed.agent_capabilities).expect("capabilities serialize");
-    let mut ownership_contradiction =
-        match admission.apply(tx, &auth.agent_id, parsed, &now_text).await {
-            Ok(InventoryApplied::Applied {
-                ownership_contradiction,
-            }) => ownership_contradiction,
-            Ok(InventoryApplied::OwnerChanged) => {
-                return ReportTxOutcome::RollbackAndRespond(error(
-                    &request_id.0,
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "unavailable",
-                    "Node ownership changed while the report was admitted; retry the report",
-                ));
-            }
-            Err(failure) => {
-                return ReportTxOutcome::RollbackAndRespond(
-                    failure.into_response(state, &request_id.0),
-                );
-            }
-        };
+    let mut admission_cache_update = PendingIngestionCacheUpdate::default();
+    let (mut ownership_contradiction, owned_report_node_ids) = match admission
+        .apply(
+            tx,
+            &auth.agent_id,
+            parsed,
+            &now_text,
+            state.ingestion_cache(),
+            &mut admission_cache_update,
+        )
+        .await
+    {
+        Ok(InventoryApplied::Applied {
+            ownership_contradiction,
+            owned_report_node_ids,
+        }) => (ownership_contradiction, owned_report_node_ids),
+        Ok(InventoryApplied::OwnerChanged) => {
+            return ReportTxOutcome::RollbackAndRespond(error(
+                &request_id.0,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+                "Node ownership changed while the report was admitted; retry the report",
+            ));
+        }
+        Err(failure) => {
+            return ReportTxOutcome::RollbackAndRespond(
+                failure.into_response(state, &request_id.0),
+            );
+        }
+    };
     let Admission {
         agent,
         declared_revision,
@@ -442,6 +474,17 @@ pub(super) async fn execute_report_in_tx<I: ReportInventory>(
         }
     };
     let mut cache_update = projection.cache_update;
+    cache_update.relations = admission_cache_update.relations;
+    cache_update.evict_relations = admission_cache_update.evict_relations;
+    let mut cached_block_states = std::collections::HashMap::new();
+    for s in &parsed.block_summaries {
+        let nid = s.node_id.to_string();
+        if !cached_block_states.contains_key(&nid)
+            && let Some(hit) = state.ingestion_cache().get_block_state(&nid)
+        {
+            cached_block_states.insert(nid, hit);
+        }
+    }
     let block_admission = match admit_with_preload(
         tx,
         parsed,
@@ -449,6 +492,7 @@ pub(super) async fn execute_report_in_tx<I: ReportInventory>(
         &now_text,
         &registered_networks,
         &projection.preloaded_hwms,
+        &cached_block_states,
         |at| stamp.history_at(at),
     )
     .await
@@ -463,6 +507,8 @@ pub(super) async fn execute_report_in_tx<I: ReportInventory>(
             ));
         }
     };
+    cache_update.block_states = block_admission.block_state_updates;
+    cache_update.evict_block_states = block_admission.evict_block_states;
     if let Some((settlement, elapsed)) = block_admission.settlement {
         observe_gap_settlement(&state.metrics(), "report", settlement, elapsed);
     }
@@ -485,18 +531,24 @@ pub(super) async fn execute_report_in_tx<I: ReportInventory>(
         .filter(|node| node_admission.admits(node.node_id))
         .map(|node| node.network_key.to_string())
         .collect::<Vec<_>>();
-    let network_reference_heads =
-        match update_network_references(tx, &network_keys, &now_text).await {
-            Ok(heads) => heads,
-            Err(failure) => {
-                return ReportTxOutcome::RollbackAndRespond(storage_failure(
-                    state,
-                    &request_id.0,
-                    "update network references",
-                    &failure,
-                ));
-            }
-        };
+    let network_reference_heads = match update_network_references(
+        tx,
+        &network_keys,
+        &now_text,
+        &projection.node_currency_evidence,
+    )
+    .await
+    {
+        Ok(heads) => heads,
+        Err(failure) => {
+            return ReportTxOutcome::RollbackAndRespond(storage_failure(
+                state,
+                &request_id.0,
+                "update network references",
+                &failure,
+            ));
+        }
+    };
     let nodes: Vec<NodeReceipt> = parsed
         .inventory
         .nodes()
@@ -834,28 +886,7 @@ pub(super) async fn execute_report_in_tx<I: ReportInventory>(
             ));
         }
     }
-    let owned: Vec<String> =
-        match sqlx::query_scalar("SELECT node_id FROM nodes WHERE agent_id = $1")
-            .bind(&auth.agent_id)
-            .fetch_all(&mut **tx)
-            .await
-        {
-            Ok(owned) => owned,
-            Err(failure) => {
-                return ReportTxOutcome::RollbackAndRespond(storage_failure(
-                    state,
-                    &request_id.0,
-                    "load owned nodes",
-                    &failure,
-                ));
-            }
-        };
-    let node_ids: Vec<String> = parsed
-        .nodes
-        .iter()
-        .map(|node| node.node_id.to_string())
-        .filter(|node_id| owned.contains(node_id))
-        .collect();
+    let node_ids: Vec<String> = owned_report_node_ids;
     let mut preload_node_networks = std::collections::HashMap::new();
     for node in parsed.inventory.nodes() {
         if node_admission.admits(node.node_id) {
@@ -885,7 +916,13 @@ pub(super) async fn execute_report_in_tx<I: ReportInventory>(
             cached_alert_states.insert(nid.clone(), hit);
         }
     }
+    let agent_last_received_at_preload = agent
+        .last_received_at
+        .as_deref()
+        .is_none_or(|prev| prev <= now_text.as_str())
+        .then(|| now_text.clone());
     let eval_preload = crate::alerts::ReportEvalPreload {
+        agent_last_received_at: agent_last_received_at_preload,
         host_disk: projection.host_disk,
         host_memory: projection.host_memory,
         node_networks: preload_node_networks,
@@ -893,6 +930,10 @@ pub(super) async fn execute_report_in_tx<I: ReportInventory>(
         network_reference_heads,
         block_states: projection.block_states,
         chain_obs: projection.chain_obs,
+        components: projection.node_components,
+        node_max_value_received_at: projection.node_max_value_received_at,
+        currency: projection.node_currency_evidence,
+        preloaded_component_nodes: projection.preloaded_component_nodes,
         cached_states: cached_alert_states,
     };
     let (alert_changes, updated_alert_states) = match crate::alerts::evaluate_report_with_preload(
@@ -2926,6 +2967,112 @@ mod tests {
                 .ingestion_cache()
                 .get_alert_states(V2_NODE_A)
                 .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn phase6_block_and_relation_caches_invalidate_on_rollback_and_compaction() {
+        let (_dir, state, agent_id) = state_with_agent().await;
+        let make_block_report = |report_id: &str, sequence: u64, height: u64, offset_secs: i64| {
+            let mut val: serde_json::Value = serde_json::from_slice(&v2_report_body(
+                report_id,
+                sequence,
+                1,
+                V2_BOOT_ID,
+                &["ws://127.0.0.1:6790"],
+            ))
+            .unwrap();
+            let now = crate::auth::now_utc() + time::Duration::seconds(offset_secs);
+            restamp_fixture(&mut val, now);
+            val["agent_id"] = serde_json::json!(agent_id);
+            val["block_summaries"] = serde_json::json!([{
+                "node_id": V2_NODE_A,
+                "network_identity": {
+                    "genesis_hash": "0x0000000000000000000000000000000000000000000000000000000000000001",
+                    "chain_id": 210425,
+                    "p2p_network_id": 210425,
+                    "address_hrp": "lat"
+                },
+                "block_number": height,
+                "block_hash": format!("0x{height:064x}"),
+                "parent_hash": format!("0x{:064x}", height - 1),
+                "block_timestamp_ms": (now.unix_timestamp() * 1000),
+                "observed_at": crate::auth::format_rfc3339(now),
+                "transaction_count": 3,
+                "block_interval_ms": 1000,
+                "source": "subscription",
+                "attribution": {
+                    "coinbase": "0x1111111111111111111111111111111111111111",
+                    "seal_signer_match": "other",
+                    "protocol_proposer": { "kind": "unknown" },
+                    "attribution_reason": "test"
+                }
+            }]);
+            serde_json::to_vec(&val).unwrap()
+        };
+
+        // 1. Two sequential accepted block reports populate relation & block caches.
+        let r1 = submit_v2(
+            &state,
+            &agent_id,
+            make_block_report("0195f2a1-7000-4000-8000-000000000001", 1, 100, -10),
+        )
+        .await;
+        assert_eq!(r1.disposition, ReceiptDisposition::Accepted);
+        let r2 = submit_v2(
+            &state,
+            &agent_id,
+            make_block_report("0195f2a1-7000-4000-8000-000000000002", 2, 101, -5),
+        )
+        .await;
+        assert_eq!(r2.disposition, ReceiptDisposition::Accepted);
+        assert_eq!(
+            state.ingestion_cache().get_relation(V2_NODE_A),
+            Some((agent_id.clone(), "platon-mainnet".to_owned()))
+        );
+        let block_before = state.ingestion_cache().get_block_state(V2_NODE_A).unwrap();
+        assert_eq!(block_before.has_open_gaps, Some(false));
+        assert_eq!(
+            block_before.last_accepted_block.as_ref().map(|b| b.0),
+            Some(101)
+        );
+        assert_eq!(
+            block_before.latest_covered.map(|(_, f, l)| (f, l)),
+            Some((100, 101))
+        );
+
+        // 2. Conflicting/rolled-back report must not mutate cached block state.
+        let (status, _) = submit_v2_raw(
+            &state,
+            &agent_id,
+            make_block_report("0195f2a1-7000-4000-8000-000000000003", 2, 102, -2),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let block_after = state.ingestion_cache().get_block_state(V2_NODE_A).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&block_before, &block_after));
+
+        // 3. clear_block_states clears block cache while keeping relations intact.
+        state.ingestion_cache().clear_block_states();
+        assert!(state.ingestion_cache().get_block_state(V2_NODE_A).is_none());
+        assert!(state.ingestion_cache().get_relation(V2_NODE_A).is_some());
+
+        // 4. Subsequent contiguous report succeeds and repopulates block cache.
+        let r3 = submit_v2(
+            &state,
+            &agent_id,
+            make_block_report("0195f2a1-7000-4000-8000-000000000004", 3, 102, 0),
+        )
+        .await;
+        assert_eq!(r3.disposition, ReceiptDisposition::Accepted);
+        let block_reloaded = state.ingestion_cache().get_block_state(V2_NODE_A).unwrap();
+        assert_eq!(
+            block_reloaded.last_accepted_block.as_ref().map(|b| b.0),
+            Some(102)
+        );
+        assert_eq!(
+            block_reloaded.latest_covered.map(|(_, f, l)| (f, l)),
+            Some((100, 102))
         );
     }
 }

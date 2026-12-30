@@ -14,6 +14,7 @@ pub(super) async fn update_network_references(
     tx: &mut Transaction<'_, Any>,
     network_keys: &[String],
     now: &str,
+    preloaded_currency: &std::collections::HashMap<String, crate::node_currency::CurrencyEvidence>,
 ) -> Result<std::collections::HashMap<String, Option<i64>>, sqlx::Error> {
     let mut locked_keys = network_keys.iter().collect::<Vec<_>>();
     locked_keys.sort();
@@ -43,11 +44,16 @@ pub(super) async fn update_network_references(
         .bind(*network_key)
         .fetch_all(&mut **tx)
         .await?;
-        let node_ids = heads
+        let missing_node_ids = heads
             .iter()
             .map(|(node_id, _, _)| node_id.as_str())
+            .filter(|node_id| !preloaded_currency.contains_key(*node_id))
             .collect::<Vec<_>>();
-        let evidence = crate::node_currency::load(tx, &node_ids).await?;
+        let loaded_evidence = if missing_node_ids.is_empty() {
+            std::collections::HashMap::new()
+        } else {
+            crate::node_currency::load(tx, &missing_node_ids).await?
+        };
         // A source must be a Node whose Node Currency is Current, the same
         // judgement the Public projection makes; an unparseable receipt
         // instant leaves no source at all.
@@ -55,7 +61,9 @@ pub(super) async fn update_network_references(
             .iter()
             .filter_map(|(node_id, head, resync_state)| {
                 let now = now_instant?;
-                let evidence = evidence.get(node_id)?;
+                let evidence = preloaded_currency
+                    .get(node_id)
+                    .or_else(|| loaded_evidence.get(node_id))?;
                 if evidence.currency(now) != crate::node_currency::NodeCurrency::Current {
                     return None;
                 }
@@ -879,10 +887,12 @@ mod tests {
         }
 
         let mut tx = crate::database::begin(state.db().pool()).await.unwrap();
+        let empty_currency = std::collections::HashMap::new();
         super::update_network_references(
             &mut tx,
             &["net-a".to_owned(), "net-a".to_owned(), "net-a".to_owned()],
             now,
+            &empty_currency,
         )
         .await
         .unwrap();

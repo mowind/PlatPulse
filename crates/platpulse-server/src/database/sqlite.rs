@@ -319,7 +319,7 @@ async fn configure_session(
             "PRAGMA synchronous = FULL",
             "PRAGMA cache_size = -65536",
             "PRAGMA temp_store = MEMORY",
-            "PRAGMA wal_autocheckpoint = 4000",
+            "PRAGMA wal_autocheckpoint = 8000",
         ]
         .map(str::to_owned),
     );

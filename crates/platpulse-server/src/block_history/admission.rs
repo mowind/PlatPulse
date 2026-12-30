@@ -19,9 +19,9 @@ use super::identity::{
     prune_expired_block_identity_batch, trim_block_identity_window,
 };
 use super::{
-    GapSettlement, TouchedRange, backfill_admitted, close_coverage_height, mark_covered_range,
-    mark_covered_ranges_batch, open_gaps_overlapping, open_gaps_overlapping_batch,
-    open_uncovered_gap, settle_touched_history_gaps,
+    CachedNodeBlockState, GapSettlement, TouchedRange, backfill_admitted, close_coverage_height,
+    mark_covered_range, mark_covered_ranges_batch_with_cache, open_gaps_for_nodes_batch,
+    open_gaps_overlapping, open_uncovered_gap, settle_touched_history_gaps,
 };
 
 /// Why the Server refused a sample, or every sample of a Node, outright.
@@ -184,6 +184,8 @@ pub(crate) struct BlockAdmission {
     /// The History Gap settlement pass and how long it took, or `None` when
     /// the Report touched no gap.
     pub(crate) settlement: Option<(GapSettlement, std::time::Duration)>,
+    pub(crate) block_state_updates: Vec<(String, CachedNodeBlockState)>,
+    pub(crate) evict_block_states: Vec<String>,
     #[cfg(test)]
     pub(crate) identity_window_deletes: usize,
 }
@@ -326,6 +328,7 @@ pub(crate) async fn admit<I: ReportInventory>(
 ) -> Result<BlockAdmission, sqlx::Error> {
     let empty_nets = HashMap::new();
     let empty_hwms = HashMap::new();
+    let empty_blocks = HashMap::new();
     admit_with_preload(
         tx,
         report,
@@ -333,11 +336,13 @@ pub(crate) async fn admit<I: ReportInventory>(
         received_at,
         &empty_nets,
         &empty_hwms,
+        &empty_blocks,
         history_at,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn admit_with_preload<I: ReportInventory>(
     tx: &mut Transaction<'_, Any>,
     report: &AgentReport<I>,
@@ -345,6 +350,7 @@ pub(crate) async fn admit_with_preload<I: ReportInventory>(
     received_at: &str,
     preloaded_identities: &HashMap<String, RegisteredNetworkIdentity>,
     preloaded_hwms: &HashMap<String, Option<i64>>,
+    cached_block_states: &HashMap<String, std::sync::Arc<CachedNodeBlockState>>,
     history_at: impl Fn(Rfc3339) -> Rfc3339,
 ) -> Result<BlockAdmission, sqlx::Error> {
     let mut histories: HashMap<NodeId, NodeHistory> = HashMap::new();
@@ -802,15 +808,30 @@ pub(crate) async fn admit_with_preload<I: ReportInventory>(
             ));
         }
     }
-    if !pending_coverage.is_empty()
-        && let (Some(min_h), Some(max_h)) = (global_min_h, global_max_h)
-    {
+    let strictly_above_hwm_fast_path =
+        !has_backfill && strictly_increasing_per_node && !report.block_summaries.is_empty();
+    let mut updated_has_open_gaps: HashMap<String, bool> = HashMap::new();
+    let mut updated_covered: HashMap<String, (i64, u64, u64)> = HashMap::new();
+    if !pending_coverage.is_empty() {
         pending_coverage.sort_by(|a, b| a.0.cmp(&b.0));
-        let cov_nids: Vec<&str> = pending_coverage
+        let gap_query_nids: Vec<&str> = pending_coverage
             .iter()
+            .filter(|(nid, _)| {
+                !(strictly_above_hwm_fast_path
+                    && report.history_gaps.is_empty()
+                    && cached_block_states.get(nid).and_then(|c| c.has_open_gaps) == Some(false))
+            })
             .map(|(nid, _)| nid.as_str())
             .collect();
-        let open_gaps_map = open_gaps_overlapping_batch(tx, &cov_nids, min_h, max_h).await?;
+        let open_gaps_map = if gap_query_nids.is_empty() {
+            HashMap::new()
+        } else {
+            let loaded = open_gaps_for_nodes_batch(tx, &gap_query_nids).await?;
+            for &nid in &gap_query_nids {
+                updated_has_open_gaps.insert(nid.to_owned(), loaded.contains_key(nid));
+            }
+            loaded
+        };
         let mut ranges_to_mark: Vec<(&str, u64, u64)> = Vec::new();
         for (node_id_str, heights) in &pending_coverage {
             if let Some(open_gaps) = open_gaps_map.get(node_id_str.as_str()) {
@@ -854,7 +875,13 @@ pub(crate) async fn admit_with_preload<I: ReportInventory>(
             }
             ranges_to_mark.push((node_id_str.as_str(), run_start, run_end));
         }
-        mark_covered_ranges_batch(tx, &ranges_to_mark, received_at).await?;
+        let cached_cov_map: HashMap<&str, (i64, u64, u64)> = cached_block_states
+            .iter()
+            .filter_map(|(nid, st)| st.latest_covered.map(|cov| (nid.as_str(), cov)))
+            .collect();
+        updated_covered =
+            mark_covered_ranges_batch_with_cache(tx, &ranges_to_mark, &cached_cov_map, received_at)
+                .await?;
     }
     head_rows.sort_by(|a, b| a.0.cmp(&b.0));
     for chunk in head_rows.chunks(100) {
@@ -899,8 +926,28 @@ pub(crate) async fn admit_with_preload<I: ReportInventory>(
         }
         query.execute(&mut **tx).await?;
     }
-    crate::block_aggregates::record_accepted_blocks_batch(tx, &admitted_blocks, received_at)
-        .await?;
+    let cached_last_accepted: HashMap<String, (i64, i64, String)> = cached_block_states
+        .iter()
+        .filter_map(|(nid, st)| {
+            st.last_accepted_block
+                .as_ref()
+                .map(|b| (nid.clone(), b.clone()))
+        })
+        .collect();
+    let cached_agg_buckets: HashMap<String, crate::block_aggregates::BlockAggBucketMap> =
+        cached_block_states
+            .iter()
+            .map(|(nid, st)| (nid.clone(), st.latest_agg_buckets.clone()))
+            .collect();
+    let agg_cache_out = crate::block_aggregates::record_accepted_blocks_batch_with_cache(
+        tx,
+        &admitted_blocks,
+        received_at,
+        strictly_above_hwm_fast_path,
+        &cached_last_accepted,
+        &cached_agg_buckets,
+    )
+    .await?;
 
     let mut nodes_to_trim: Vec<String> = histories
         .iter()
@@ -996,11 +1043,77 @@ pub(crate) async fn admit_with_preload<I: ReportInventory>(
         Some((settlement, started.elapsed()))
     };
 
+    let mut gap_opened_nodes: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for gap in &report.history_gaps {
+        if gap.kind == GapKind::UnrecoverableBackfill && nodes.refusal(gap.node_id).is_none() {
+            gap_opened_nodes.insert(gap.node_id.to_string());
+        }
+    }
+    let mut touched_cache_nodes: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
+    touched_cache_nodes.extend(updated_has_open_gaps.keys().cloned());
+    touched_cache_nodes.extend(updated_covered.keys().cloned());
+    touched_cache_nodes.extend(agg_cache_out.last_accepted.keys().cloned());
+    touched_cache_nodes.extend(agg_cache_out.updated_buckets.keys().cloned());
+    let mut block_state_updates: Vec<(String, CachedNodeBlockState)> = Vec::new();
+    let mut evict_block_states: Vec<String> = Vec::new();
+    for nid in &gap_opened_nodes {
+        evict_block_states.push(nid.clone());
+    }
+    for nid in touched_cache_nodes {
+        if gap_opened_nodes.contains(&nid) {
+            continue;
+        }
+        let mut next = cached_block_states
+            .get(&nid)
+            .map(|arc| (**arc).clone())
+            .unwrap_or_default();
+        if let Some(&has_gaps) = updated_has_open_gaps.get(&nid) {
+            next.has_open_gaps = Some(has_gaps);
+        }
+        if let Some(&cov) = updated_covered.get(&nid) {
+            next.latest_covered = Some(cov);
+        }
+        if let Some(last) = agg_cache_out.last_accepted.get(&nid) {
+            if next
+                .last_accepted_block
+                .as_ref()
+                .is_none_or(|prev| last.0 > prev.0)
+            {
+                next.last_accepted_block = Some(last.clone());
+            }
+        }
+        if let Some(buckets) = agg_cache_out.updated_buckets.get(&nid) {
+            for (k, v) in buckets {
+                next.latest_agg_buckets.insert(k.clone(), v.clone());
+            }
+            // Keep at most the 2 newest buckets per grain (4 entries total).
+            if next.latest_agg_buckets.len() > 4 {
+                let mut by_grain: HashMap<
+                    i64,
+                    Vec<(String, crate::block_aggregates::BlockAggBucketSummary)>,
+                > = HashMap::new();
+                for ((grain, start), val) in next.latest_agg_buckets.drain() {
+                    by_grain.entry(grain).or_default().push((start, val));
+                }
+                for (grain, mut list) in by_grain {
+                    list.sort_by(|a, b| b.0.cmp(&a.0));
+                    for (start, val) in list.into_iter().take(2) {
+                        next.latest_agg_buckets.insert((grain, start), val);
+                    }
+                }
+            }
+        }
+        block_state_updates.push((nid, next));
+    }
+
     Ok(BlockAdmission {
         samples,
         gaps,
         identity_contradicted,
         settlement,
+        block_state_updates,
+        evict_block_states,
         #[cfg(test)]
         identity_window_deletes,
     })

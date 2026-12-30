@@ -179,7 +179,7 @@ struct CurrentPeerRow {
 /// snapshot that repeats them writes nothing.
 #[derive(Debug, Clone, Default)]
 pub(super) struct StoredPeerState {
-    peers: BTreeMap<String, CurrentPeerRow>,
+    peers: BTreeMap<String, Arc<CurrentPeerRow>>,
     capabilities: Arc<BTreeMap<String, BTreeSet<String>>>,
 }
 
@@ -245,7 +245,7 @@ pub(super) async fn load_stored_peers_batch(
         {
             stored_by_node.entry(node_id).or_default().peers.insert(
                 peer_id.clone(),
-                CurrentPeerRow {
+                Arc::new(CurrentPeerRow {
                     peer_id,
                     remote_ip,
                     direction: if direction == "inbound" {
@@ -261,7 +261,7 @@ pub(super) async fn load_stored_peers_batch(
                     cbft_highest_qc_block,
                     cbft_locked_block,
                     cbft_commit_block,
-                },
+                }),
             );
         }
         let cap_sql = crate::database::bind_placeholders_owned(
@@ -288,7 +288,7 @@ pub(super) async fn load_stored_peers_batch(
 /// `current_node_peer_capabilities`.
 #[derive(Default)]
 pub(super) struct PeerWriteBatch {
-    rewritten: Vec<(String, CurrentPeerRow)>,
+    rewritten: Vec<(String, Arc<CurrentPeerRow>)>,
     arrived_capabilities: Vec<(String, String, String)>,
 }
 
@@ -302,7 +302,7 @@ impl PeerWriteBatch {
         for (idx, (node_id, peer)) in self.rewritten.iter().enumerate() {
             dedup.insert((node_id.as_str(), peer.peer_id.as_str()), idx);
         }
-        let ordered: Vec<&(String, CurrentPeerRow)> = dedup
+        let ordered: Vec<&(String, Arc<CurrentPeerRow>)> = dedup
             .into_values()
             .map(|idx| &self.rewritten[idx])
             .collect();
@@ -373,13 +373,14 @@ pub(super) async fn diff_current_peers_into(
     // capability BTreeSet allocation when capabilities match stored state.
     let mut cap_redact_cache: HashMap<&str, String> = HashMap::new();
     let mut client_name_cache: HashMap<&str, Option<Arc<str>>> = HashMap::new();
-    let mut next_peers: BTreeMap<String, CurrentPeerRow> = BTreeMap::new();
+    let mut next_peers: BTreeMap<String, Arc<CurrentPeerRow>> = BTreeMap::new();
     let mut caps_changed = false;
     let mut arrived_caps_for_cache: Vec<(String, String)> = Vec::new();
     let mut departed_capabilities: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
     for (peer, safe_peer_id) in snapshot.peers.iter().zip(redacted_ids.iter()) {
         let peer_id_ref = safe_peer_id.as_ref();
+        let existing_row = stored.peers.get(peer_id_ref);
         let client_name = match peer.client_name.as_deref() {
             Some(raw) => client_name_cache
                 .entry(raw)
@@ -387,10 +388,12 @@ pub(super) async fn diff_current_peers_into(
                 .clone(),
             None => None,
         };
-        let remote_ip = peer
-            .remote_ip
-            .as_deref()
-            .and_then(crate::geo::GeoLoader::canonical_public_ip);
+        let remote_ip = match (existing_row, peer.remote_ip.as_deref()) {
+            (Some(prev), Some(raw)) if prev.remote_ip.as_deref() == Some(raw) => {
+                prev.remote_ip.clone()
+            }
+            (_, raw) => raw.and_then(crate::geo::GeoLoader::canonical_public_ip),
+        };
         let row = CurrentPeerRow {
             peer_id: peer_id_ref.to_owned(),
             remote_ip,
@@ -407,9 +410,15 @@ pub(super) async fn diff_current_peers_into(
             cbft_locked_block: peer.cbft_locked_block.map(|value| value as i64),
             cbft_commit_block: peer.cbft_commit_block.map(|value| value as i64),
         };
-        if stored.peers.get(peer_id_ref) != Some(&row) {
-            batch.rewritten.push((node_id.to_owned(), row.clone()));
-        }
+        let row_arc = if let Some(prev) = existing_row
+            && prev.as_ref() == &row
+        {
+            Arc::clone(prev)
+        } else {
+            let arc = Arc::new(row);
+            batch.rewritten.push((node_id.to_owned(), Arc::clone(&arc)));
+            arc
+        };
 
         // Check capabilities directly against stored state without allocating
         // a BTreeSet in the steady-state unchanged case.
@@ -475,7 +484,7 @@ pub(super) async fn diff_current_peers_into(
                 }
             }
         }
-        next_peers.insert(peer_id_ref.to_owned(), row);
+        next_peers.insert(peer_id_ref.to_owned(), row_arc);
     }
 
     let departed: Vec<&str> = stored

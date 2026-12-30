@@ -32,7 +32,7 @@ use super::{
     storage_failure,
 };
 
-const MAX_GROUP_SIZE: usize = 16;
+const MAX_GROUP_SIZE: usize = 32;
 
 /// Realtime invalidations accumulated by one committed Report.
 #[derive(Debug, Default)]
@@ -259,19 +259,12 @@ impl SqliteGroupCommit {
         let mut events_to_publish: Vec<PostCommitEvents> = Vec::with_capacity(batch.len());
         let mut cache_updates: Vec<PendingIngestionCacheUpdate> = Vec::with_capacity(batch.len());
         let mut any_writes = false;
-        let mut iter = batch.into_iter().enumerate();
+        let mut iter = batch.into_iter();
         let mut aborted = None;
 
-        for (idx, item) in iter.by_ref() {
-            let sp_name = if use_savepoints {
-                Some(format!("sp_report_{idx}"))
-            } else {
-                None
-            };
-            if let Some(sp) = &sp_name
-                && let Err(failure) = sqlx::query(&format!("SAVEPOINT {sp}"))
-                    .execute(&mut *tx)
-                    .await
+        for item in iter.by_ref() {
+            if use_savepoints
+                && let Err(failure) = sqlx::query("SAVEPOINT sp_report").execute(&mut *tx).await
             {
                 let resp = storage_failure(
                     state,
@@ -317,8 +310,8 @@ impl SqliteGroupCommit {
                     events,
                     cache_update,
                 } => {
-                    if let Some(sp) = &sp_name
-                        && let Err(failure) = sqlx::query(&format!("RELEASE SAVEPOINT {sp}"))
+                    if use_savepoints
+                        && let Err(failure) = sqlx::query("RELEASE SAVEPOINT sp_report")
                             .execute(&mut *tx)
                             .await
                     {
@@ -340,8 +333,8 @@ impl SqliteGroupCommit {
                     pending_replies.push((item.reply_tx, item.input.request_id, response));
                 }
                 ReportTxOutcome::RollbackAndRespond(response) => {
-                    if let Some(sp) = &sp_name {
-                        if let Err(failure) = rollback_release_savepoint(&mut tx, sp).await {
+                    if use_savepoints {
+                        if let Err(failure) = rollback_release_savepoint(&mut tx).await {
                             let resp = storage_failure(
                                 state,
                                 &item.input.request_id.0,
@@ -360,8 +353,8 @@ impl SqliteGroupCommit {
                     }
                 }
                 ReportTxOutcome::SequenceTaken { response, agent_id } => {
-                    if let Some(sp) = &sp_name {
-                        if let Err(failure) = rollback_release_savepoint(&mut tx, sp).await {
+                    if use_savepoints {
+                        if let Err(failure) = rollback_release_savepoint(&mut tx).await {
                             let resp = storage_failure(
                                 state,
                                 &item.input.request_id.0,
@@ -437,7 +430,7 @@ impl SqliteGroupCommit {
                     &failure,
                 ));
             }
-            for (_, item) in iter {
+            for item in iter {
                 let _ = item.reply_tx.send(storage_failure(
                     state,
                     &item.input.request_id.0,
@@ -480,14 +473,11 @@ impl SqliteGroupCommit {
     }
 }
 
-async fn rollback_release_savepoint(
-    tx: &mut Transaction<'_, Any>,
-    sp: &str,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(&format!("ROLLBACK TO SAVEPOINT {sp}"))
+async fn rollback_release_savepoint(tx: &mut Transaction<'_, Any>) -> Result<(), sqlx::Error> {
+    sqlx::query("ROLLBACK TO SAVEPOINT sp_report")
         .execute(&mut **tx)
         .await?;
-    sqlx::query(&format!("RELEASE SAVEPOINT {sp}"))
+    sqlx::query("RELEASE SAVEPOINT sp_report")
         .execute(&mut **tx)
         .await?;
     Ok(())

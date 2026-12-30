@@ -31,10 +31,24 @@ fn status_name(status: ComponentStatus) -> &'static str {
 /// Most legacy keys predate the wire enum's snake_case names. Network identity
 /// is read by the Admin projection under its stable network_identity key, so
 /// ingestion must use that same key rather than the Rust debug spelling.
-pub(crate) fn component_storage_key(key: ComponentKey) -> String {
+pub(crate) const fn component_storage_key(key: ComponentKey) -> &'static str {
     match key {
-        ComponentKey::NetworkIdentity => "network_identity".to_owned(),
-        key => format!("{key:?}").to_lowercase(),
+        ComponentKey::CpuPercent => "cpupercent",
+        ComponentKey::Memory => "memory",
+        ComponentKey::Load => "load",
+        ComponentKey::Disk => "disk",
+        ComponentKey::NetworkThroughput => "networkthroughput",
+        ComponentKey::ClockSkew => "clockskew",
+        ComponentKey::Spool => "spool",
+        ComponentKey::Process => "process",
+        ComponentKey::DataDirectorySizeBytes => "datadirectorysizebytes",
+        ComponentKey::DataDirectoryCapacityBytes => "datadirectorycapacitybytes",
+        ComponentKey::Rpc => "rpc",
+        ComponentKey::Sync => "sync",
+        ComponentKey::Consensus => "consensus",
+        ComponentKey::NetworkIdentity => "network_identity",
+        ComponentKey::StaticMetadata => "staticmetadata",
+        ComponentKey::Peers => "peers",
     }
 }
 
@@ -43,7 +57,7 @@ struct ComponentStatusRow<'a> {
     scope: &'static str,
     scope_key: String,
     node_id: Option<String>,
-    component_key: String,
+    component_key: &'static str,
     state: &'static str,
     attempted_at: Option<String>,
     observed_at: Option<String>,
@@ -109,7 +123,7 @@ impl<'a> ComponentStatusBatch<'a> {
         });
     }
 
-    async fn flush(self, tx: &mut Transaction<'_, Any>) -> Result<(), sqlx::Error> {
+    async fn flush(&self, tx: &mut Transaction<'_, Any>) -> Result<(), sqlx::Error> {
         if self.rows.is_empty() {
             return Ok(());
         }
@@ -121,7 +135,7 @@ impl<'a> ComponentStatusBatch<'a> {
                     row.agent_id,
                     row.scope,
                     row.scope_key.as_str(),
-                    row.component_key.as_str(),
+                    row.component_key,
                 ),
                 idx,
             );
@@ -143,7 +157,7 @@ impl<'a> ComponentStatusBatch<'a> {
                     .bind(row.scope)
                     .bind(&row.scope_key)
                     .bind(row.node_id.as_deref())
-                    .bind(&row.component_key)
+                    .bind(row.component_key)
                     .bind(row.state)
                     .bind(row.attempted_at.as_deref())
                     .bind(row.observed_at.as_deref())
@@ -276,6 +290,12 @@ pub(super) struct ProjectionOutput {
     pub(super) chain_obs: std::collections::HashMap<String, crate::alerts::ChainObsRow>,
     pub(super) host_disk: Option<(Option<f64>, Option<String>)>,
     pub(super) host_memory: Option<(Option<i64>, Option<i64>, Option<String>)>,
+    pub(super) node_components:
+        std::collections::HashMap<(String, String), crate::alerts::ComponentRow>,
+    pub(super) node_max_value_received_at: std::collections::HashMap<String, String>,
+    pub(super) node_currency_evidence:
+        std::collections::HashMap<String, crate::node_currency::CurrencyEvidence>,
+    pub(super) preloaded_component_nodes: std::collections::HashSet<String>,
 }
 
 pub(super) async fn save_current<I: ReportInventory>(
@@ -523,28 +543,82 @@ pub(super) async fn save_current<I: ReportInventory>(
         .map(|node| (node, node.node_id.to_string()))
         .collect();
     let node_id_strings: Vec<&str> = admitted_nodes.iter().map(|(_, s)| s.as_str()).collect();
+    #[derive(Clone)]
+    struct LoadedNodeComponent {
+        state: String,
+        error_code: Option<String>,
+        error_message: Option<String>,
+        value_revision: i64,
+        observation_at: Option<String>,
+        received_at: Option<String>,
+        value_received_at: Option<String>,
+    }
     let mut prior_node_components: std::collections::HashMap<
         (String, String),
         (Option<String>, Option<String>),
+    > = std::collections::HashMap::new();
+    let mut loaded_node_components: std::collections::HashMap<
+        (String, String),
+        LoadedNodeComponent,
     > = std::collections::HashMap::new();
     for chunk in node_id_strings.chunks(500) {
         let placeholders = crate::database::placeholder_list(chunk.len());
         let sql = crate::database::bind_placeholders_owned(
             tx,
             format!(
-                "SELECT scope_key, component_key, observed_at, value_received_at FROM component_status WHERE agent_id = ? AND scope = 'node' AND component_key IN ('peers', 'sync', 'consensus') AND scope_key IN ({placeholders})"
+                "SELECT scope_key, component_key, state, error_code, error_message, value_revision, observation_at, observed_at, received_at, value_received_at FROM component_status WHERE agent_id = ? AND scope = 'node' AND scope_key IN ({placeholders})"
             ),
         );
-        let mut query = sqlx::query_as::<_, (String, String, Option<String>, Option<String>)>(&sql)
-            .bind(&agent_id);
+        let mut query = sqlx::query_as::<
+            _,
+            (
+                String,
+                String,
+                String,
+                Option<String>,
+                Option<String>,
+                i64,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+            ),
+        >(&sql)
+        .bind(&agent_id);
         for nid in chunk {
             query = query.bind(*nid);
         }
-        for (scope_key, component_key, observed_at, value_received_at) in
-            query.fetch_all(&mut **tx).await?
+        for (
+            scope_key,
+            component_key,
+            state,
+            error_code,
+            error_message,
+            value_revision,
+            observation_at,
+            observed_at,
+            received_at,
+            value_received_at,
+        ) in query.fetch_all(&mut **tx).await?
         {
-            prior_node_components
-                .insert((scope_key, component_key), (observed_at, value_received_at));
+            if matches!(component_key.as_str(), "peers" | "sync" | "consensus") {
+                prior_node_components.insert(
+                    (scope_key.clone(), component_key.clone()),
+                    (observed_at, value_received_at.clone()),
+                );
+            }
+            loaded_node_components.insert(
+                (scope_key, component_key),
+                LoadedNodeComponent {
+                    state,
+                    error_code,
+                    error_message,
+                    value_revision,
+                    observation_at,
+                    received_at,
+                    value_received_at,
+                },
+            );
         }
     }
 
@@ -1277,6 +1351,82 @@ pub(super) async fn save_current<I: ReportInventory>(
     cache_update.state_history = state_cache_out.updated;
     cache_update.evict_state_history = state_cache_out.evicted;
     components.flush(tx).await?;
+    for row in components.rows {
+        if row.scope != "node" {
+            continue;
+        }
+        let key = (row.scope_key, row.component_key.to_owned());
+        loaded_node_components
+            .entry(key)
+            .and_modify(|existing| {
+                existing.state = row.state.to_owned();
+                existing.error_code = row.error_code.clone();
+                existing.error_message = row.error_message.clone();
+                if row.value_revision > 0 {
+                    existing.value_revision = row.value_revision;
+                }
+                existing.observation_at = Some(row.observation_at.clone());
+                existing.received_at = Some(row.received_at.to_owned());
+                if let Some(vr) = row.value_received_at {
+                    existing.value_received_at = Some(vr.to_owned());
+                }
+            })
+            .or_insert_with(|| LoadedNodeComponent {
+                state: row.state.to_owned(),
+                error_code: row.error_code,
+                error_message: row.error_message,
+                value_revision: row.value_revision,
+                observation_at: Some(row.observation_at),
+                received_at: Some(row.received_at.to_owned()),
+                value_received_at: row.value_received_at.map(str::to_owned),
+            });
+    }
+    let preloaded_component_nodes: std::collections::HashSet<String> =
+        admitted_nodes.iter().map(|(_, nid)| nid.clone()).collect();
+    let mut node_components: std::collections::HashMap<
+        (String, String),
+        crate::alerts::ComponentRow,
+    > = std::collections::HashMap::with_capacity(loaded_node_components.len());
+    let mut node_max_value_received_at: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    let mut node_currency_evidence: std::collections::HashMap<
+        String,
+        crate::node_currency::CurrencyEvidence,
+    > = preloaded_component_nodes
+        .iter()
+        .map(|nid| {
+            (
+                nid.clone(),
+                crate::node_currency::CurrencyEvidence::default(),
+            )
+        })
+        .collect();
+    for ((scope_key, component_key), row) in loaded_node_components {
+        if let Some(vr) = row.value_received_at {
+            node_max_value_received_at
+                .entry(scope_key.clone())
+                .and_modify(|cur| {
+                    if vr > *cur {
+                        cur.clone_from(&vr);
+                    }
+                })
+                .or_insert(vr);
+        }
+        if let Some(ev) = node_currency_evidence.get_mut(&scope_key) {
+            let instant = row.observation_at.as_deref().or(row.received_at.as_deref());
+            ev.record_component(&component_key, row.state.clone(), instant);
+        }
+        node_components.insert(
+            (scope_key, component_key),
+            crate::alerts::ComponentRow {
+                state: row.state,
+                error_code: row.error_code,
+                error_message: row.error_message,
+                value_revision: row.value_revision,
+                observation_at: row.observation_at,
+            },
+        );
+    }
     let mut cached_node_metrics = std::collections::HashMap::new();
     for &nid in &node_id_strings {
         if let Some(hit) = cache.get_node_metrics(nid) {
@@ -1301,6 +1451,10 @@ pub(super) async fn save_current<I: ReportInventory>(
         chain_obs: preloaded_chain_obs,
         host_disk: host_disk_preload,
         host_memory: host_memory_preload,
+        node_components,
+        node_max_value_received_at,
+        node_currency_evidence,
+        preloaded_component_nodes,
     })
 }
 
@@ -2572,5 +2726,34 @@ mod tests {
             method_stamps_after.iter().all(|s| s != sentinel),
             "changed methods must be rewritten with the new updated_at"
         );
+    }
+
+    #[test]
+    fn component_storage_key_matches_legacy_debug_lowercase() {
+        let all = [
+            ComponentKey::CpuPercent,
+            ComponentKey::Memory,
+            ComponentKey::Load,
+            ComponentKey::Disk,
+            ComponentKey::NetworkThroughput,
+            ComponentKey::ClockSkew,
+            ComponentKey::Spool,
+            ComponentKey::Process,
+            ComponentKey::DataDirectorySizeBytes,
+            ComponentKey::DataDirectoryCapacityBytes,
+            ComponentKey::Rpc,
+            ComponentKey::Sync,
+            ComponentKey::Consensus,
+            ComponentKey::NetworkIdentity,
+            ComponentKey::StaticMetadata,
+            ComponentKey::Peers,
+        ];
+        for key in all {
+            let expected = match key {
+                ComponentKey::NetworkIdentity => "network_identity".to_owned(),
+                other => format!("{other:?}").to_lowercase(),
+            };
+            assert_eq!(super::component_storage_key(key), expected);
+        }
     }
 }
