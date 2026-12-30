@@ -124,6 +124,281 @@ pub fn shutdown_gap(
     }
 }
 
+/// Outcome of one bounded graceful shutdown attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShutdownOutcome {
+    pub report_id: platpulse_core::identity::ReportId,
+    pub report_sequence: u64,
+    pub stored: bool,
+    pub receipt_applied: bool,
+    pub sender_deadline_exhausted: bool,
+    pub shutdown_state: &'static str,
+}
+
+fn shutdown_timestamp() -> Rfc3339 {
+    time::OffsetDateTime::now_utc()
+        .replace_nanosecond(0)
+        .expect("valid timestamp")
+        .format(&time::format_description::well_known::Rfc3339)
+        .expect("valid timestamp")
+        .parse()
+        .expect("valid timestamp")
+}
+
+/// One absolute shutdown deadline shared by worker joins, queue draining and
+/// the shutdown record.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ShutdownDeadline {
+    started_at: Rfc3339,
+    drain_until: Instant,
+    deadline_at: Rfc3339,
+}
+
+impl ShutdownDeadline {
+    pub(crate) fn start(drain_deadline: Duration) -> Self {
+        let started_at = shutdown_timestamp();
+        Self {
+            started_at,
+            drain_until: Instant::now() + drain_deadline,
+            deadline_at: started_at_plus(started_at, drain_deadline),
+        }
+    }
+
+    pub(crate) fn started_at(self) -> Rfc3339 {
+        self.started_at
+    }
+
+    pub(crate) fn drain_until(self) -> Instant {
+        self.drain_until
+    }
+
+    pub(crate) fn deadline_at(self) -> Rfc3339 {
+        self.deadline_at
+    }
+}
+
+struct TransportResolver<'a> {
+    transport: &'a WebSocketBlockTransport,
+    endpoint: &'a platpulse_core::network::RpcEndpoint,
+    identity: NetworkIdentity,
+}
+
+impl AsyncBlockResolver for TransportResolver<'_> {
+    fn resolve<'a>(
+        &'a self,
+        hash: &'a Hash32,
+    ) -> Pin<Box<dyn Future<Output = Result<ResolvedBlock, ResolveError>> + Send + 'a>> {
+        Box::pin(async move {
+            self.transport
+                .get_block_by_hash_async(self.endpoint, hash, &self.identity)
+                .await
+                .map_err(|_| ResolveError::Rpc)
+        })
+    }
+}
+
+/// Drain the live Node queues, persist every resolved sample and every
+/// unresolved range, then persist a canonical immutable Closing report.
+pub async fn graceful_shutdown(
+    config: &crate::config::AgentConfig,
+    sender_deadline: Duration,
+) -> Result<ShutdownOutcome, crate::collector::CollectionError> {
+    let _runtime_lock = crate::database::AgentRuntimeLock::acquire(&config.state_db)
+        .map_err(|error| crate::collector::CollectionError::RuntimeOwnership(error.to_string()))?;
+    let sender = crate::reporting::HttpReportTransport::from_config(config)?;
+    let deadline = ShutdownDeadline::start(sender_deadline);
+    graceful_shutdown_with_permit(
+        config,
+        &mut [],
+        deadline,
+        sender_deadline,
+        crate::database::AgentStoreWritePermit::new(),
+        &sender,
+    )
+    .await
+}
+
+pub(crate) async fn graceful_shutdown_with_permit(
+    config: &crate::config::AgentConfig,
+    subscriptions: &mut [HeadSubscription],
+    deadline: ShutdownDeadline,
+    sender_deadline: Duration,
+    write_permit: crate::database::AgentStoreWritePermit,
+    sender: &dyn crate::reporting::ReportTransport,
+) -> Result<ShutdownOutcome, crate::collector::CollectionError> {
+    let mut store = crate::database::AgentStore::open_with_write_permit(
+        crate::database::AgentDatabaseConfig::new(&config.state_db),
+        write_permit,
+    )
+    .await?;
+    let mut tx = store.write().await?;
+    let state = crate::boot::read(&mut tx)
+        .await?
+        .ok_or(crate::collector::CollectionError::NotEnrolled)?;
+    if state.phase == crate::boot::BootPhase::RecoveryDraining {
+        return Err(crate::collector::CollectionError::RecoveryRequired);
+    }
+    if state.boot_id.is_none() {
+        return Err(crate::collector::CollectionError::RecoveryRequired);
+    }
+    let started = deadline.started_at();
+    crate::shutdown_record::begin(&mut tx, started, deadline.deadline_at()).await?;
+    tx.commit().await?;
+
+    let inventory = config
+        .validated_inventory()
+        .map_err(|error| crate::collector::CollectionError::Identity(error.to_string()))?
+        .inventory;
+    let last_good = crate::collector::load_last_report(&mut store).await?;
+    let drain_until = deadline.drain_until();
+    let transport = WebSocketBlockTransport::default();
+    for subscription in subscriptions.iter_mut() {
+        let Some(node) = inventory
+            .nodes
+            .iter()
+            .find(|node| node.node_id == subscription.node_id())
+        else {
+            continue;
+        };
+        let Some(identity) = last_good
+            .as_ref()
+            .and_then(|report| {
+                report
+                    .nodes
+                    .iter()
+                    .find(|node| node.node_id == subscription.node_id())
+            })
+            .and_then(|node| node.chain.network_identity.latest.clone())
+        else {
+            continue;
+        };
+        let resolver = TransportResolver {
+            transport: &transport,
+            endpoint: &node.rpc_endpoint,
+            identity: identity.clone(),
+        };
+        let result =
+            drain_subscription(subscription, &resolver, identity, started, drain_until).await;
+        for summary in result.summaries {
+            crate::collector::persist_collected_block_summary(
+                &mut store,
+                &summary,
+                &started.to_string(),
+            )
+            .await?;
+        }
+        if let Some(range) = result.unresolved_range {
+            let gap = shutdown_gap(
+                subscription.node_id(),
+                range,
+                started,
+                if result.timed_out {
+                    "shutdown drain deadline exhausted"
+                } else {
+                    "shutdown resolver failed"
+                },
+            );
+            crate::block::persist_history_gap(&mut store, &gap).await?;
+            let mut tx = store.write().await?;
+            crate::shutdown_record::record_unresolved(&mut tx, range, &gap.reason).await?;
+            tx.commit().await?;
+        }
+    }
+
+    let send_deadline = started_at_plus(deadline.deadline_at(), sender_deadline);
+    let closing = crate::closing::store_restated_closing(
+        &mut store,
+        config,
+        &state,
+        crate::shutdown_record::ShutdownRecord::ClosingStored {
+            started_at: started,
+            deadline_at: send_deadline,
+        },
+    )
+    .await?;
+    let closing_report_id = closing.report_id.to_string();
+    let mut receipt_applied = false;
+    let mut exhausted = false;
+    let send_until = tokio::time::Instant::now() + sender_deadline;
+    loop {
+        if tokio::time::Instant::now() >= send_until {
+            exhausted = true;
+            break;
+        }
+        match crate::spool::send_oldest(
+            &mut store,
+            sender,
+            crate::spool::SendBudget::At(send_until),
+        )
+        .await
+        {
+            Ok(crate::spool::Sent::Applied(delivered)) => {
+                if delivered.report_id == closing_report_id {
+                    receipt_applied = true;
+                    break;
+                }
+            }
+            Ok(crate::spool::Sent::Quarantined { .. }) => {}
+            Ok(crate::spool::Sent::Empty) => break,
+            Err(crate::reporting::ReportStoreError::DeliveryDeadline) => {
+                exhausted = true;
+                break;
+            }
+            Err(error) => {
+                let at = shutdown_timestamp();
+                let mut tx = store.write().await?;
+                crate::shutdown_record::send_failed(&mut tx, &error.to_string(), &at.to_string())
+                    .await?;
+                tx.commit().await?;
+                store.close().await?;
+                return Ok(ShutdownOutcome {
+                    report_id: closing.report_id,
+                    report_sequence: closing.report_sequence,
+                    stored: true,
+                    receipt_applied,
+                    sender_deadline_exhausted: false,
+                    shutdown_state: ShutdownState::SendFailed.as_str(),
+                });
+            }
+        }
+    }
+    if exhausted && !receipt_applied {
+        let at = shutdown_timestamp();
+        let mut tx = store.write().await?;
+        crate::shutdown_record::forced_kill(&mut tx, &at.to_string()).await?;
+        tx.commit().await?;
+    }
+    store.close().await?;
+    Ok(ShutdownOutcome {
+        report_id: closing.report_id,
+        report_sequence: closing.report_sequence,
+        stored: true,
+        receipt_applied,
+        sender_deadline_exhausted: exhausted,
+        shutdown_state: if exhausted {
+            ShutdownState::ForcedKillRecovery
+        } else {
+            ShutdownState::FinalStored
+        }
+        .as_str(),
+    })
+}
+
+pub(crate) fn started_at_plus(started: Rfc3339, duration: Duration) -> Rfc3339 {
+    let parsed = time::OffsetDateTime::parse(
+        &started.to_string(),
+        &time::format_description::well_known::Rfc3339,
+    )
+    .expect("shutdown timestamp");
+    (parsed
+        + time::Duration::seconds(duration.as_secs() as i64)
+        + time::Duration::nanoseconds(i64::from(duration.subsec_nanos())))
+    .format(&time::format_description::well_known::Rfc3339)
+    .expect("shutdown deadline")
+    .parse()
+    .expect("shutdown deadline")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -440,279 +715,4 @@ mod tests {
         assert_eq!(result.unresolved_range, Some((1, 1)));
         assert!(!result.timed_out);
     }
-}
-
-/// Outcome of one bounded graceful shutdown attempt.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ShutdownOutcome {
-    pub report_id: platpulse_core::identity::ReportId,
-    pub report_sequence: u64,
-    pub stored: bool,
-    pub receipt_applied: bool,
-    pub sender_deadline_exhausted: bool,
-    pub shutdown_state: &'static str,
-}
-
-fn shutdown_timestamp() -> Rfc3339 {
-    time::OffsetDateTime::now_utc()
-        .replace_nanosecond(0)
-        .expect("valid timestamp")
-        .format(&time::format_description::well_known::Rfc3339)
-        .expect("valid timestamp")
-        .parse()
-        .expect("valid timestamp")
-}
-
-/// One absolute shutdown deadline shared by worker joins, queue draining and
-/// the shutdown record.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct ShutdownDeadline {
-    started_at: Rfc3339,
-    drain_until: Instant,
-    deadline_at: Rfc3339,
-}
-
-impl ShutdownDeadline {
-    pub(crate) fn start(drain_deadline: Duration) -> Self {
-        let started_at = shutdown_timestamp();
-        Self {
-            started_at,
-            drain_until: Instant::now() + drain_deadline,
-            deadline_at: started_at_plus(started_at, drain_deadline),
-        }
-    }
-
-    pub(crate) fn started_at(self) -> Rfc3339 {
-        self.started_at
-    }
-
-    pub(crate) fn drain_until(self) -> Instant {
-        self.drain_until
-    }
-
-    pub(crate) fn deadline_at(self) -> Rfc3339 {
-        self.deadline_at
-    }
-}
-
-struct TransportResolver<'a> {
-    transport: &'a WebSocketBlockTransport,
-    endpoint: &'a platpulse_core::network::RpcEndpoint,
-    identity: NetworkIdentity,
-}
-
-impl AsyncBlockResolver for TransportResolver<'_> {
-    fn resolve<'a>(
-        &'a self,
-        hash: &'a Hash32,
-    ) -> Pin<Box<dyn Future<Output = Result<ResolvedBlock, ResolveError>> + Send + 'a>> {
-        Box::pin(async move {
-            self.transport
-                .get_block_by_hash_async(self.endpoint, hash, &self.identity)
-                .await
-                .map_err(|_| ResolveError::Rpc)
-        })
-    }
-}
-
-/// Drain the live Node queues, persist every resolved sample and every
-/// unresolved range, then persist a canonical immutable Closing report.
-pub async fn graceful_shutdown(
-    config: &crate::config::AgentConfig,
-    sender_deadline: Duration,
-) -> Result<ShutdownOutcome, crate::collector::CollectionError> {
-    let _runtime_lock = crate::database::AgentRuntimeLock::acquire(&config.state_db)
-        .map_err(|error| crate::collector::CollectionError::RuntimeOwnership(error.to_string()))?;
-    let sender = crate::reporting::HttpReportTransport::from_config(config)?;
-    let deadline = ShutdownDeadline::start(sender_deadline);
-    graceful_shutdown_with_permit(
-        config,
-        &mut [],
-        deadline,
-        sender_deadline,
-        crate::database::AgentStoreWritePermit::new(),
-        &sender,
-    )
-    .await
-}
-
-pub(crate) async fn graceful_shutdown_with_permit(
-    config: &crate::config::AgentConfig,
-    subscriptions: &mut [HeadSubscription],
-    deadline: ShutdownDeadline,
-    sender_deadline: Duration,
-    write_permit: crate::database::AgentStoreWritePermit,
-    sender: &dyn crate::reporting::ReportTransport,
-) -> Result<ShutdownOutcome, crate::collector::CollectionError> {
-    let mut store = crate::database::AgentStore::open_with_write_permit(
-        crate::database::AgentDatabaseConfig::new(&config.state_db),
-        write_permit,
-    )
-    .await?;
-    let mut tx = store.write().await?;
-    let state = crate::boot::read(&mut tx)
-        .await?
-        .ok_or(crate::collector::CollectionError::NotEnrolled)?;
-    if state.phase == crate::boot::BootPhase::RecoveryDraining {
-        return Err(crate::collector::CollectionError::RecoveryRequired);
-    }
-    if state.boot_id.is_none() {
-        return Err(crate::collector::CollectionError::RecoveryRequired);
-    }
-    let started = deadline.started_at();
-    crate::shutdown_record::begin(&mut tx, started, deadline.deadline_at()).await?;
-    tx.commit().await?;
-
-    let inventory = config
-        .validated_inventory()
-        .map_err(|error| crate::collector::CollectionError::Identity(error.to_string()))?
-        .inventory;
-    let last_good = crate::collector::load_last_report(&mut store).await?;
-    let drain_until = deadline.drain_until();
-    let transport = WebSocketBlockTransport::default();
-    for subscription in subscriptions.iter_mut() {
-        let Some(node) = inventory
-            .nodes
-            .iter()
-            .find(|node| node.node_id == subscription.node_id())
-        else {
-            continue;
-        };
-        let Some(identity) = last_good
-            .as_ref()
-            .and_then(|report| {
-                report
-                    .nodes
-                    .iter()
-                    .find(|node| node.node_id == subscription.node_id())
-            })
-            .and_then(|node| node.chain.network_identity.latest.clone())
-        else {
-            continue;
-        };
-        let resolver = TransportResolver {
-            transport: &transport,
-            endpoint: &node.rpc_endpoint,
-            identity: identity.clone(),
-        };
-        let result =
-            drain_subscription(subscription, &resolver, identity, started, drain_until).await;
-        for summary in result.summaries {
-            crate::collector::persist_collected_block_summary(
-                &mut store,
-                &summary,
-                &started.to_string(),
-            )
-            .await?;
-        }
-        if let Some(range) = result.unresolved_range {
-            let gap = shutdown_gap(
-                subscription.node_id(),
-                range,
-                started,
-                if result.timed_out {
-                    "shutdown drain deadline exhausted"
-                } else {
-                    "shutdown resolver failed"
-                },
-            );
-            crate::block::persist_history_gap(&mut store, &gap).await?;
-            let mut tx = store.write().await?;
-            crate::shutdown_record::record_unresolved(&mut tx, range, &gap.reason).await?;
-            tx.commit().await?;
-        }
-    }
-
-    let send_deadline = started_at_plus(deadline.deadline_at(), sender_deadline);
-    let closing = crate::closing::store_restated_closing(
-        &mut store,
-        config,
-        &state,
-        crate::shutdown_record::ShutdownRecord::ClosingStored {
-            started_at: started,
-            deadline_at: send_deadline,
-        },
-    )
-    .await?;
-    let closing_report_id = closing.report_id.to_string();
-    let mut receipt_applied = false;
-    let mut exhausted = false;
-    let send_until = tokio::time::Instant::now() + sender_deadline;
-    loop {
-        if tokio::time::Instant::now() >= send_until {
-            exhausted = true;
-            break;
-        }
-        match crate::spool::send_oldest(
-            &mut store,
-            sender,
-            crate::spool::SendBudget::At(send_until),
-        )
-        .await
-        {
-            Ok(crate::spool::Sent::Applied(delivered)) => {
-                if delivered.report_id == closing_report_id {
-                    receipt_applied = true;
-                    break;
-                }
-            }
-            Ok(crate::spool::Sent::Quarantined { .. }) => {}
-            Ok(crate::spool::Sent::Empty) => break,
-            Err(crate::reporting::ReportStoreError::DeliveryDeadline) => {
-                exhausted = true;
-                break;
-            }
-            Err(error) => {
-                let at = shutdown_timestamp();
-                let mut tx = store.write().await?;
-                crate::shutdown_record::send_failed(&mut tx, &error.to_string(), &at.to_string())
-                    .await?;
-                tx.commit().await?;
-                store.close().await?;
-                return Ok(ShutdownOutcome {
-                    report_id: closing.report_id,
-                    report_sequence: closing.report_sequence,
-                    stored: true,
-                    receipt_applied,
-                    sender_deadline_exhausted: false,
-                    shutdown_state: ShutdownState::SendFailed.as_str(),
-                });
-            }
-        }
-    }
-    if exhausted && !receipt_applied {
-        let at = shutdown_timestamp();
-        let mut tx = store.write().await?;
-        crate::shutdown_record::forced_kill(&mut tx, &at.to_string()).await?;
-        tx.commit().await?;
-    }
-    store.close().await?;
-    Ok(ShutdownOutcome {
-        report_id: closing.report_id,
-        report_sequence: closing.report_sequence,
-        stored: true,
-        receipt_applied,
-        sender_deadline_exhausted: exhausted,
-        shutdown_state: if exhausted {
-            ShutdownState::ForcedKillRecovery
-        } else {
-            ShutdownState::FinalStored
-        }
-        .as_str(),
-    })
-}
-
-pub(crate) fn started_at_plus(started: Rfc3339, duration: Duration) -> Rfc3339 {
-    let parsed = time::OffsetDateTime::parse(
-        &started.to_string(),
-        &time::format_description::well_known::Rfc3339,
-    )
-    .expect("shutdown timestamp");
-    (parsed
-        + time::Duration::seconds(duration.as_secs() as i64)
-        + time::Duration::nanoseconds(i64::from(duration.subsec_nanos())))
-    .format(&time::format_description::well_known::Rfc3339)
-    .expect("shutdown deadline")
-    .parse()
-    .expect("shutdown deadline")
 }
