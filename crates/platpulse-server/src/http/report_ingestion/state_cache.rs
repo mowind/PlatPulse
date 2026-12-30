@@ -51,6 +51,8 @@ pub(super) struct PendingIngestionCacheUpdate {
     pub(super) rpc: Vec<(String, CachedNodeRpc)>,
     pub(super) host_metrics: Vec<(String, CachedMetricOwner)>,
     pub(super) evict_host_metrics: Vec<String>,
+    pub(super) host_mount_paths: Vec<(String, BTreeSet<String>)>,
+    pub(super) evict_host_mount_paths: Vec<String>,
     pub(super) node_metrics: Vec<(String, CachedMetricOwner)>,
     pub(super) evict_node_metrics: Vec<String>,
     pub(super) state_history: Vec<(String, CachedStateHistory)>,
@@ -68,6 +70,8 @@ impl PendingIngestionCacheUpdate {
             && self.rpc.is_empty()
             && self.host_metrics.is_empty()
             && self.evict_host_metrics.is_empty()
+            && self.host_mount_paths.is_empty()
+            && self.evict_host_mount_paths.is_empty()
             && self.node_metrics.is_empty()
             && self.evict_node_metrics.is_empty()
             && self.state_history.is_empty()
@@ -84,6 +88,7 @@ impl PendingIngestionCacheUpdate {
 struct CacheInner {
     nodes: HashMap<String, CachedNodeEntry>,
     host_metrics: HashMap<String, Arc<CachedMetricOwner>>,
+    host_mount_paths: HashMap<String, Arc<BTreeSet<String>>>,
     alert_states: HashMap<String, Arc<CachedAlertStates>>,
 }
 
@@ -119,6 +124,14 @@ impl IngestionStateCache {
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         inner.host_metrics.get(agent_id).cloned()
+    }
+
+    pub(super) fn get_host_mount_paths(&self, agent_id: &str) -> Option<Arc<BTreeSet<String>>> {
+        let inner = self
+            .inner
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.host_mount_paths.get(agent_id).cloned()
     }
 
     pub(super) fn get_node_metrics(&self, node_id: &str) -> Option<Arc<CachedMetricOwner>> {
@@ -184,6 +197,9 @@ impl IngestionStateCache {
         if inner.host_metrics.len() >= MAX_CACHED_NODES {
             inner.host_metrics.clear();
         }
+        if inner.host_mount_paths.len() >= MAX_CACHED_NODES {
+            inner.host_mount_paths.clear();
+        }
         if inner.alert_states.len() >= MAX_CACHED_NODES {
             inner.alert_states.clear();
         }
@@ -198,6 +214,12 @@ impl IngestionStateCache {
         }
         for (agent_id, metrics) in update.host_metrics {
             inner.host_metrics.insert(agent_id, Arc::new(metrics));
+        }
+        for agent_id in update.evict_host_mount_paths {
+            inner.host_mount_paths.remove(&agent_id);
+        }
+        for (agent_id, paths) in update.host_mount_paths {
+            inner.host_mount_paths.insert(agent_id, Arc::new(paths));
         }
         for node_id in update.evict_node_metrics {
             if let Some(entry) = inner.nodes.get_mut(&node_id) {
@@ -270,6 +292,7 @@ impl IngestionStateCache {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         inner.nodes.clear();
         inner.host_metrics.clear();
+        inner.host_mount_paths.clear();
         inner.alert_states.clear();
     }
 }

@@ -286,6 +286,8 @@ fn host_series_samples(
 pub(super) struct ProjectionOutput {
     pub(super) cache_update: PendingIngestionCacheUpdate,
     pub(super) preloaded_hwms: std::collections::HashMap<String, Option<i64>>,
+    pub(super) pending_head_states:
+        std::collections::HashMap<String, crate::block_history::PendingHeadState>,
     pub(super) block_states: std::collections::HashMap<String, crate::alerts::BlockStateRow>,
     pub(super) chain_obs: std::collections::HashMap<String, crate::alerts::ChainObsRow>,
     pub(super) host_disk: Option<(Option<f64>, Option<String>)>,
@@ -298,6 +300,7 @@ pub(super) struct ProjectionOutput {
     pub(super) preloaded_component_nodes: std::collections::HashSet<String>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn save_current<I: ReportInventory>(
     tx: &mut Transaction<'_, Any>,
     history: &crate::capacity::HistoryGate,
@@ -306,9 +309,20 @@ pub(super) async fn save_current<I: ReportInventory>(
     cache: &IngestionStateCache,
     stamp: ReportStamp<'_>,
     geo_provider: crate::geo::GeoProvider,
+    batch_ctx: &mut BatchTxContext,
 ) -> Result<ProjectionOutput, sqlx::Error> {
     let received_at = stamp.received_at();
-    let (raw_days, state_days) = crate::retention::raw_and_state_retention_days_tx(tx).await?;
+    let (raw_days, state_days) = if batch_ctx.enabled
+        && let Some(cached) = batch_ctx.retention_days
+    {
+        cached
+    } else {
+        let loaded = crate::retention::raw_and_state_retention_days_tx(tx).await?;
+        if batch_ctx.enabled {
+            batch_ctx.retention_days = Some(loaded);
+        }
+        loaded
+    };
     let raw_window = crate::metric_history::RawWindow::from_retention_days(raw_days);
     let state_cutoff = crate::auth::format_rfc3339(crate::retention::family_cutoff(
         crate::auth::now_utc(),
@@ -480,29 +494,65 @@ pub(super) async fn save_current<I: ReportInventory>(
             .execute(&mut **tx)
             .await?;
     }
+    let mut updated_mount_paths: Option<std::collections::BTreeSet<String>> = None;
     if let Some(disk) = host.disk.latest.as_ref() {
-        sqlx::query("DELETE FROM current_host_disk_mounts WHERE agent_id = $1")
-            .bind(&agent_id)
-            .execute(&mut **tx)
-            .await?;
-        for chunk in disk.mounts.chunks(80) {
-            let values = crate::database::row_placeholders(5, chunk.len());
-            let sql = crate::database::bind_placeholders_owned(
-                tx,
-                format!(
-                    "INSERT INTO current_host_disk_mounts (agent_id, mount_path, total_bytes, used_bytes, updated_at) VALUES {values}"
-                ),
-            );
-            let mut query = sqlx::query(&sql);
-            for mount in chunk {
-                query = query
-                    .bind(&agent_id)
-                    .bind(&mount.mount_path)
-                    .bind(mount.total_bytes as i64)
-                    .bind(mount.used_bytes as i64)
-                    .bind(received_at);
+        let cached_paths = cache.get_host_mount_paths(&agent_id);
+        let paths_unchanged = !disk.mounts.is_empty()
+            && cached_paths.as_ref().is_some_and(|cached| {
+                if cached.len() != disk.mounts.len() {
+                    return false;
+                }
+                let mut seen = std::collections::HashSet::with_capacity(disk.mounts.len());
+                disk.mounts.iter().all(|m| {
+                    cached.contains(m.mount_path.as_str()) && seen.insert(m.mount_path.as_str())
+                })
+            });
+        if paths_unchanged {
+            for chunk in disk.mounts.chunks(80) {
+                let values = crate::database::row_placeholders(5, chunk.len());
+                let sql = crate::database::bind_placeholders_owned(
+                    tx,
+                    format!(
+                        "INSERT INTO current_host_disk_mounts (agent_id, mount_path, total_bytes, used_bytes, updated_at) VALUES {values} \
+                         ON CONFLICT(agent_id, mount_path) DO UPDATE SET total_bytes=excluded.total_bytes, used_bytes=excluded.used_bytes, updated_at=excluded.updated_at"
+                    ),
+                );
+                let mut query = sqlx::query(&sql);
+                for mount in chunk {
+                    query = query
+                        .bind(&agent_id)
+                        .bind(&mount.mount_path)
+                        .bind(mount.total_bytes as i64)
+                        .bind(mount.used_bytes as i64)
+                        .bind(received_at);
+                }
+                query.execute(&mut **tx).await?;
             }
-            query.execute(&mut **tx).await?;
+        } else {
+            sqlx::query("DELETE FROM current_host_disk_mounts WHERE agent_id = $1")
+                .bind(&agent_id)
+                .execute(&mut **tx)
+                .await?;
+            for chunk in disk.mounts.chunks(80) {
+                let values = crate::database::row_placeholders(5, chunk.len());
+                let sql = crate::database::bind_placeholders_owned(
+                    tx,
+                    format!(
+                        "INSERT INTO current_host_disk_mounts (agent_id, mount_path, total_bytes, used_bytes, updated_at) VALUES {values}"
+                    ),
+                );
+                let mut query = sqlx::query(&sql);
+                for mount in chunk {
+                    query = query
+                        .bind(&agent_id)
+                        .bind(&mount.mount_path)
+                        .bind(mount.total_bytes as i64)
+                        .bind(mount.used_bytes as i64)
+                        .bind(received_at);
+                }
+                query.execute(&mut **tx).await?;
+            }
+            updated_mount_paths = Some(disk.mounts.iter().map(|m| m.mount_path.clone()).collect());
         }
     }
     // Every Host series this Report carries is stored once, under the Agent
@@ -519,6 +569,11 @@ pub(super) async fn save_current<I: ReportInventory>(
         })
         .collect();
     let mut cache_update = PendingIngestionCacheUpdate::default();
+    if let Some(paths) = updated_mount_paths {
+        cache_update
+            .host_mount_paths
+            .push((agent_id.clone(), paths));
+    }
     let mut cached_host_metrics = std::collections::HashMap::new();
     if let Some(hit) = cache.get_host_metrics(&agent_id) {
         cached_host_metrics.insert(agent_id.clone(), hit);
@@ -561,7 +616,86 @@ pub(super) async fn save_current<I: ReportInventory>(
         (String, String),
         LoadedNodeComponent,
     > = std::collections::HashMap::new();
-    for chunk in node_id_strings.chunks(500) {
+    let mut full_ok_node_ids: Vec<&str> = Vec::new();
+    let mut partial_node_ids: Vec<&str> = Vec::new();
+    for (node, node_id) in &admitted_nodes {
+        let is_ok = |obs_ok: bool, has_val: bool, val_rev: u64| obs_ok && has_val && val_rev > 0;
+        let all_ok = is_ok(
+            node.process.status == ComponentStatus::Ok,
+            node.process.latest.is_some(),
+            node.process.value_revision,
+        ) && node.data_directory_size_bytes.as_ref().is_some_and(|c| {
+            is_ok(
+                c.status == ComponentStatus::Ok,
+                c.latest.is_some(),
+                c.value_revision,
+            )
+        }) && node
+            .data_directory_capacity_bytes
+            .as_ref()
+            .is_some_and(|c| {
+                is_ok(
+                    c.status == ComponentStatus::Ok,
+                    c.latest.is_some(),
+                    c.value_revision,
+                )
+            })
+            && is_ok(
+                node.chain.rpc.status == ComponentStatus::Ok,
+                node.chain.rpc.latest.is_some(),
+                node.chain.rpc.value_revision,
+            )
+            && is_ok(
+                node.chain.sync.status == ComponentStatus::Ok,
+                node.chain.sync.latest.is_some(),
+                node.chain.sync.value_revision,
+            )
+            && is_ok(
+                node.chain.consensus.status == ComponentStatus::Ok,
+                node.chain.consensus.latest.is_some(),
+                node.chain.consensus.value_revision,
+            )
+            && is_ok(
+                node.chain.network_identity.status == ComponentStatus::Ok,
+                node.chain.network_identity.latest.is_some(),
+                node.chain.network_identity.value_revision,
+            )
+            && is_ok(
+                node.chain.static_metadata.status == ComponentStatus::Ok,
+                node.chain.static_metadata.latest.is_some(),
+                node.chain.static_metadata.value_revision,
+            )
+            && node.chain.peers.as_ref().is_some_and(|c| {
+                is_ok(
+                    c.status == ComponentStatus::Ok,
+                    c.latest.is_some(),
+                    c.value_revision,
+                )
+            });
+        if all_ok {
+            full_ok_node_ids.push(node_id.as_str());
+        } else {
+            partial_node_ids.push(node_id.as_str());
+        }
+    }
+    for chunk in full_ok_node_ids.chunks(500) {
+        let placeholders = crate::database::placeholder_list(chunk.len());
+        let sql = crate::database::bind_placeholders_owned(
+            tx,
+            format!(
+                "SELECT scope_key FROM component_status WHERE agent_id = ? AND scope = 'node' AND component_key = 'peers' AND value_received_at IS NOT NULL AND scope_key IN ({placeholders})"
+            ),
+        );
+        let mut query = sqlx::query_scalar::<_, String>(&sql).bind(&agent_id);
+        for nid in chunk {
+            query = query.bind(*nid);
+        }
+        for scope_key in query.fetch_all(&mut **tx).await? {
+            prior_node_components
+                .insert((scope_key, "peers".to_owned()), (None, Some(String::new())));
+        }
+    }
+    for chunk in partial_node_ids.chunks(500) {
         let placeholders = crate::database::placeholder_list(chunk.len());
         let sql = crate::database::bind_placeholders_owned(
             tx,
@@ -1248,43 +1382,27 @@ pub(super) async fn save_current<I: ReportInventory>(
             );
         }
     }
+    let mut pending_head_states: std::collections::HashMap<
+        String,
+        crate::block_history::PendingHeadState,
+    > = std::collections::HashMap::new();
     if !head_upserts.is_empty() {
-        for chunk in head_upserts.chunks(100) {
-            let values = std::iter::repeat_n("(?,?,'normal',?,?,?)", chunk.len())
-                .collect::<Vec<_>>()
-                .join(",");
-            let sql = crate::database::bind_placeholders_owned(
-                tx,
-                format!(
-                    "INSERT INTO block_history_state (node_id, current_head, resync_state, resync_last_progress_at, updated_at, observation_at) VALUES {values} ON CONFLICT(node_id) DO UPDATE SET current_head=excluded.current_head, resync_last_progress_at=CASE WHEN excluded.current_head IS NOT NULL AND (block_history_state.current_head IS NULL OR excluded.current_head > block_history_state.current_head) THEN excluded.resync_last_progress_at ELSE block_history_state.resync_last_progress_at END, updated_at=excluded.updated_at, observation_at=excluded.observation_at"
-                ),
-            );
-            let mut query = sqlx::query(&sql);
-            for (node_id, current, current_timestamp, head_observed_at) in chunk {
-                query = query
-                    .bind(*node_id)
-                    .bind(*current)
-                    .bind(current_timestamp)
-                    .bind(received_at)
-                    .bind(head_observed_at);
-                preloaded_block_states.insert(
-                    (*node_id).to_owned(),
-                    crate::alerts::BlockStateRow {
-                        current_head: Some(*current),
-                        observed_at: Some(head_observed_at.clone()),
-                        updated_at: Some(received_at.to_owned()),
-                    },
-                );
-            }
-            query.execute(&mut **tx).await?;
-        }
+        type ExistingHeadTuple = (
+            Option<i64>,
+            Option<i64>,
+            String,
+            Option<String>,
+            Option<String>,
+        );
         let head_nids: Vec<&str> = head_upserts.iter().map(|(nid, ..)| *nid).collect();
+        let mut existing_heads: std::collections::HashMap<String, ExistingHeadTuple> =
+            std::collections::HashMap::with_capacity(head_nids.len());
         for chunk in head_nids.chunks(500) {
             let ph = crate::database::placeholder_list(chunk.len());
             let sql = crate::database::bind_placeholders_owned(
                 tx,
                 format!(
-                    "SELECT node_id, current_head, historical_high_watermark, resync_state, resync_started_at, updated_at FROM block_history_state WHERE node_id IN ({ph})"
+                    "SELECT node_id, current_head, historical_high_watermark, resync_state, resync_started_at, resync_last_progress_at FROM block_history_state WHERE node_id IN ({ph})"
                 ),
             );
             let mut query = sqlx::query_as::<
@@ -1295,35 +1413,80 @@ pub(super) async fn save_current<I: ReportInventory>(
                     Option<i64>,
                     String,
                     Option<String>,
-                    String,
+                    Option<String>,
                 ),
             >(&sql);
             for nid in chunk {
                 query = query.bind(*nid);
             }
-            for (nid, current_head, hwm, resync_state, started_at, updated_at) in
+            for (nid, current_head, hwm, resync_state, started_at, last_progress_at) in
                 query.fetch_all(&mut **tx).await?
             {
-                preloaded_hwms.insert(nid.clone(), hwm);
-                let (Some(cur), Some(mark)) = (current_head, hwm) else {
-                    continue;
-                };
-                if cur >= mark && resync_state == "normal" && started_at.is_none() {
-                    continue;
-                }
-                let grace_elapsed = started_at
-                    .as_deref()
-                    .and_then(crate::auth::parse_rfc3339)
-                    .zip(crate::auth::parse_rfc3339(&updated_at))
-                    .is_some_and(|(s, u)| {
-                        u - s >= time::Duration::seconds(RESYNC_TRANSITION_GRACE_SECONDS)
-                    });
-                sqlx::query("UPDATE block_history_state SET resync_state=CASE WHEN current_head IS NULL OR historical_high_watermark IS NULL THEN resync_state WHEN current_head >= historical_high_watermark THEN 'normal' WHEN resync_started_at IS NOT NULL AND $1 = 1 THEN 'resyncing' ELSE resync_state END, resync_started_at=CASE WHEN current_head IS NULL OR historical_high_watermark IS NULL THEN resync_started_at WHEN current_head >= historical_high_watermark THEN NULL ELSE COALESCE(resync_started_at, updated_at) END WHERE node_id=$2")
-                    .bind(i64::from(grace_elapsed))
-                    .bind(&nid)
-                    .execute(&mut **tx)
-                    .await?;
+                existing_heads.insert(
+                    nid,
+                    (
+                        current_head,
+                        hwm,
+                        resync_state,
+                        started_at,
+                        last_progress_at,
+                    ),
+                );
             }
+        }
+        for (node_id, current, current_timestamp, head_observed_at) in head_upserts {
+            preloaded_block_states.insert(
+                node_id.to_owned(),
+                crate::alerts::BlockStateRow {
+                    current_head: Some(current),
+                    observed_at: Some(head_observed_at.clone()),
+                    updated_at: Some(received_at.to_owned()),
+                },
+            );
+            let (prev_head, hwm, prev_resync_state, prev_started_at, prev_progress_at) =
+                existing_heads.remove(node_id).unwrap_or((
+                    None,
+                    None,
+                    "normal".to_owned(),
+                    None,
+                    None,
+                ));
+            preloaded_hwms.insert(node_id.to_owned(), hwm);
+            let resync_last_progress_at = if prev_head.is_none_or(|p| current > p) {
+                current_timestamp
+            } else {
+                prev_progress_at.unwrap_or(current_timestamp)
+            };
+            let (resync_state, resync_started_at) = match hwm {
+                None => (prev_resync_state, prev_started_at),
+                Some(mark) if current >= mark => ("normal".to_owned(), None),
+                Some(_) => {
+                    let grace_elapsed = prev_started_at
+                        .as_deref()
+                        .and_then(crate::auth::parse_rfc3339)
+                        .zip(crate::auth::parse_rfc3339(received_at))
+                        .is_some_and(|(s, u)| {
+                            u - s >= time::Duration::seconds(RESYNC_TRANSITION_GRACE_SECONDS)
+                        });
+                    let next_state = if prev_started_at.is_some() && grace_elapsed {
+                        "resyncing".to_owned()
+                    } else {
+                        prev_resync_state
+                    };
+                    let next_started = prev_started_at.or_else(|| Some(received_at.to_owned()));
+                    (next_state, next_started)
+                }
+            };
+            pending_head_states.insert(
+                node_id.to_owned(),
+                crate::block_history::PendingHeadState {
+                    current_head: current,
+                    resync_state,
+                    resync_started_at,
+                    resync_last_progress_at,
+                    observation_at: head_observed_at,
+                },
+            );
         }
     }
     peer_batch.flush(tx, received_at).await?;
@@ -1447,6 +1610,7 @@ pub(super) async fn save_current<I: ReportInventory>(
     Ok(ProjectionOutput {
         cache_update,
         preloaded_hwms,
+        pending_head_states,
         block_states: preloaded_block_states,
         chain_obs: preloaded_chain_obs,
         host_disk: host_disk_preload,

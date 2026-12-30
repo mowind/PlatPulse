@@ -16,6 +16,18 @@ pub(crate) use admission::{NodeAdmission, Refusal, admit_with_preload};
 pub(crate) use compaction::compact;
 pub(crate) use identity::RegisteredNetworkIdentity;
 
+/// Pending chain-head & resync fields computed during current-state projection
+/// and flushed together with accepted block counters in a single
+/// `block_history_state` upsert.
+#[derive(Debug, Clone)]
+pub(crate) struct PendingHeadState {
+    pub(crate) current_head: i64,
+    pub(crate) resync_state: String,
+    pub(crate) resync_started_at: Option<String>,
+    pub(crate) resync_last_progress_at: String,
+    pub(crate) observation_at: String,
+}
+
 /// Bounded per-Node steady-state cache for Block History and Block Aggregates
 /// written strictly post-commit and invalidated on coverage compaction.
 #[derive(Debug, Clone, Default)]
@@ -28,6 +40,11 @@ pub(crate) struct CachedNodeBlockState {
     pub(crate) last_accepted_block: Option<(i64, i64, String)>,
     /// Latest aggregate bucket gap summaries `(grain_seconds, bucket_start) -> (first, last, max_gap)`.
     pub(crate) latest_agg_buckets: std::collections::HashMap<(i64, String), (String, String, i64)>,
+    /// Earliest non-null `retained_until` in `block_identity_window` for this Node
+    /// (`"9999-12-31T23:59:59Z"` when no rows carry a non-null expiry).
+    pub(crate) identity_min_retained_until: Option<String>,
+    /// Exact row count currently in `block_identity_window` for this Node.
+    pub(crate) identity_window_count: Option<usize>,
 }
 
 /// Open the part of an Agent-declared `unrecoverable_backfill` range the

@@ -115,6 +115,26 @@ fn publish_coalesced(state: &AppState, events: impl IntoIterator<Item = PostComm
     }
 }
 
+/// Transaction-scoped cache of read-mostly metadata shared across multiple
+/// Reports inside a single SQLite group-commit `BEGIN IMMEDIATE` transaction.
+#[derive(Default)]
+pub(super) struct BatchTxContext {
+    pub(super) enabled: bool,
+    pub(super) retention_days: Option<(i64, i64)>,
+    pub(super) networks:
+        std::collections::HashMap<String, Option<crate::block_history::RegisteredNetworkIdentity>>,
+    pub(super) alert_rules: Option<(
+        std::collections::HashMap<String, crate::alerts::RawRuleRow>,
+        i64,
+    )>,
+}
+
+impl BatchTxContext {
+    pub(super) fn disabled() -> Self {
+        Self::default()
+    }
+}
+
 /// Outcome of running one Report inside a transaction or savepoint.
 pub(super) enum ReportTxOutcome {
     /// Nothing should persist for this Report (replay, refusal, owner change,
@@ -254,6 +274,10 @@ impl SqliteGroupCommit {
         };
 
         let use_savepoints = batch.len() > 1;
+        let mut batch_ctx = BatchTxContext {
+            enabled: use_savepoints,
+            ..Default::default()
+        };
         let mut pending_replies: Vec<(oneshot::Sender<Response>, RequestId, Response)> =
             Vec::with_capacity(batch.len());
         let mut events_to_publish: Vec<PostCommitEvents> = Vec::with_capacity(batch.len());
@@ -287,6 +311,7 @@ impl SqliteGroupCommit {
                         &item.input.hash,
                         &parsed,
                         item.input.cutover,
+                        &mut batch_ctx,
                     )
                     .await
                 }
@@ -299,6 +324,7 @@ impl SqliteGroupCommit {
                         &item.input.hash,
                         &parsed,
                         item.input.cutover,
+                        &mut batch_ctx,
                     )
                     .await
                 }

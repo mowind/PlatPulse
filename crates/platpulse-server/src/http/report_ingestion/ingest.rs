@@ -254,12 +254,33 @@ async fn ingest_report(
             );
         }
     };
+    let mut batch_ctx = BatchTxContext::disabled();
     let outcome = match &payload {
         PendingReportPayload::V1(r) => {
-            execute_report_in_tx(&state, &mut tx, &auth, &request_id, &hash, r, cutover).await
+            execute_report_in_tx(
+                &state,
+                &mut tx,
+                &auth,
+                &request_id,
+                &hash,
+                r,
+                cutover,
+                &mut batch_ctx,
+            )
+            .await
         }
         PendingReportPayload::V2(r) => {
-            execute_report_in_tx(&state, &mut tx, &auth, &request_id, &hash, r, cutover).await
+            execute_report_in_tx(
+                &state,
+                &mut tx,
+                &auth,
+                &request_id,
+                &hash,
+                r,
+                cutover,
+                &mut batch_ctx,
+            )
+            .await
         }
     };
     match outcome {
@@ -305,6 +326,7 @@ async fn ingest_report(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn execute_report_in_tx<I: ReportInventory>(
     state: &AppState,
     tx: &mut Transaction<'_, Any>,
@@ -313,8 +335,9 @@ pub(super) async fn execute_report_in_tx<I: ReportInventory>(
     hash: &Sha256Hex,
     parsed: &AgentReport<I>,
     cutover: crate::cutover::InventoryCutover,
+    batch_ctx: &mut BatchTxContext,
 ) -> ReportTxOutcome {
-    let admission = match admit_report(tx, &auth.agent_id, parsed, hash, cutover).await {
+    let admission = match admit_report(tx, &auth.agent_id, parsed, hash, cutover, batch_ctx).await {
         Ok(ReportVerdict::Admitted(admission)) => *admission,
         Ok(ReportVerdict::Replay(replay)) => {
             return ReportTxOutcome::RollbackAndRespond(replay.into_response(&request_id.0));
@@ -449,6 +472,7 @@ pub(super) async fn execute_report_in_tx<I: ReportInventory>(
         inventory_revision: effective_inventory_revision,
         nodes: node_admission,
         registered_networks,
+        preloaded_owners: _,
     } = admission;
     let geo_provider = state.geo_config().provider;
     let history = state.capacity().history_gate();
@@ -460,6 +484,7 @@ pub(super) async fn execute_report_in_tx<I: ReportInventory>(
         state.ingestion_cache(),
         stamp,
         geo_provider,
+        batch_ctx,
     )
     .await
     {
@@ -493,6 +518,7 @@ pub(super) async fn execute_report_in_tx<I: ReportInventory>(
         &registered_networks,
         &projection.preloaded_hwms,
         &cached_block_states,
+        &projection.pending_head_states,
         |at| stamp.history_at(at),
     )
     .await
@@ -921,7 +947,30 @@ pub(super) async fn execute_report_in_tx<I: ReportInventory>(
         .as_deref()
         .is_none_or(|prev| prev <= now_text.as_str())
         .then(|| now_text.clone());
+    let preloaded_rules = if batch_ctx.enabled {
+        if let Some(cached) = &batch_ctx.alert_rules {
+            Some(cached.clone())
+        } else {
+            match crate::alerts::load_raw_rules(tx).await {
+                Ok(loaded) => {
+                    batch_ctx.alert_rules = Some(loaded.clone());
+                    Some(loaded)
+                }
+                Err(failure) => {
+                    return ReportTxOutcome::RollbackAndRespond(storage_failure(
+                        state,
+                        &request_id.0,
+                        "load alert rules",
+                        &failure,
+                    ));
+                }
+            }
+        }
+    } else {
+        None
+    };
     let eval_preload = crate::alerts::ReportEvalPreload {
+        preloaded_rules,
         agent_last_received_at: agent_last_received_at_preload,
         host_disk: projection.host_disk,
         host_memory: projection.host_memory,
@@ -3074,5 +3123,232 @@ mod tests {
             block_reloaded.latest_covered.map(|(_, f, l)| (f, l)),
             Some((100, 102))
         );
+    }
+
+    #[tokio::test]
+    async fn phase7_full_ok_component_fast_path_matches_partial_fallback() {
+        let (_dir, state, agent_id) = state_with_agent().await;
+        let make_full_ok = |report_id: &str, sequence: u64, offset_secs: i64| {
+            let mut val: serde_json::Value = serde_json::from_slice(&v2_report_body(
+                report_id,
+                sequence,
+                1,
+                V2_BOOT_ID,
+                &["ws://127.0.0.1:6790"],
+            ))
+            .unwrap();
+            let now = crate::auth::now_utc() + time::Duration::seconds(offset_secs);
+            restamp_fixture(&mut val, now);
+            let obs = crate::auth::format_rfc3339(now);
+            val["agent_id"] = serde_json::json!(agent_id);
+            val["nodes"][0]["data_directory_size_bytes"] = serde_json::json!({
+                "status": "ok",
+                "attempted_at": obs,
+                "latest_observed_at": obs,
+                "state_revision": sequence,
+                "value_revision": sequence,
+                "latest": 1000
+            });
+            val["nodes"][0]["data_directory_capacity_bytes"] = serde_json::json!({
+                "status": "ok",
+                "attempted_at": obs,
+                "latest_observed_at": obs,
+                "state_revision": sequence,
+                "value_revision": sequence,
+                "latest": 4000
+            });
+            val["nodes"][0]["chain"]["peers"] = serde_json::json!({
+                "status": "ok",
+                "attempted_at": obs,
+                "latest_observed_at": obs,
+                "state_revision": sequence,
+                "value_revision": sequence,
+                "latest": { "peers": [] }
+            });
+            serde_json::to_vec(&val).unwrap()
+        };
+
+        // First full-ok report seeds component_status; second exercises the
+        // lightweight peers-only fast path and must keep peer presence baseline.
+        let r1 = submit_v2(
+            &state,
+            &agent_id,
+            make_full_ok("0195f2a1-8000-4000-8000-000000000001", 1, -10),
+        )
+        .await;
+        assert_eq!(r1.disposition, ReceiptDisposition::Accepted);
+        let r2 = submit_v2(
+            &state,
+            &agent_id,
+            make_full_ok("0195f2a1-8000-4000-8000-000000000002", 2, -5),
+        )
+        .await;
+        assert_eq!(r2.disposition, ReceiptDisposition::Accepted);
+
+        let peers_state: String = sqlx::query_scalar(
+            "SELECT state FROM component_status WHERE node_id = $1 AND component_key = 'peers'",
+        )
+        .bind(V2_NODE_A)
+        .fetch_one(state.db().pool())
+        .await
+        .unwrap();
+        assert_eq!(peers_state, "ok");
+
+        // Alert rule state for node.rpc_unreachable must stay normal/known.
+        let rpc_alert: (String, String) = sqlx::query_as(
+            "SELECT state, input_kind FROM alert_rule_state WHERE rule_key = 'node.rpc_unreachable' AND subject_key = $1",
+        )
+        .bind(V2_NODE_A)
+        .fetch_one(state.db().pool())
+        .await
+        .unwrap();
+        assert_eq!(rpc_alert, ("normal".to_owned(), "known".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn phase7_block_identity_collision_and_mount_cache_stay_exact() {
+        let (_dir, state, agent_id) = state_with_agent().await;
+        let make_report = |report_id: &str,
+                           sequence: u64,
+                           height: u64,
+                           hash_char: char,
+                           mounts: serde_json::Value,
+                           offset_secs: i64| {
+            let mut val: serde_json::Value = serde_json::from_slice(&v2_report_body(
+                report_id,
+                sequence,
+                1,
+                V2_BOOT_ID,
+                &["ws://127.0.0.1:6790"],
+            ))
+            .unwrap();
+            let now = crate::auth::now_utc() + time::Duration::seconds(offset_secs);
+            restamp_fixture(&mut val, now);
+            val["agent_id"] = serde_json::json!(agent_id);
+            val["host"]["disk"]["latest"]["mounts"] = mounts;
+            val["block_summaries"] = serde_json::json!([{
+                "node_id": V2_NODE_A,
+                "network_identity": {
+                    "genesis_hash": "0x0000000000000000000000000000000000000000000000000000000000000001",
+                    "chain_id": 210425,
+                    "p2p_network_id": 210425,
+                    "address_hrp": "lat"
+                },
+                "block_number": height,
+                "block_hash": format!("0x{}", hash_char.to_string().repeat(64)),
+                "parent_hash": format!("0x{:064x}", height - 1),
+                "block_timestamp_ms": (now.unix_timestamp() * 1000),
+                "observed_at": crate::auth::format_rfc3339(now),
+                "transaction_count": 2,
+                "block_interval_ms": 1000,
+                "source": "subscription",
+                "attribution": {
+                    "coinbase": "0x1111111111111111111111111111111111111111",
+                    "seal_signer_match": "other",
+                    "protocol_proposer": { "kind": "unknown" },
+                    "attribution_reason": "test"
+                }
+            }]);
+            serde_json::to_vec(&val).unwrap()
+        };
+
+        // 1. Seed height 500 with hash 'a' and mount "/".
+        let r1 = submit_v2(
+            &state,
+            &agent_id,
+            make_report(
+                "0195f2a1-9000-4000-8000-000000000001",
+                1,
+                500,
+                'a',
+                serde_json::json!([{ "mount_path": "/", "total_bytes": 1000, "used_bytes": 100 }]),
+                -15,
+            ),
+        )
+        .await;
+        assert_eq!(r1.disposition, ReceiptDisposition::Accepted);
+
+        // 2. Same mount path hits upsert fast path and updates used_bytes.
+        let r2 = submit_v2(
+            &state,
+            &agent_id,
+            make_report(
+                "0195f2a1-9000-4000-8000-000000000002",
+                2,
+                501,
+                'b',
+                serde_json::json!([{ "mount_path": "/", "total_bytes": 1000, "used_bytes": 250 }]),
+                -10,
+            ),
+        )
+        .await;
+        assert_eq!(r2.disposition, ReceiptDisposition::Accepted);
+        let used: i64 = sqlx::query_scalar(
+            "SELECT used_bytes FROM current_host_disk_mounts WHERE agent_id = $1 AND mount_path = '/'",
+        )
+        .bind(&agent_id)
+        .fetch_one(state.db().pool())
+        .await
+        .unwrap();
+        assert_eq!(used, 250);
+
+        // 3. Changing mount set replaces "/" with "/data" cleanly via DELETE+INSERT.
+        let r3 = submit_v2(
+            &state,
+            &agent_id,
+            make_report(
+                "0195f2a1-9000-4000-8000-000000000003",
+                3,
+                502,
+                'c',
+                serde_json::json!([{ "mount_path": "/data", "total_bytes": 2000, "used_bytes": 300 }]),
+                -5,
+            ),
+        )
+        .await;
+        assert_eq!(r3.disposition, ReceiptDisposition::Accepted);
+        let mounts: Vec<String> = sqlx::query_scalar(
+            "SELECT mount_path FROM current_host_disk_mounts WHERE agent_id = $1 ORDER BY mount_path",
+        )
+        .bind(&agent_id)
+        .fetch_all(state.db().pool())
+        .await
+        .unwrap();
+        assert_eq!(mounts, vec!["/data".to_owned()]);
+
+        // 4. Conflicting hash on height 500 (lowered HWM directly) still catches
+        // ChainDivergence via ON CONFLICT DO NOTHING RETURNING fallback.
+        sqlx::query(
+            "UPDATE block_history_state SET historical_high_watermark = 499 WHERE node_id = $1",
+        )
+        .bind(V2_NODE_A)
+        .execute(state.db().pool())
+        .await
+        .unwrap();
+        let r4 = submit_v2(
+            &state,
+            &agent_id,
+            make_report(
+                "0195f2a1-9000-4000-8000-000000000004",
+                4,
+                500,
+                'f',
+                serde_json::json!([{ "mount_path": "/data", "total_bytes": 2000, "used_bytes": 300 }]),
+                0,
+            ),
+        )
+        .await;
+        assert_eq!(
+            r4.samples[0].disposition,
+            SampleDispositionKind::TerminalRejected
+        );
+        let div_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM chain_divergence_observations WHERE node_id = $1 AND height = 500",
+        )
+        .bind(V2_NODE_A)
+        .fetch_one(state.db().pool())
+        .await
+        .unwrap();
+        assert_eq!(div_count, 1);
     }
 }

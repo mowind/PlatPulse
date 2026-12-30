@@ -1960,7 +1960,8 @@ fn evidence_json_at(
 /// report ingestion transaction: the Agent's offline/host rules and every
 /// reported Node's rules run on the freshly committed projection facts.
 /// Returns the number of state transitions.
-struct RawRuleRow {
+#[derive(Debug, Clone)]
+pub(crate) struct RawRuleRow {
     enabled: bool,
     severity: String,
     version: i64,
@@ -2007,6 +2008,7 @@ pub(crate) struct BlockStateRow {
 /// Report Ingestion into [`evaluate_report_with_preload`] to skip redundant reads.
 #[derive(Debug, Default)]
 pub(crate) struct ReportEvalPreload {
+    pub(crate) preloaded_rules: Option<(HashMap<String, RawRuleRow>, i64)>,
     pub(crate) agent_last_received_at: Option<String>,
     pub(crate) host_disk: Option<(Option<f64>, Option<String>)>,
     pub(crate) host_memory: Option<(Option<i64>, Option<i64>, Option<String>)>,
@@ -2064,31 +2066,38 @@ impl ReportEvalContext {
         node_ids: &[String],
         preload: &ReportEvalPreload,
     ) -> Result<Self, sqlx::Error> {
-        let mut rules = HashMap::new();
-        let mut stale_after_secs = 120_i64;
-        for (rule_key, enabled, severity, version, condition_json) in
-            sqlx::query_as::<_, (String, i64, String, i64, String)>(
-                "SELECT rule_key, enabled, severity, version, condition_json FROM alert_rules",
-            )
-            .fetch_all(&mut *executor)
-            .await?
+        let (rules, stale_after_secs) = if let Some((cached_rules, cached_stale)) =
+            &preload.preloaded_rules
         {
-            let condition = serde_json::from_str::<RuleCondition>(&condition_json).ok();
-            if rule_key == "node.observation_stale"
-                && let Some(ref condition) = condition
+            (cached_rules.clone(), *cached_stale)
+        } else {
+            let mut rules = HashMap::new();
+            let mut stale_after_secs = 120_i64;
+            for (rule_key, enabled, severity, version, condition_json) in
+                sqlx::query_as::<_, (String, i64, String, i64, String)>(
+                    "SELECT rule_key, enabled, severity, version, condition_json FROM alert_rules",
+                )
+                .fetch_all(&mut *executor)
+                .await?
             {
-                stale_after_secs = condition.threshold.map(|t| t as i64).unwrap_or(120).max(1);
+                let condition = serde_json::from_str::<RuleCondition>(&condition_json).ok();
+                if rule_key == "node.observation_stale"
+                    && let Some(ref condition) = condition
+                {
+                    stale_after_secs = condition.threshold.map(|t| t as i64).unwrap_or(120).max(1);
+                }
+                rules.insert(
+                    rule_key,
+                    RawRuleRow {
+                        enabled: enabled != 0,
+                        severity,
+                        version,
+                        condition,
+                    },
+                );
             }
-            rules.insert(
-                rule_key,
-                RawRuleRow {
-                    enabled: enabled != 0,
-                    severity,
-                    version,
-                    condition,
-                },
-            );
-        }
+            (rules, stale_after_secs)
+        };
 
         let agent_last_received_at: Option<String> = if preload.agent_last_received_at.is_some() {
             preload.agent_last_received_at.clone()
@@ -2994,6 +3003,37 @@ pub async fn evaluate_report(
     )
     .await?;
     Ok(changes)
+}
+
+pub(crate) async fn load_raw_rules(
+    executor: &mut sqlx::AnyConnection,
+) -> Result<(HashMap<String, RawRuleRow>, i64), sqlx::Error> {
+    let mut rules = HashMap::new();
+    let mut stale_after_secs = 120_i64;
+    for (rule_key, enabled, severity, version, condition_json) in
+        sqlx::query_as::<_, (String, i64, String, i64, String)>(
+            "SELECT rule_key, enabled, severity, version, condition_json FROM alert_rules",
+        )
+        .fetch_all(&mut *executor)
+        .await?
+    {
+        let condition = serde_json::from_str::<RuleCondition>(&condition_json).ok();
+        if rule_key == "node.observation_stale"
+            && let Some(ref condition) = condition
+        {
+            stale_after_secs = condition.threshold.map(|t| t as i64).unwrap_or(120).max(1);
+        }
+        rules.insert(
+            rule_key,
+            RawRuleRow {
+                enabled: enabled != 0,
+                severity,
+                version,
+                condition,
+            },
+        );
+    }
+    Ok((rules, stale_after_secs))
 }
 
 pub(crate) async fn evaluate_report_with_preload(

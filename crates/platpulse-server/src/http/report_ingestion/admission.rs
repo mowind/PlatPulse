@@ -98,6 +98,8 @@ pub(super) struct Admission {
     /// Network identity tuples already loaded during Network admission.
     pub(super) registered_networks:
         std::collections::HashMap<String, crate::block_history::RegisteredNetworkIdentity>,
+    /// Existing node owners already loaded during `admit_nodes`.
+    pub(super) preloaded_owners: std::collections::HashMap<String, String>,
 }
 
 /// A storage statement failed while a Report was ingested.
@@ -276,37 +278,7 @@ impl Admission {
         report: &AgentReport<I>,
         now_text: &str,
     ) -> Result<(bool, Vec<String>, Vec<String>), IngestFailure> {
-        let mut query_ids_set: std::collections::BTreeSet<String> = report
-            .inventory
-            .nodes()
-            .iter()
-            .filter(|node| self.nodes.admits(node.node_id))
-            .map(|node| node.node_id.to_string())
-            .collect();
-        for node in &report.nodes {
-            query_ids_set.insert(node.node_id.to_string());
-        }
-        let query_ids: Vec<String> = query_ids_set.into_iter().collect();
-        let mut owners: std::collections::HashMap<String, String> =
-            std::collections::HashMap::with_capacity(query_ids.len());
-        for chunk in query_ids.chunks(500) {
-            let placeholders = crate::database::placeholder_list(chunk.len());
-            let sql = crate::database::bind_placeholders_owned(
-                tx,
-                format!("SELECT node_id, agent_id FROM nodes WHERE node_id IN ({placeholders})"),
-            );
-            let mut query = sqlx::query_as::<_, (String, String)>(&sql);
-            for nid in chunk {
-                query = query.bind(nid);
-            }
-            for (nid, owner) in query
-                .fetch_all(&mut **tx)
-                .await
-                .map_err(IngestFailure::of("read node owner"))?
-            {
-                owners.insert(nid, owner);
-            }
-        }
+        let mut owners = std::mem::take(&mut self.preloaded_owners);
         let mut contradiction = false;
         let mut transferred_nodes: Vec<String> = Vec::new();
         for node in report.inventory.nodes() {
@@ -411,6 +383,7 @@ pub(super) async fn admit_report<I: ReportInventory>(
     report: &AgentReport<I>,
     hash: &Sha256Hex,
     cutover: InventoryCutover,
+    batch_ctx: &mut BatchTxContext,
 ) -> Result<ReportVerdict, IngestFailure> {
     let (replay, sequence_taken) = find_replay_or_sequence_taken::<I>(tx, agent_id, report, hash)
         .await
@@ -486,23 +459,42 @@ pub(super) async fn admit_report<I: ReportInventory>(
         .iter()
         .map(|node| node.node_id.to_string())
         .collect();
+    let mut all_node_ids_set: std::collections::BTreeSet<String> =
+        inv_node_ids.iter().cloned().collect();
+    for node in &report.nodes {
+        all_node_ids_set.insert(node.node_id.to_string());
+    }
+    let all_node_ids: Vec<String> = all_node_ids_set.into_iter().collect();
     let mut purged_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for chunk in inv_node_ids.chunks(500) {
+    let mut preloaded_owners: std::collections::HashMap<String, String> =
+        std::collections::HashMap::with_capacity(all_node_ids.len());
+    for chunk in all_node_ids.chunks(250) {
         let ph = crate::database::placeholder_list(chunk.len());
         let sql = crate::database::bind_placeholders_owned(
             tx,
-            format!("SELECT node_id FROM deleted_nodes WHERE node_id IN ({ph})"),
+            format!(
+                "SELECT node_id, agent_id, 0 AS is_deleted FROM nodes WHERE node_id IN ({ph}) \
+                 UNION ALL \
+                 SELECT node_id, '', 1 AS is_deleted FROM deleted_nodes WHERE node_id IN ({ph})"
+            ),
         );
-        let mut query = sqlx::query_scalar::<_, String>(&sql);
+        let mut query = sqlx::query_as::<_, (String, String, i64)>(&sql);
         for nid in chunk {
             query = query.bind(nid);
         }
-        for nid in query
+        for nid in chunk {
+            query = query.bind(nid);
+        }
+        for (nid, owner, is_deleted) in query
             .fetch_all(&mut **tx)
             .await
-            .map_err(IngestFailure::of("read node purge"))?
+            .map_err(IngestFailure::of("read node purge and owner"))?
         {
-            purged_ids.insert(nid);
+            if is_deleted != 0 {
+                purged_ids.insert(nid);
+            } else {
+                preloaded_owners.insert(nid, owner);
+            }
         }
     }
     let mut network_keys_to_check: std::collections::BTreeSet<&str> =
@@ -519,8 +511,27 @@ pub(super) async fn admit_report<I: ReportInventory>(
         crate::block_history::RegisteredNetworkIdentity,
     > = std::collections::HashMap::new();
     if !network_keys_to_check.is_empty() {
-        let keys: Vec<&str> = network_keys_to_check.into_iter().collect();
-        for chunk in keys.chunks(500) {
+        let mut missing_keys: Vec<&str> = Vec::new();
+        for key in network_keys_to_check {
+            if batch_ctx.enabled
+                && let Some(cached) = batch_ctx.networks.get(key)
+            {
+                match cached {
+                    Some(identity) => {
+                        registered_networks.insert(key.to_owned(), identity.clone());
+                    }
+                    None => {
+                        return Ok(ReportRejection::plain(
+                            RejectionCode::NetworkKeyUnknown,
+                            "Network key is not registered",
+                        ));
+                    }
+                }
+            } else {
+                missing_keys.push(key);
+            }
+        }
+        for chunk in missing_keys.chunks(500) {
             let ph = crate::database::placeholder_list(chunk.len());
             let sql = crate::database::bind_placeholders_owned(
                 tx,
@@ -537,18 +548,31 @@ pub(super) async fn admit_report<I: ReportInventory>(
                 .await
                 .map_err(IngestFailure::of("read network"))?
             {
-                registered_networks.insert(
-                    key,
-                    crate::block_history::RegisteredNetworkIdentity::new(
-                        genesis_hash,
-                        chain_id,
-                        p2p_network_id,
-                        address_hrp,
-                    ),
+                let identity = crate::block_history::RegisteredNetworkIdentity::new(
+                    genesis_hash,
+                    chain_id,
+                    p2p_network_id,
+                    address_hrp,
                 );
+                if batch_ctx.enabled {
+                    batch_ctx
+                        .networks
+                        .insert(key.clone(), Some(identity.clone()));
+                }
+                registered_networks.insert(key, identity);
             }
         }
-        if keys.iter().any(|k| !registered_networks.contains_key(*k)) {
+        if missing_keys
+            .iter()
+            .any(|k| !registered_networks.contains_key(*k))
+        {
+            if batch_ctx.enabled {
+                for k in &missing_keys {
+                    if !registered_networks.contains_key(*k) {
+                        batch_ctx.networks.insert((*k).to_owned(), None);
+                    }
+                }
+            }
             return Ok(ReportRejection::plain(
                 RejectionCode::NetworkKeyUnknown,
                 "Network key is not registered",
@@ -587,6 +611,7 @@ pub(super) async fn admit_report<I: ReportInventory>(
         inventory_revision,
         nodes,
         registered_networks,
+        preloaded_owners,
     })))
 }
 
