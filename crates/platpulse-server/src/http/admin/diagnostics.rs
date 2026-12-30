@@ -484,9 +484,9 @@ pub struct AdminPeerLagSummary {
 
 fn admin_peer_aggregate(row: crate::peer_history::PeerAggregateRow) -> AdminPeerAggregate {
     let average_peers =
-        (row.sample_count > 0).then(|| row.total_peers as f64 / row.sample_count as f64);
+        (row.sample_count > 0).then_some(row.total_peers as f64 / row.sample_count as f64);
     let average_lag =
-        (row.cbft_lag_count > 0).then(|| row.cbft_lag_sum as f64 / row.cbft_lag_count as f64);
+        (row.cbft_lag_count > 0).then_some(row.cbft_lag_sum as f64 / row.cbft_lag_count as f64);
     AdminPeerAggregate {
         bucket_start: row.bucket_start,
         last_observed_at: row.last_observed_at,
