@@ -759,8 +759,10 @@ mod tests {
     }
 
     async fn negative_verdict_public_insight(state: &crate::http::AppState) -> Value {
+        state.public_networks_cache().clear();
         let response = crate::http::public::public_networks(
             axum::extract::State(state.clone()),
+            axum::http::HeaderMap::new(),
             axum::Extension(crate::http::RequestId::for_test()),
         )
         .await;

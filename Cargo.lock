@@ -3654,6 +3654,7 @@ dependencies = [
  "axum",
  "axum-server",
  "clap",
+ "flate2",
  "hmac",
  "ipnet",
  "jiff",

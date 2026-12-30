@@ -47,12 +47,9 @@ use tower_http::set_header::SetResponseHeaderLayer;
 use crate::auth::{
     AuthConfig, LOGIN_IP_MAX_ATTEMPTS, LOGIN_MAX_ATTEMPTS, LOGIN_RATE_LIMIT_WINDOW,
     LoginAuditThrottle, RateLimiter, SessionError, SessionInfo, authenticate_token, cookie_value,
-    has_owner,
 };
 use crate::database::ServerDatabase;
-use crate::enrollment::{
-    ENROLL_MAX_ATTEMPTS, ENROLL_RATE_LIMIT_WINDOW, authenticate_agent_credential,
-};
+use crate::enrollment::{ENROLL_MAX_ATTEMPTS, ENROLL_RATE_LIMIT_WINDOW};
 use crate::http::realtime::RealtimeHub;
 use crate::http::write_fence::WriteFences;
 
@@ -502,6 +499,8 @@ pub struct AppState {
     geo_refresh: crate::geo_refresh::GeoRefreshRegistry,
     pub(crate) public_realtime: RealtimeHub<PublicResource>,
     pub(crate) admin_realtime: RealtimeHub<AdminResource>,
+    public_networks_cache: Arc<crate::public_projection::PublicNetworksCache>,
+    public_metrics_cache: Arc<crate::public_projection::PublicMetricsCache>,
     metrics: crate::metrics::MetricsRegistry,
     capacity: Arc<crate::capacity::CapacityProtection>,
     /// Serializes the read-then-write invariants that share a subject per
@@ -679,6 +678,8 @@ impl AppState {
             geo_refresh: crate::geo_refresh::GeoRefreshRegistry::default(),
             public_realtime: RealtimeHub::with_connection_limit(sse_connection_limit.clone()),
             admin_realtime: RealtimeHub::with_connection_limit(sse_connection_limit),
+            public_networks_cache: Arc::new(crate::public_projection::PublicNetworksCache::new()),
+            public_metrics_cache: Arc::new(crate::public_projection::PublicMetricsCache::new()),
             metrics: crate::metrics::MetricsRegistry::new(),
             capacity,
             write_fences: Arc::new(WriteFences::new()),
@@ -783,6 +784,14 @@ impl AppState {
 
     pub(crate) fn admin_realtime(&self) -> RealtimeHub<AdminResource> {
         self.admin_realtime.clone()
+    }
+
+    pub(crate) fn public_networks_cache(&self) -> &crate::public_projection::PublicNetworksCache {
+        &self.public_networks_cache
+    }
+
+    pub(crate) fn public_metrics_cache(&self) -> &crate::public_projection::PublicMetricsCache {
+        &self.public_metrics_cache
     }
 
     #[cfg(test)]
@@ -1507,7 +1516,11 @@ async fn session_guard(
             return next.run(request).await;
         }
         if guest_readable_path(&path) {
-            match crate::auth::site_access_mode(state.db()).await {
+            match state
+                .db()
+                .site_access_mode_cached(crate::database::AUTH_CACHE_TTL)
+                .await
+            {
                 Ok(crate::auth::SiteAccessMode::Public) => guest_allowed = true,
                 Ok(crate::auth::SiteAccessMode::Private) => {}
                 Err(error) => {
@@ -1533,7 +1546,18 @@ async fn session_guard(
             "authentication required",
         );
     };
-    match authenticate_token(state.db(), state.auth(), token).await {
+    let auth_result = if request.method() == Method::GET || request.method() == Method::HEAD {
+        crate::auth::authenticate_token_cached(
+            state.db(),
+            state.auth(),
+            token,
+            crate::database::AUTH_CACHE_TTL,
+        )
+        .await
+    } else {
+        authenticate_token(state.db(), state.auth(), token).await
+    };
+    match auth_result {
         Ok(session) => {
             request
                 .extensions_mut()
@@ -1629,7 +1653,11 @@ pub(crate) async fn agent_group_guard(
             "agent authentication requires TLS or a trusted HTTPS proxy",
         );
     }
-    match has_owner(state.db()).await {
+    match state
+        .db()
+        .has_owner_cached(crate::database::AUTH_CACHE_TTL)
+        .await
+    {
         Ok(true) => {}
         Ok(false) => {
             return session_error_response(
@@ -1666,7 +1694,14 @@ pub(crate) async fn agent_group_guard(
             "an agent credential is required",
         );
     };
-    match authenticate_agent_credential(state.db(), &state.auth().pepper, token).await {
+    match crate::enrollment::authenticate_agent_credential_cached(
+        state.db(),
+        &state.auth().pepper,
+        token,
+        crate::database::AUTH_CACHE_TTL,
+    )
+    .await
+    {
         Ok(Some(auth)) => {
             request
                 .extensions_mut()
@@ -4644,6 +4679,7 @@ mod tests {
         .execute(state.db().pool())
         .await
         .unwrap();
+        state.db().notify_auth_changed();
 
         // Anonymous GETs of the read projection are now allowed.
         let (status, body) =
@@ -4664,6 +4700,7 @@ mod tests {
         .execute(state.db().pool())
         .await
         .unwrap();
+        state.db().notify_auth_changed();
         let (status, body) =
             json(get(build_app(state.clone()), "/api/public/v1/networks").await).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
@@ -4727,6 +4764,7 @@ mod tests {
         .execute(state.db().pool())
         .await
         .unwrap();
+        state.db().notify_auth_changed();
         let (status, body) = json(get(build_app(state.clone()), uri).await).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["balance"], "138179.543005858536");
@@ -4782,6 +4820,7 @@ mod tests {
         .execute(state.db().pool())
         .await
         .unwrap();
+        state.db().notify_auth_changed();
 
         let app = build_app(state.clone());
         let cookie = login_cookie(app.clone())
@@ -4806,6 +4845,7 @@ mod tests {
         .execute(state.db().pool())
         .await
         .unwrap();
+        state.db().notify_auth_changed();
         state
             .public_realtime()
             .publish(PublicResource::Network, None::<String>);
@@ -4859,6 +4899,7 @@ mod tests {
         .execute(state.db().pool())
         .await
         .unwrap();
+        state.db().notify_auth_changed();
 
         let request = Request::builder()
             .uri("/api/public/v1/networks")
@@ -4877,6 +4918,7 @@ mod tests {
             .execute(state.db().pool())
             .await
             .unwrap();
+        state.db().notify_auth_changed();
         let request = Request::builder()
             .uri("/api/public/v1/networks")
             .header(header::COOKIE, &cookie)
@@ -4947,5 +4989,54 @@ mod tests {
         assert_eq!(reopened.status(), StatusCode::OK);
         drop(reopened);
         drop(admin_body);
+    }
+
+    #[tokio::test]
+    async fn session_cache_hits_and_invalidates_immediately_on_logout() {
+        let (_db_dir, _web_dir, state) = test_state().await;
+        seed_owner(&state).await;
+        let app = build_app(state.clone());
+
+        let login_response = app.clone().oneshot(login_request()).await.unwrap();
+        assert_eq!(login_response.status(), StatusCode::OK);
+        let cookie = login_response.headers()[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+        let (_, login_body) = json(login_response).await;
+        let csrf = login_body["csrfToken"].as_str().unwrap().to_owned();
+
+        for _ in 0..2 {
+            let req = Request::builder()
+                .uri("/api/public/v1/networks")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+        }
+        assert_eq!(state.db().session_auth_db_checks(), 1);
+
+        let logout_req = Request::builder()
+            .method("POST")
+            .uri("/api/public/v1/logout")
+            .header(header::COOKIE, &cookie)
+            .header(header::ORIGIN, "http://127.0.0.1:8080")
+            .header("x-csrf-token", csrf)
+            .body(Body::empty())
+            .unwrap();
+        let logout_resp = app.clone().oneshot(logout_req).await.unwrap();
+        assert_eq!(logout_resp.status(), StatusCode::NO_CONTENT);
+
+        let after = Request::builder()
+            .uri("/api/public/v1/networks")
+            .header(header::COOKIE, &cookie)
+            .body(Body::empty())
+            .unwrap();
+        let after_resp = app.oneshot(after).await.unwrap();
+        assert_eq!(after_resp.status(), StatusCode::UNAUTHORIZED);
     }
 }

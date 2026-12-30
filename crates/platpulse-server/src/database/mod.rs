@@ -13,7 +13,9 @@
 //! repositories or a hidden write queue.
 
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
 
@@ -492,6 +494,13 @@ enum Backend {
     Postgres(postgres::PostgresBackend),
 }
 
+/// Default TTL for in-process write-through auth and setup caches. Domain
+/// mutations invalidate these caches immediately via `notify_auth_changed` /
+/// `notify_agent_auth_changed`; the short TTL bounds any out-of-band change.
+pub(crate) const AUTH_CACHE_TTL: Duration = Duration::from_secs(2);
+
+const MAX_AUTH_CACHE_ENTRIES: usize = 1024;
+
 /// Cached result of checking whether Guest access (anonymous Home) is open.
 /// Only an authoritative `Public` verdict is cached; `Private` and database
 /// errors never stay cached so outages retry and revocations take effect.
@@ -500,6 +509,53 @@ struct CachedGuestAuth {
     checked_at: tokio::time::Instant,
     epoch: u64,
     open: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CachedSiteAccessMode {
+    mode: crate::auth::SiteAccessMode,
+    epoch: u64,
+    fetched_at: tokio::time::Instant,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CachedHasOwner {
+    epoch: u64,
+    fetched_at: tokio::time::Instant,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CachedAgentCredential {
+    pub(crate) agent_id: String,
+    pub(crate) credential_digest: Vec<u8>,
+    pub(crate) revoke_after: Option<time::OffsetDateTime>,
+    epoch: u64,
+    fetched_at: tokio::time::Instant,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CachedSessionEntry {
+    pub(crate) user_id: String,
+    pub(crate) username: String,
+    pub(crate) role: String,
+    pub(crate) token_digest: Vec<u8>,
+    pub(crate) csrf_token_digest: Vec<u8>,
+    pub(crate) created_at: time::OffsetDateTime,
+    pub(crate) last_seen_at: time::OffsetDateTime,
+    pub(crate) expires_at: time::OffsetDateTime,
+    epoch: u64,
+    fetched_at: tokio::time::Instant,
+}
+
+pub(crate) struct CachedSessionFields {
+    pub(crate) user_id: String,
+    pub(crate) username: String,
+    pub(crate) role: String,
+    pub(crate) token_digest: Vec<u8>,
+    pub(crate) csrf_token_digest: Vec<u8>,
+    pub(crate) created_at: time::OffsetDateTime,
+    pub(crate) last_seen_at: time::OffsetDateTime,
+    pub(crate) expires_at: time::OffsetDateTime,
 }
 
 /// An initialized Server database whose writes are serialized by one pool
@@ -522,8 +578,19 @@ pub struct ServerDatabase {
     /// Coalesced Guest access verdict shared across concurrent SSE streams so
     /// a burst of invalidations triggers at most one DB query per TTL window.
     guest_auth_cache: tokio::sync::Mutex<Option<CachedGuestAuth>>,
+    site_access_mode_cache: std::sync::RwLock<Option<CachedSiteAccessMode>>,
+    site_access_mode_refresh: tokio::sync::Mutex<()>,
+    has_owner_cache: std::sync::RwLock<Option<CachedHasOwner>>,
+    has_owner_refresh: tokio::sync::Mutex<()>,
+    agent_auth_epoch: AtomicU64,
+    agent_credential_cache: std::sync::RwLock<HashMap<String, CachedAgentCredential>>,
+    session_cache: std::sync::RwLock<HashMap<String, CachedSessionEntry>>,
     #[cfg(test)]
-    guest_auth_db_checks: std::sync::atomic::AtomicU64,
+    guest_auth_db_checks: AtomicU64,
+    #[cfg(test)]
+    agent_auth_db_checks: AtomicU64,
+    #[cfg(test)]
+    session_auth_db_checks: AtomicU64,
 }
 
 impl ServerDatabase {
@@ -613,8 +680,19 @@ impl ServerDatabase {
                     inventory_cutover,
                     auth_epoch,
                     guest_auth_cache: tokio::sync::Mutex::new(None),
+                    site_access_mode_cache: std::sync::RwLock::new(None),
+                    site_access_mode_refresh: tokio::sync::Mutex::new(()),
+                    has_owner_cache: std::sync::RwLock::new(None),
+                    has_owner_refresh: tokio::sync::Mutex::new(()),
+                    agent_auth_epoch: AtomicU64::new(0),
+                    agent_credential_cache: std::sync::RwLock::new(HashMap::new()),
+                    session_cache: std::sync::RwLock::new(HashMap::new()),
                     #[cfg(test)]
-                    guest_auth_db_checks: std::sync::atomic::AtomicU64::new(0),
+                    guest_auth_db_checks: AtomicU64::new(0),
+                    #[cfg(test)]
+                    agent_auth_db_checks: AtomicU64::new(0),
+                    #[cfg(test)]
+                    session_auth_db_checks: AtomicU64::new(0),
                 })
             }
             Err(error) => {
@@ -825,12 +903,268 @@ impl ServerDatabase {
         }
     }
 
+    /// Current in-process auth epoch.
+    pub(crate) fn auth_epoch(&self) -> u64 {
+        *self.auth_epoch.borrow()
+    }
+
     /// Advance the in-process auth epoch after a committed session, user,
-    /// or Site Access Mode mutation so bound SSE streams re-verify immediately.
+    /// or Site Access Mode mutation so cached auth verdicts invalidate and
+    /// bound SSE streams re-verify immediately.
     pub(crate) fn notify_auth_changed(&self) {
         self.auth_epoch.send_modify(|epoch| {
             *epoch = epoch.wrapping_add(1);
         });
+        *self
+            .site_access_mode_cache
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        *self
+            .has_owner_cache
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        self.session_cache
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+    }
+
+    /// Current in-process Agent credential epoch.
+    pub(crate) fn agent_auth_epoch(&self) -> u64 {
+        self.agent_auth_epoch.load(Ordering::Acquire)
+    }
+
+    /// Advance the Agent credential epoch and clear cached credentials after
+    /// any committed enrollment, recovery, rotation, revocation, or removal.
+    pub(crate) fn notify_agent_auth_changed(&self) {
+        self.agent_auth_epoch.fetch_add(1, Ordering::AcqRel);
+        self.agent_credential_cache
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+    }
+
+    /// Read Site Access Mode through a short-TTL epoch-invalidated cache.
+    /// Database errors are never cached.
+    pub(crate) async fn site_access_mode_cached(
+        &self,
+        ttl: Duration,
+    ) -> Result<crate::auth::SiteAccessMode, sqlx::Error> {
+        let current_epoch = self.auth_epoch();
+        if let Some(entry) = *self
+            .site_access_mode_cache
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            && entry.epoch == current_epoch
+            && entry.fetched_at.elapsed() < ttl
+        {
+            return Ok(entry.mode);
+        }
+        let _guard = self.site_access_mode_refresh.lock().await;
+        let current_epoch = self.auth_epoch();
+        if let Some(entry) = *self
+            .site_access_mode_cache
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            && entry.epoch == current_epoch
+            && entry.fetched_at.elapsed() < ttl
+        {
+            return Ok(entry.mode);
+        }
+        let mode = crate::auth::site_access_mode(self).await?;
+        let after_epoch = self.auth_epoch();
+        if after_epoch == current_epoch {
+            *self
+                .site_access_mode_cache
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(CachedSiteAccessMode {
+                mode,
+                epoch: after_epoch,
+                fetched_at: tokio::time::Instant::now(),
+            });
+        }
+        Ok(mode)
+    }
+
+    /// Read whether at least one enabled Owner exists through a short-TTL
+    /// epoch-invalidated cache. Only `Ok(true)` is cached so initial setup
+    /// and database failures bypass the cache immediately.
+    pub(crate) async fn has_owner_cached(&self, ttl: Duration) -> Result<bool, sqlx::Error> {
+        let current_epoch = self.auth_epoch();
+        if let Some(entry) = *self
+            .has_owner_cache
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            && entry.epoch == current_epoch
+            && entry.fetched_at.elapsed() < ttl
+        {
+            return Ok(true);
+        }
+        let _guard = self.has_owner_refresh.lock().await;
+        let current_epoch = self.auth_epoch();
+        if let Some(entry) = *self
+            .has_owner_cache
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            && entry.epoch == current_epoch
+            && entry.fetched_at.elapsed() < ttl
+        {
+            return Ok(true);
+        }
+        let has = crate::auth::has_owner(self).await?;
+        if has {
+            let after_epoch = self.auth_epoch();
+            if after_epoch == current_epoch {
+                *self
+                    .has_owner_cache
+                    .write()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(CachedHasOwner {
+                    epoch: after_epoch,
+                    fetched_at: tokio::time::Instant::now(),
+                });
+            }
+        } else {
+            *self
+                .has_owner_cache
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        }
+        Ok(has)
+    }
+
+    pub(crate) fn cached_agent_credential(
+        &self,
+        credential_id: &str,
+        ttl: Duration,
+    ) -> Option<CachedAgentCredential> {
+        let epoch = self.agent_auth_epoch();
+        let cache = self
+            .agent_credential_cache
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache
+            .get(credential_id)
+            .filter(|entry| entry.epoch == epoch && entry.fetched_at.elapsed() < ttl)
+            .cloned()
+    }
+
+    pub(crate) fn cache_agent_credential(
+        &self,
+        credential_id: String,
+        agent_id: String,
+        credential_digest: Vec<u8>,
+        revoke_after: Option<time::OffsetDateTime>,
+        expected_epoch: u64,
+    ) {
+        if self.agent_auth_epoch() != expected_epoch {
+            return;
+        }
+        let mut cache = self
+            .agent_credential_cache
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.agent_auth_epoch() != expected_epoch {
+            return;
+        }
+        if !cache.contains_key(&credential_id) && cache.len() >= MAX_AUTH_CACHE_ENTRIES {
+            cache.clear();
+        }
+        cache.insert(
+            credential_id,
+            CachedAgentCredential {
+                agent_id,
+                credential_digest,
+                revoke_after,
+                epoch: expected_epoch,
+                fetched_at: tokio::time::Instant::now(),
+            },
+        );
+    }
+
+    pub(crate) fn evict_agent_credential(&self, credential_id: &str) {
+        self.agent_credential_cache
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(credential_id);
+    }
+
+    pub(crate) fn cached_session(
+        &self,
+        session_id: &str,
+        ttl: Duration,
+    ) -> Option<CachedSessionEntry> {
+        let epoch = self.auth_epoch();
+        let cache = self
+            .session_cache
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache
+            .get(session_id)
+            .filter(|entry| entry.epoch == epoch && entry.fetched_at.elapsed() < ttl)
+            .cloned()
+    }
+
+    pub(crate) fn cache_session(
+        &self,
+        session_id: String,
+        fields: CachedSessionFields,
+        expected_epoch: u64,
+    ) {
+        if self.auth_epoch() != expected_epoch {
+            return;
+        }
+        let mut cache = self
+            .session_cache
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.auth_epoch() != expected_epoch {
+            return;
+        }
+        if !cache.contains_key(&session_id) && cache.len() >= MAX_AUTH_CACHE_ENTRIES {
+            cache.clear();
+        }
+        cache.insert(
+            session_id,
+            CachedSessionEntry {
+                user_id: fields.user_id,
+                username: fields.username,
+                role: fields.role,
+                token_digest: fields.token_digest,
+                csrf_token_digest: fields.csrf_token_digest,
+                created_at: fields.created_at,
+                last_seen_at: fields.last_seen_at,
+                expires_at: fields.expires_at,
+                epoch: expected_epoch,
+                fetched_at: tokio::time::Instant::now(),
+            },
+        );
+    }
+
+    pub(crate) fn evict_session(&self, session_id: &str) {
+        self.session_cache
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(session_id);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_agent_auth_db_check(&self) {
+        self.agent_auth_db_checks.fetch_add(1, Ordering::AcqRel);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn agent_auth_db_checks(&self) -> u64 {
+        self.agent_auth_db_checks.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_session_auth_db_check(&self) {
+        self.session_auth_db_checks.fetch_add(1, Ordering::AcqRel);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn session_auth_db_checks(&self) -> u64 {
+        self.session_auth_db_checks.load(Ordering::Acquire)
     }
 
     /// Subscribe to in-process auth/access-mode changes.

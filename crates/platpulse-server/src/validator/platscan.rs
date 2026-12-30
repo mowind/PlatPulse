@@ -737,8 +737,10 @@ mod tests {
         .unwrap();
 
         async fn public_network(state: &crate::http::AppState) -> Value {
+            state.public_networks_cache().clear();
             let response = crate::http::public::public_networks(
                 State(state.clone()),
+                axum::http::HeaderMap::new(),
                 axum::Extension(crate::http::RequestId::for_test()),
             )
             .await;
@@ -904,8 +906,10 @@ mod tests {
         .unwrap();
 
         async fn public_network(state: &crate::http::AppState) -> Value {
+            state.public_networks_cache().clear();
             let response = crate::http::public::public_networks(
                 State(state.clone()),
+                axum::http::HeaderMap::new(),
                 axum::Extension(crate::http::RequestId::for_test()),
             )
             .await;

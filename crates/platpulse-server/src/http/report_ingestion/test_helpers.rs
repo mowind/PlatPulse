@@ -143,6 +143,7 @@ pub(super) async fn body_json(response: axum::response::Response) -> serde_json:
 pub(super) async fn public_home_node(state: &AppState, node_id: &str) -> serde_json::Value {
     let response = crate::http::public::public_networks(
         State(state.clone()),
+        axum::http::HeaderMap::new(),
         axum::Extension(crate::http::RequestId::for_test()),
     )
     .await;

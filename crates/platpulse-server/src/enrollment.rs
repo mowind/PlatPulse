@@ -509,6 +509,7 @@ pub async fn recover(
     .await?;
 
     transaction.commit().await?;
+    db.notify_agent_auth_changed();
     Ok(RecoveredAgent {
         agent_id: row.agent_id,
         agent_epoch: new_epoch,
@@ -635,6 +636,7 @@ pub async fn enroll(
     .await?;
 
     transaction.commit().await?;
+    db.notify_agent_auth_changed();
     Ok(EnrolledAgent {
         agent_id,
         agent_epoch,
@@ -667,9 +669,54 @@ pub async fn authenticate_agent_credential(
     pepper: &Pepper,
     token: &str,
 ) -> Result<Option<AgentAuthInfo>, sqlx::Error> {
+    authenticate_agent_credential_inner(db, pepper, token, None).await
+}
+
+/// Authenticate a presented Agent Credential using the short-TTL in-process
+/// cache for valid credentials. Constant-time HMAC verification and
+/// `revoke_after` deadline enforcement always run in Rust. Revoked,
+/// expired, unknown, and error verdicts are never cached.
+pub(crate) async fn authenticate_agent_credential_cached(
+    db: &ServerDatabase,
+    pepper: &Pepper,
+    token: &str,
+    ttl: Duration,
+) -> Result<Option<AgentAuthInfo>, sqlx::Error> {
     let Some((credential_id, full_token)) = split_kind_token(token, AGENT_CREDENTIAL_PREFIX) else {
         return Ok(None);
     };
+    if let Some(entry) = db.cached_agent_credential(credential_id, ttl) {
+        let expected_digest = pepper.hmac_digest(full_token.as_bytes());
+        if !bool::from(expected_digest.ct_eq(&entry.credential_digest)) {
+            return Ok(None);
+        }
+        if entry
+            .revoke_after
+            .is_some_and(|deadline| now_utc() >= deadline)
+        {
+            db.evict_agent_credential(credential_id);
+            return Ok(None);
+        }
+        return Ok(Some(AgentAuthInfo {
+            agent_id: entry.agent_id,
+            credential_id: credential_id.to_owned(),
+        }));
+    }
+    let before_epoch = db.agent_auth_epoch();
+    authenticate_agent_credential_inner(db, pepper, token, Some(before_epoch)).await
+}
+
+async fn authenticate_agent_credential_inner(
+    db: &ServerDatabase,
+    pepper: &Pepper,
+    token: &str,
+    cache_epoch: Option<u64>,
+) -> Result<Option<AgentAuthInfo>, sqlx::Error> {
+    let Some((credential_id, full_token)) = split_kind_token(token, AGENT_CREDENTIAL_PREFIX) else {
+        return Ok(None);
+    };
+    #[cfg(test)]
+    db.record_agent_auth_db_check();
     let Some(row) = sqlx::query_as::<_, CredentialRow>(
         "SELECT c.credential_digest, c.revoked_at, c.revoke_after, a.agent_id
          FROM agent_credentials c JOIN agents a ON a.agent_id = c.agent_id
@@ -691,12 +738,26 @@ pub async fn authenticate_agent_credential(
     // Overlap windows are enforced lazily at authentication time: a
     // rotated-out credential stops working at its `revoke_after` instant
     // even without an explicit revoke. Fail closed on unparseable values.
-    if row
-        .revoke_after
-        .as_deref()
-        .is_some_and(|after| parse_rfc3339(after).is_none_or(|deadline| now_utc() >= deadline))
-    {
-        return Ok(None);
+    let revoke_after = match row.revoke_after.as_deref() {
+        Some(after) => {
+            let Some(deadline) = parse_rfc3339(after) else {
+                return Ok(None);
+            };
+            if now_utc() >= deadline {
+                return Ok(None);
+            }
+            Some(deadline)
+        }
+        None => None,
+    };
+    if let Some(expected_epoch) = cache_epoch {
+        db.cache_agent_credential(
+            credential_id.to_owned(),
+            row.agent_id.clone(),
+            row.credential_digest,
+            revoke_after,
+            expected_epoch,
+        );
     }
     Ok(Some(AgentAuthInfo {
         agent_id: row.agent_id,
@@ -846,6 +907,7 @@ pub async fn rotate_agent_credential(
     )
     .await?;
     transaction.commit().await?;
+    db.notify_agent_auth_changed();
     Ok(RotatedCredential {
         agent_id: agent_id.to_owned(),
         credential_id,
@@ -946,6 +1008,7 @@ pub async fn revoke_agent_credential(
     )
     .await?;
     transaction.commit().await?;
+    db.notify_agent_auth_changed();
     Ok(RevokedCredential {
         agent_id: agent_id.to_owned(),
         credential_id: credential_id.to_owned(),
@@ -2082,5 +2145,55 @@ mod tests {
             recover(&db, &pepper, &revoked_recover.token).await,
             Err(RecoveryError::Invalid)
         );
+    }
+
+    #[tokio::test]
+    async fn agent_credential_cache_hits_and_revocation_takes_effect_immediately() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = test_db(dir.path()).await;
+        let pepper = test_pepper(dir.path());
+        let enroll_tok =
+            create_enrollment_token(&db, &pepper, None, ENROLLMENT_TOKEN_DEFAULT_LIFETIME)
+                .await
+                .unwrap();
+        let enrolled = enroll(&db, &pepper, &enroll_tok.token).await.unwrap();
+        let (credential_id, _) =
+            split_kind_token(&enrolled.credential, AGENT_CREDENTIAL_PREFIX).unwrap();
+
+        let ttl = Duration::from_secs(60);
+        let first = authenticate_agent_credential_cached(&db, &pepper, &enrolled.credential, ttl)
+            .await
+            .unwrap();
+        assert!(first.is_some());
+        assert_eq!(db.agent_auth_db_checks(), 1);
+
+        // Cache hit avoids querying the database.
+        let second = authenticate_agent_credential_cached(&db, &pepper, &enrolled.credential, ttl)
+            .await
+            .unwrap();
+        assert_eq!(second, first);
+        assert_eq!(db.agent_auth_db_checks(), 1);
+
+        // Constant-time HMAC verification still runs on cache hit.
+        let forged = format!("{AGENT_CREDENTIAL_PREFIX}{credential_id}_forged_secret");
+        assert!(
+            authenticate_agent_credential_cached(&db, &pepper, &forged, ttl)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(db.agent_auth_db_checks(), 1);
+
+        // Revoking immediately invalidates the cache without waiting for TTL.
+        revoke_agent_credential(&db, None, &enrolled.agent_id, credential_id)
+            .await
+            .unwrap();
+        assert!(
+            authenticate_agent_credential_cached(&db, &pepper, &enrolled.credential, ttl)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(db.agent_auth_db_checks(), 2);
     }
 }

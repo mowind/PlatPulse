@@ -904,6 +904,7 @@ async fn insert_human_user(
     .await?;
 
     transaction.commit().await?;
+    db.notify_auth_changed();
     Ok(user_id)
 }
 
@@ -1083,10 +1084,64 @@ pub async fn authenticate_token(
     config: &AuthConfig,
     token: &str,
 ) -> Result<SessionInfo, SessionError> {
+    authenticate_token_inner(db, config, token, None).await
+}
+
+/// Authenticate a presented session token using the short-TTL in-process
+/// cache for valid sessions. Constant-time HMAC verification of both the
+/// session token and CSRF token always runs in Rust, and expired or invalid
+/// entries fall back to the authoritative database path (never cached).
+pub(crate) async fn authenticate_token_cached(
+    db: &ServerDatabase,
+    config: &AuthConfig,
+    token: &str,
+    ttl: Duration,
+) -> Result<SessionInfo, SessionError> {
+    let Some((token_id, full_token)) = split_token(token) else {
+        return Err(SessionError::Invalid);
+    };
+    if let Some(entry) = db.cached_session(token_id, ttl) {
+        let expected_digest = config.pepper.hmac_digest(full_token.as_bytes());
+        if !bool::from(expected_digest.ct_eq(&entry.token_digest)) {
+            return Err(SessionError::Invalid);
+        }
+        let csrf_token = derive_csrf_token(config, full_token);
+        let expected_csrf_digest = config.pepper.hmac_digest(csrf_token.as_bytes());
+        if !bool::from(expected_csrf_digest.ct_eq(&entry.csrf_token_digest)) {
+            return Err(SessionError::Invalid);
+        }
+        if now_utc() <= entry.expires_at {
+            return Ok(SessionInfo {
+                session_id: token_id.to_owned(),
+                user_id: entry.user_id,
+                username: entry.username,
+                role: entry.role,
+                created_at: entry.created_at,
+                last_seen_at: entry.last_seen_at,
+                expires_at: entry.expires_at,
+                csrf_token,
+            });
+        }
+        // Expired in cache: evict and run the authoritative path so durable
+        // lazy expiry happens.
+        db.evict_session(token_id);
+    }
+    let before_epoch = db.auth_epoch();
+    authenticate_token_inner(db, config, token, Some(before_epoch)).await
+}
+
+async fn authenticate_token_inner(
+    db: &ServerDatabase,
+    config: &AuthConfig,
+    token: &str,
+    cache_epoch: Option<u64>,
+) -> Result<SessionInfo, SessionError> {
     let Some((token_id, full_token)) = split_token(token) else {
         return Err(SessionError::Invalid);
     };
 
+    #[cfg(test)]
+    db.record_session_auth_db_check();
     let Some(row) = sqlx::query_as::<_, SessionRow>(
         "SELECT s.session_id, s.token_digest, s.csrf_token_digest, s.created_at, s.last_seen_at, s.expires_at, s.revoked_at, u.user_id, u.username, u.role, u.disabled_at
          FROM sessions s JOIN users u ON u.user_id = s.user_id WHERE s.session_id = $1",
@@ -1148,12 +1203,29 @@ pub async fn authenticate_token(
         })?;
         return Err(SessionError::Expired);
     }
+    let created_at = parse_rfc3339(&row.created_at).unwrap_or(now);
+    if let Some(expected_epoch) = cache_epoch {
+        db.cache_session(
+            row.session_id.clone(),
+            crate::database::CachedSessionFields {
+                user_id: row.user_id.clone(),
+                username: row.username.clone(),
+                role: row.role.clone(),
+                token_digest: row.token_digest,
+                csrf_token_digest: row.csrf_token_digest,
+                created_at,
+                last_seen_at,
+                expires_at,
+            },
+            expected_epoch,
+        );
+    }
     Ok(SessionInfo {
         session_id: row.session_id,
         user_id: row.user_id,
         username: row.username,
         role: row.role,
-        created_at: parse_rfc3339(&row.created_at).unwrap_or(now),
+        created_at,
         last_seen_at,
         expires_at,
         csrf_token,
