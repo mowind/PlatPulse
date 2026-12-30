@@ -524,10 +524,10 @@ pub(crate) async fn admit_with_preload<I: ReportInventory>(
             let prune_nids: Vec<&str> = candidate_node_ids
                 .iter()
                 .filter(|nid| {
-                    !cached_block_states
+                    cached_block_states
                         .get(*nid)
                         .and_then(|c| c.identity_min_retained_until.as_deref())
-                        .is_some_and(|min_ru| min_ru >= received_at)
+                        .is_none_or(|min_ru| min_ru < received_at)
                 })
                 .map(String::as_str)
                 .collect();
