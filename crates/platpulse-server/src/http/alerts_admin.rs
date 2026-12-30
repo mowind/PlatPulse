@@ -1144,6 +1144,7 @@ pub(crate) async fn update_alert_rule(
             if let Err(error) = tx.commit().await {
                 return storage_failure(&state, &request_id.0, &error);
             }
+            state.ingestion_cache().clear_alert_states();
             state
                 .admin_realtime()
                 .publish(AdminResource::Alerts, None::<String>);
@@ -1688,6 +1689,7 @@ pub(crate) async fn upsert_rule_override(
             if let Err(error) = tx.commit().await {
                 return storage_failure(&state, &request_id.0, &error);
             }
+            state.ingestion_cache().clear_alert_states();
             state
                 .admin_realtime()
                 .publish(AdminResource::Alerts, None::<String>);
@@ -1853,6 +1855,7 @@ pub(crate) async fn delete_rule_override(
             if let Err(error) = tx.commit().await {
                 return storage_failure(&state, &request_id.0, &error);
             }
+            state.ingestion_cache().clear_alert_states();
             state
                 .admin_realtime()
                 .publish(AdminResource::Alerts, None::<String>);

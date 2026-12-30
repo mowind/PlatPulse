@@ -399,20 +399,51 @@ pub async fn record_state(
 /// transaction. Pure steady-state unchanged observations (past high-water mark,
 /// inside cutoff, within the anchor interval) collapse into one batched ledger
 /// upsert; every other delivery delegates to [`record_state`].
+/// Output of [`record_state_batch_with_cache`] for transactional post-commit apply.
+/// Cached per-component ledger and retained state for one Node.
+pub(crate) type CachedNodeStateMap =
+    std::collections::HashMap<String, (StateLedger, RetainedState)>;
+
+#[derive(Debug, Default)]
+pub(crate) struct StateBatchCacheOutput {
+    pub(crate) updated: Vec<(String, CachedNodeStateMap)>,
+    pub(crate) evicted: Vec<String>,
+}
+
+#[cfg(test)]
 pub async fn record_state_batch(
     tx: &mut Transaction<'_, Any>,
     history: &HistoryGate,
     items: &[(&str, &str, StateObservation)],
     cutoff: &str,
 ) -> Result<(), sqlx::Error> {
+    let empty = std::collections::HashMap::new();
+    let _ = record_state_batch_with_cache(tx, history, items, cutoff, &empty).await?;
+    Ok(())
+}
+
+pub(crate) async fn record_state_batch_with_cache(
+    tx: &mut Transaction<'_, Any>,
+    history: &HistoryGate,
+    items: &[(&str, &str, StateObservation)],
+    cutoff: &str,
+    cached_by_node: &std::collections::HashMap<String, std::sync::Arc<CachedNodeStateMap>>,
+) -> Result<StateBatchCacheOutput, sqlx::Error> {
+    let mut cache_out = StateBatchCacheOutput::default();
     if items.is_empty() {
-        return Ok(());
+        return Ok(cache_out);
     }
     if matches!(history, HistoryGate::Paused { .. }) {
         for (node_id, component, observation) in items {
             record_state(tx, history, node_id, component, observation, cutoff).await?;
         }
-        return Ok(());
+        let mut evicted_seen = std::collections::HashSet::new();
+        for (node_id, _, _) in items {
+            if evicted_seen.insert(*node_id) {
+                cache_out.evicted.push((*node_id).to_owned());
+            }
+        }
+        return Ok(cache_out);
     }
 
     let mut node_ids: Vec<&str> = Vec::new();
@@ -426,7 +457,7 @@ pub async fn record_state_batch(
         *key_counts.entry((*node_id, *component)).or_insert(0) += 1;
     }
 
-    // 1. Batch-load existing state ledgers.
+    // 1. Reuse cached (StateLedger, RetainedState); query DB only for cache misses.
     #[derive(sqlx::FromRow)]
     struct StateLedgerRow {
         node_id: String,
@@ -436,7 +467,20 @@ pub async fn record_state_batch(
     }
     let mut ledgers: std::collections::HashMap<(String, String), StateLedger> =
         std::collections::HashMap::new();
-    for chunk in node_ids.chunks(500) {
+    let mut latest_obs: std::collections::HashMap<(String, String), RetainedState> =
+        std::collections::HashMap::new();
+    let mut missing_node_ids: Vec<&str> = Vec::new();
+    for &node_id in &node_ids {
+        if let Some(cached) = cached_by_node.get(node_id) {
+            for (component, (ledger, retained)) in cached.iter() {
+                ledgers.insert((node_id.to_owned(), component.clone()), ledger.clone());
+                latest_obs.insert((node_id.to_owned(), component.clone()), retained.clone());
+            }
+        } else {
+            missing_node_ids.push(node_id);
+        }
+    }
+    for chunk in missing_node_ids.chunks(500) {
         let ph = crate::database::placeholder_list(chunk.len());
         let sql = crate::database::bind_placeholders_owned(
             tx,
@@ -457,10 +501,8 @@ pub async fn record_state_batch(
         }
     }
 
-    // 2. Batch-load the latest observation row per (node_id, component).
-    let mut latest_obs: std::collections::HashMap<(String, String), RetainedState> =
-        std::collections::HashMap::new();
-    for chunk in node_ids.chunks(500) {
+    // 2. Batch-load the latest observation row per (node_id, component) for misses.
+    for chunk in missing_node_ids.chunks(500) {
         let ph = crate::database::placeholder_list(chunk.len());
         let sql = crate::database::bind_placeholders_owned(
             tx,
@@ -603,10 +645,61 @@ pub async fn record_state_batch(
     }
 
     // 5. Delegate slow items (first row, change, anchor, replay, correction).
+    let slow_nodes: std::collections::HashSet<&str> =
+        slow_items.iter().map(|(nid, _, _)| *nid).collect();
     for (node_id, component, observation) in slow_items {
         record_state(tx, history, node_id, component, observation, cutoff).await?;
     }
-    Ok(())
+
+    // 6. Build post-commit cache entries for pure fast-path Nodes.
+    for &node_id in &node_ids {
+        if slow_nodes.contains(node_id) {
+            cache_out.evicted.push(node_id.to_owned());
+            continue;
+        }
+        let mut node_map = std::collections::HashMap::new();
+        let mut complete = true;
+        for (nid, component, observation, observed_at, received_at) in &fast_updates {
+            if *nid != node_id {
+                continue;
+            }
+            let key = ((*nid).to_owned(), (*component).to_owned());
+            let (Some(mut ledger), Some(retained)) =
+                (ledgers.remove(&key), latest_obs.remove(&key))
+            else {
+                complete = false;
+                break;
+            };
+            if *observed_at < ledger.first_observed_at {
+                ledger.first_observed_at = observed_at.clone();
+            }
+            if *observed_at >= ledger.last_observed_at {
+                ledger.last_observed_at = observed_at.clone();
+                ledger.last_received_at = received_at.clone();
+                ledger.last_collection_state = observation.vector.collection_state.clone();
+                ledger.last_value_source = observation.vector.value_source.clone();
+                ledger.last_value_observed_at = observation.value_observed_at.clone();
+                ledger.last_error_code = observation.vector.error_code.clone();
+                ledger.last_syncing = observation.vector.syncing;
+            }
+            if *observed_at >= ledger.last_delivery_at {
+                ledger.last_delivery_at = observed_at.clone();
+            }
+            ledger.entry_count += 1;
+            node_map.insert((*component).to_owned(), (ledger, retained));
+        }
+        if complete && !node_map.is_empty() {
+            if let Some(prev) = cached_by_node.get(node_id) {
+                for (comp, pair) in prev.iter() {
+                    node_map.entry(comp.clone()).or_insert_with(|| pair.clone());
+                }
+            }
+            cache_out.updated.push((node_id.to_owned(), node_map));
+        } else {
+            cache_out.evicted.push(node_id.to_owned());
+        }
+    }
+    Ok(cache_out)
 }
 
 /// Entries one recorded-state release batch may remove.
@@ -813,7 +906,8 @@ async fn fetch_entry(
 }
 
 /// One retained row read as the state immediately before an instant.
-struct RetainedState {
+#[derive(Debug, Clone)]
+pub(crate) struct RetainedState {
     /// The instant that row recorded.
     observed_at: String,
     /// The state that row recorded.

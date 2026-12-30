@@ -10,8 +10,11 @@ mod identity;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use admission::{NodeAdmission, Refusal, admit};
+#[cfg(test)]
+pub(crate) use admission::admit;
+pub(crate) use admission::{NodeAdmission, Refusal, admit_with_preload};
 pub(crate) use compaction::compact;
+pub(crate) use identity::RegisteredNetworkIdentity;
 
 /// Open the part of an Agent-declared `unrecoverable_backfill` range the
 /// Server has not already settled (issue #281).
@@ -309,6 +312,7 @@ async fn mark_covered_ranges_batch(
         }
     }
 
+    let mut below_updates: Vec<(i64, i64)> = Vec::new();
     for &(node_id, first_height, last_height) in ranges {
         let below = below_by_node.get(node_id).copied();
         let above = above_by_node.get(node_id).copied();
@@ -331,14 +335,8 @@ async fn mark_covered_ranges_batch(
                 extended
             }
             (Some(below), None) => {
-                sqlx::query("UPDATE block_coverage_intervals SET last_height=$1, updated_at=$2 WHERE coverage_id=$3")
-                    .bind(last_height as i64)
-                    .bind(now_text)
-                    .bind(below)
-                    .execute(&mut **tx)
-                    .await?
-                    .rows_affected()
-                    == 1
+                below_updates.push((below, last_height as i64));
+                true
             }
             (None, Some((above, _))) => {
                 sqlx::query("UPDATE block_coverage_intervals SET first_height=$1, updated_at=$2 WHERE coverage_id=$3")
@@ -354,6 +352,65 @@ async fn mark_covered_ranges_batch(
         };
         if !extended {
             insert_covered_interval(tx, node_id, first_height, last_height, now_text).await?;
+        }
+    }
+    if below_updates.len() == 1 {
+        let (below, last_height) = below_updates[0];
+        let affected = sqlx::query("UPDATE block_coverage_intervals SET last_height=$1, updated_at=$2 WHERE coverage_id=$3")
+            .bind(last_height)
+            .bind(now_text)
+            .bind(below)
+            .execute(&mut **tx)
+            .await?
+            .rows_affected();
+        if affected != 1 {
+            if let Some(&(node_id, first_h, last_h)) = ranges
+                .iter()
+                .find(|(nid, _, _)| below_by_node.get(*nid).copied() == Some(below))
+            {
+                insert_covered_interval(tx, node_id, first_h, last_h, now_text).await?;
+            }
+        }
+    } else if below_updates.len() > 1 {
+        for chunk in below_updates.chunks(100) {
+            let whens = std::iter::repeat_n("WHEN ? THEN ?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let in_ph = crate::database::placeholder_list(chunk.len());
+            let sql = crate::database::bind_placeholders_owned(
+                tx,
+                format!(
+                    "UPDATE block_coverage_intervals SET last_height = CASE coverage_id {whens} END, updated_at = ? WHERE coverage_id IN ({in_ph})"
+                ),
+            );
+            let mut query = sqlx::query(&sql);
+            for &(coverage_id, last_height) in chunk {
+                query = query.bind(coverage_id).bind(last_height);
+            }
+            query = query.bind(now_text);
+            for &(coverage_id, _) in chunk {
+                query = query.bind(coverage_id);
+            }
+            let affected = query.execute(&mut **tx).await?.rows_affected();
+            if affected as usize != chunk.len() {
+                for &(below, last_height) in chunk {
+                    let ok = sqlx::query("UPDATE block_coverage_intervals SET last_height=$1, updated_at=$2 WHERE coverage_id=$3")
+                        .bind(last_height)
+                        .bind(now_text)
+                        .bind(below)
+                        .execute(&mut **tx)
+                        .await?
+                        .rows_affected()
+                        == 1;
+                    if !ok
+                        && let Some(&(node_id, first_h, last_h)) = ranges
+                            .iter()
+                            .find(|(nid, _, _)| below_by_node.get(*nid).copied() == Some(below))
+                    {
+                        insert_covered_interval(tx, node_id, first_h, last_h, now_text).await?;
+                    }
+                }
+            }
         }
     }
     Ok(())

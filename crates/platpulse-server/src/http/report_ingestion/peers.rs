@@ -1,8 +1,9 @@
 //! Peer presence history and the current Peer projection of a Node.
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
-use sqlx::{Any, FromRow, Transaction};
+use sqlx::{Any, Transaction};
 
 use crate::peer_history::PeerPresenceDelta;
 use platpulse_core::observation::{PeerDirection, PeerSnapshot};
@@ -27,19 +28,19 @@ pub(super) async fn save_peer_presence_with_preloaded(
     tx: &mut Transaction<'_, Any>,
     node_id: &str,
     snapshot: &PeerSnapshot,
-    redacted_ids: &[String],
+    redacted_ids: &[Cow<'_, str>],
     observed_at: &str,
     had_previous_successful_snapshot: bool,
     stored: &StoredPeerState,
-    open_peer_ids: &mut HashSet<String>,
-) -> Result<PeerPresenceDelta, sqlx::Error> {
+    open_peer_ids: &Arc<HashSet<String>>,
+) -> Result<(PeerPresenceDelta, Arc<HashSet<String>>), sqlx::Error> {
     // The first successful snapshot is the baseline. Presence intervals are
     // derived only from a difference between two successful snapshots.
     if !had_previous_successful_snapshot {
-        return Ok(PeerPresenceDelta::default());
+        return Ok((PeerPresenceDelta::default(), Arc::clone(open_peer_ids)));
     }
     let previous_peer_ids = &stored.peers;
-    let incoming: HashSet<&str> = redacted_ids.iter().map(String::as_str).collect();
+    let incoming: HashSet<&str> = redacted_ids.iter().map(Cow::as_ref).collect();
     let delta = PeerPresenceDelta {
         arrivals: incoming
             .iter()
@@ -53,12 +54,9 @@ pub(super) async fn save_peer_presence_with_preloaded(
 
     let mut client_name_cache: HashMap<&str, Option<String>> = HashMap::new();
     let mut newly_opened: Vec<String> = Vec::new();
-    // An interval is a snapshot of the arrival boundary. Once opened, its
-    // identity/operational fields do not change while the Peer remains
-    // present; a later changed snapshot is still the same connection.
     for (peer, safe_peer_id) in snapshot.peers.iter().zip(redacted_ids.iter()) {
-        if previous_peer_ids.contains_key(safe_peer_id.as_str())
-            || open_peer_ids.contains(safe_peer_id.as_str())
+        if previous_peer_ids.contains_key(safe_peer_id.as_ref())
+            || open_peer_ids.contains(safe_peer_id.as_ref())
         {
             continue;
         }
@@ -75,7 +73,7 @@ pub(super) async fn save_peer_presence_with_preloaded(
         };
         sqlx::query("INSERT INTO peer_presence_intervals (node_id, peer_id, direction, trusted, static_peer, consensus_peer, client_name, opened_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)")
             .bind(node_id)
-            .bind(safe_peer_id)
+            .bind(safe_peer_id.as_ref())
             .bind(direction)
             .bind(peer.trusted as i64)
             .bind(peer.static_peer as i64)
@@ -84,30 +82,34 @@ pub(super) async fn save_peer_presence_with_preloaded(
             .bind(observed_at)
             .execute(&mut **tx)
             .await?;
-        newly_opened.push(safe_peer_id.clone());
+        newly_opened.push(safe_peer_id.as_ref().to_owned());
     }
 
-    let closed_ids: Vec<String> = open_peer_ids
+    let closed_ids: Vec<&str> = open_peer_ids
         .iter()
         .filter(|peer_id| !incoming.contains(peer_id.as_str()))
-        .cloned()
+        .map(String::as_str)
         .collect();
     for peer_id in &closed_ids {
-        // Server timestamps are normally monotonic, but a wall-clock
-        // adjustment must not violate the interval ordering constraint.
         sqlx::query("UPDATE peer_presence_intervals SET closed_at=CASE WHEN opened_at > $1 THEN opened_at ELSE $2 END WHERE node_id=$3 AND peer_id=$4 AND closed_at IS NULL")
             .bind(observed_at)
             .bind(observed_at)
             .bind(node_id)
-            .bind(peer_id)
+            .bind(*peer_id)
             .execute(&mut **tx)
             .await?;
-        open_peer_ids.remove(peer_id);
+    }
+    if newly_opened.is_empty() && closed_ids.is_empty() {
+        return Ok((delta, Arc::clone(open_peer_ids)));
+    }
+    let mut updated = (**open_peer_ids).clone();
+    for peer_id in closed_ids {
+        updated.remove(peer_id);
     }
     for peer_id in newly_opened {
-        open_peer_ids.insert(peer_id);
+        updated.insert(peer_id);
     }
-    Ok(delta)
+    Ok((delta, Arc::new(updated)))
 }
 
 pub(super) async fn load_open_presence_batch(
@@ -155,15 +157,15 @@ pub(super) const RPC_INSERT_ROWS: usize = 200;
 /// the difference between two snapshots is a field comparison rather than a
 /// second query: [`StoredPeerState`] holds the rows the Server already has, and
 /// a row the snapshot no longer reports is exactly the row the write deletes.
-#[derive(Debug, Clone, PartialEq, Eq, FromRow)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct CurrentPeerRow {
     peer_id: String,
     remote_ip: Option<String>,
-    direction: String,
+    direction: &'static str,
     trusted: i64,
     static_peer: i64,
     consensus_peer: i64,
-    client_name: Option<String>,
+    client_name: Option<Arc<str>>,
     cbft_protocol_version: Option<i64>,
     cbft_highest_qc_block: Option<i64>,
     cbft_locked_block: Option<i64>,
@@ -246,11 +248,15 @@ pub(super) async fn load_stored_peers_batch(
                 CurrentPeerRow {
                     peer_id,
                     remote_ip,
-                    direction,
+                    direction: if direction == "inbound" {
+                        "inbound"
+                    } else {
+                        "outbound"
+                    },
                     trusted,
                     static_peer,
                     consensus_peer,
-                    client_name,
+                    client_name: client_name.map(Arc::from),
                     cbft_protocol_version,
                     cbft_highest_qc_block,
                     cbft_locked_block,
@@ -314,7 +320,7 @@ impl PeerWriteBatch {
                     .bind(node_id)
                     .bind(&peer.peer_id)
                     .bind(peer.remote_ip.as_deref())
-                    .bind(peer.direction.as_str())
+                    .bind(peer.direction)
                     .bind(peer.trusted)
                     .bind(peer.static_peer)
                     .bind(peer.consensus_peer)
@@ -359,130 +365,152 @@ pub(super) async fn diff_current_peers_into(
     tx: &mut Transaction<'_, Any>,
     node_id: &str,
     snapshot: &PeerSnapshot,
-    redacted_ids: &[String],
+    redacted_ids: &[Cow<'_, str>],
     stored: &StoredPeerState,
     batch: &mut PeerWriteBatch,
 ) -> Result<StoredPeerState, sqlx::Error> {
-    // The snapshot is reduced to the rows the Server can compare, keyed by Peer
-    // ID so the diff walks both sides in one pass. Deduplicate redaction within
-    // the snapshot because most Peers share a handful of client names and caps.
+    // Single-pass diff without an intermediate reported BTreeMap or per-peer
+    // capability BTreeSet allocation when capabilities match stored state.
     let mut cap_redact_cache: HashMap<&str, String> = HashMap::new();
-    let mut client_name_cache: HashMap<&str, Option<String>> = HashMap::new();
-    let mut reported: BTreeMap<String, (CurrentPeerRow, BTreeSet<String>)> = BTreeMap::new();
+    let mut client_name_cache: HashMap<&str, Option<Arc<str>>> = HashMap::new();
+    let mut next_peers: BTreeMap<String, CurrentPeerRow> = BTreeMap::new();
+    let mut caps_changed = false;
+    let mut arrived_caps_for_cache: Vec<(String, String)> = Vec::new();
+    let mut departed_capabilities: BTreeMap<String, Vec<String>> = BTreeMap::new();
+
     for (peer, safe_peer_id) in snapshot.peers.iter().zip(redacted_ids.iter()) {
-        let capabilities = peer
-            .caps
-            .iter()
-            .map(|capability| {
-                cap_redact_cache
-                    .entry(capability.as_str())
-                    .or_insert_with(|| {
-                        crate::redaction::redact_sensitive_bounded(
-                            capability,
-                            platpulse_core::protocol::MAX_PEER_CAPABILITY_BYTES,
-                        )
-                    })
-                    .clone()
-            })
-            .collect();
+        let peer_id_ref = safe_peer_id.as_ref();
         let client_name = match peer.client_name.as_deref() {
             Some(raw) => client_name_cache
                 .entry(raw)
-                .or_insert_with(|| redact_client_name(Some(raw)))
+                .or_insert_with(|| redact_client_name(Some(raw)).map(Arc::from))
                 .clone(),
             None => None,
         };
-        reported.insert(
-            safe_peer_id.clone(),
-            (
-                CurrentPeerRow {
-                    peer_id: safe_peer_id.clone(),
-                    remote_ip: peer
-                        .remote_ip
-                        .as_deref()
-                        .and_then(crate::geo::GeoLoader::canonical_public_ip),
-                    direction: match peer.direction {
-                        PeerDirection::Inbound => "inbound".to_owned(),
-                        PeerDirection::Outbound => "outbound".to_owned(),
-                    },
-                    trusted: peer.trusted as i64,
-                    static_peer: peer.static_peer as i64,
-                    consensus_peer: peer.consensus_peer as i64,
-                    client_name,
-                    cbft_protocol_version: peer.cbft_protocol_version.map(|value| value as i64),
-                    cbft_highest_qc_block: peer.cbft_highest_qc_block.map(|value| value as i64),
-                    cbft_locked_block: peer.cbft_locked_block.map(|value| value as i64),
-                    cbft_commit_block: peer.cbft_commit_block.map(|value| value as i64),
-                },
-                capabilities,
-            ),
-        );
+        let remote_ip = peer
+            .remote_ip
+            .as_deref()
+            .and_then(crate::geo::GeoLoader::canonical_public_ip);
+        let row = CurrentPeerRow {
+            peer_id: peer_id_ref.to_owned(),
+            remote_ip,
+            direction: match peer.direction {
+                PeerDirection::Inbound => "inbound",
+                PeerDirection::Outbound => "outbound",
+            },
+            trusted: peer.trusted as i64,
+            static_peer: peer.static_peer as i64,
+            consensus_peer: peer.consensus_peer as i64,
+            client_name,
+            cbft_protocol_version: peer.cbft_protocol_version.map(|value| value as i64),
+            cbft_highest_qc_block: peer.cbft_highest_qc_block.map(|value| value as i64),
+            cbft_locked_block: peer.cbft_locked_block.map(|value| value as i64),
+            cbft_commit_block: peer.cbft_commit_block.map(|value| value as i64),
+        };
+        if stored.peers.get(peer_id_ref) != Some(&row) {
+            batch.rewritten.push((node_id.to_owned(), row.clone()));
+        }
+
+        // Check capabilities directly against stored state without allocating
+        // a BTreeSet in the steady-state unchanged case.
+        let recorded = stored.capabilities.get(peer_id_ref);
+        let mut unique_caps: usize = 0;
+        let mut matches_recorded = true;
+        for cap in &peer.caps {
+            let safe_cap = cap_redact_cache.entry(cap.as_str()).or_insert_with(|| {
+                crate::redaction::redact_sensitive_bounded(
+                    cap,
+                    platpulse_core::protocol::MAX_PEER_CAPABILITY_BYTES,
+                )
+            });
+            if recorded.is_some_and(|rec| rec.contains(safe_cap.as_str())) {
+                unique_caps += 1;
+            } else {
+                matches_recorded = false;
+            }
+        }
+        // Only allocate a dedup set if there was an arrival, departure, or
+        // possible duplicate capability in `peer.caps`.
+        let exact_match = matches_recorded
+            && match recorded {
+                Some(rec) => rec.len() == peer.caps.len() && unique_caps == rec.len(),
+                None => peer.caps.is_empty(),
+            };
+        if !exact_match {
+            let incoming_caps: BTreeSet<String> = peer
+                .caps
+                .iter()
+                .map(|cap| {
+                    cap_redact_cache
+                        .get(cap.as_str())
+                        .cloned()
+                        .unwrap_or_else(|| {
+                            crate::redaction::redact_sensitive_bounded(
+                                cap,
+                                platpulse_core::protocol::MAX_PEER_CAPABILITY_BYTES,
+                            )
+                        })
+                })
+                .collect();
+            for cap in &incoming_caps {
+                if !recorded.is_some_and(|rec| rec.contains(cap)) {
+                    caps_changed = true;
+                    arrived_caps_for_cache.push((peer_id_ref.to_owned(), cap.clone()));
+                    batch.arrived_capabilities.push((
+                        node_id.to_owned(),
+                        peer_id_ref.to_owned(),
+                        cap.clone(),
+                    ));
+                }
+            }
+            if let Some(rec) = recorded {
+                for cap in rec {
+                    if !incoming_caps.contains(cap) {
+                        caps_changed = true;
+                        departed_capabilities
+                            .entry(peer_id_ref.to_owned())
+                            .or_default()
+                            .push(cap.clone());
+                    }
+                }
+            }
+        }
+        next_peers.insert(peer_id_ref.to_owned(), row);
     }
 
     let departed: Vec<&str> = stored
         .peers
         .keys()
-        .filter(|peer_id| !reported.contains_key(*peer_id))
+        .filter(|peer_id| !next_peers.contains_key(peer_id.as_str()))
         .map(String::as_str)
         .collect();
-    for chunk in departed.chunks(PEER_INSERT_ROWS) {
-        let sql = crate::database::bind_placeholders_owned(
-            tx,
-            format!(
-                "DELETE FROM current_node_peer_capabilities WHERE node_id=? AND peer_id IN ({})",
-                crate::database::placeholder_list(chunk.len())
-            ),
-        );
-        let mut statement = sqlx::query(&sql).bind(node_id);
-        for peer_id in chunk {
-            statement = statement.bind(*peer_id);
-        }
-        statement.execute(&mut **tx).await?;
-        let sql = crate::database::bind_placeholders_owned(
-            tx,
-            format!(
-                "DELETE FROM current_node_peers WHERE node_id=? AND peer_id IN ({})",
-                crate::database::placeholder_list(chunk.len())
-            ),
-        );
-        let mut statement = sqlx::query(&sql).bind(node_id);
-        for peer_id in chunk {
-            statement = statement.bind(*peer_id);
-        }
-        statement.execute(&mut **tx).await?;
-    }
-
-    let mut next_peers: BTreeMap<String, CurrentPeerRow> = BTreeMap::new();
-    let mut caps_changed = !departed.is_empty();
-    let mut arrived_caps_for_cache: Vec<(String, String)> = Vec::new();
-    let mut departed_capabilities: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for (peer_id, (row, capabilities)) in reported {
-        if stored.peers.get(&peer_id) != Some(&row) {
-            batch.rewritten.push((node_id.to_owned(), row.clone()));
-        }
-        next_peers.insert(peer_id.clone(), row);
-        let recorded = stored.capabilities.get(&peer_id);
-        for capability in &capabilities {
-            if !recorded.is_some_and(|recorded| recorded.contains(capability)) {
-                caps_changed = true;
-                arrived_caps_for_cache.push((peer_id.clone(), capability.clone()));
-                batch.arrived_capabilities.push((
-                    node_id.to_owned(),
-                    peer_id.clone(),
-                    capability.clone(),
-                ));
+    if !departed.is_empty() {
+        caps_changed = true;
+        for chunk in departed.chunks(PEER_INSERT_ROWS) {
+            let sql = crate::database::bind_placeholders_owned(
+                tx,
+                format!(
+                    "DELETE FROM current_node_peer_capabilities WHERE node_id=? AND peer_id IN ({})",
+                    crate::database::placeholder_list(chunk.len())
+                ),
+            );
+            let mut statement = sqlx::query(&sql).bind(node_id);
+            for peer_id in chunk {
+                statement = statement.bind(*peer_id);
             }
-        }
-        if let Some(recorded) = recorded {
-            for capability in recorded {
-                if !capabilities.contains(capability) {
-                    caps_changed = true;
-                    departed_capabilities
-                        .entry(peer_id.clone())
-                        .or_default()
-                        .push(capability.clone());
-                }
+            statement.execute(&mut **tx).await?;
+            let sql = crate::database::bind_placeholders_owned(
+                tx,
+                format!(
+                    "DELETE FROM current_node_peers WHERE node_id=? AND peer_id IN ({})",
+                    crate::database::placeholder_list(chunk.len())
+                ),
+            );
+            let mut statement = sqlx::query(&sql).bind(node_id);
+            for peer_id in chunk {
+                statement = statement.bind(*peer_id);
             }
+            statement.execute(&mut **tx).await?;
         }
     }
 

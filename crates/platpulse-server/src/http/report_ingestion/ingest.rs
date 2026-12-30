@@ -21,7 +21,7 @@ use platpulse_core::{
 };
 
 use super::*;
-use crate::block_history::{Refusal, admit, observe_gap_settlement};
+use crate::block_history::{Refusal, admit_with_preload, observe_gap_settlement};
 
 /// The Receipt line for one sample: terminal exactly when admission refused it.
 fn disposition(
@@ -277,7 +277,7 @@ async fn ingest_report(
                     &commit_failure,
                 );
             }
-            state.ingestion_cache().apply(cache_update);
+            state.ingestion_cache().apply(*cache_update);
             events.publish_single(&state);
             response
         }
@@ -294,7 +294,7 @@ pub(super) async fn execute_report_in_tx<I: ReportInventory>(
     cutover: crate::cutover::InventoryCutover,
 ) -> ReportTxOutcome {
     let admission = match admit_report(tx, &auth.agent_id, parsed, hash, cutover).await {
-        Ok(ReportVerdict::Admitted(admission)) => admission,
+        Ok(ReportVerdict::Admitted(admission)) => *admission,
         Ok(ReportVerdict::Replay(replay)) => {
             return ReportTxOutcome::RollbackAndRespond(replay.into_response(&request_id.0));
         }
@@ -353,7 +353,7 @@ pub(super) async fn execute_report_in_tx<I: ReportInventory>(
                         rejected_agent_id: Some(parsed.agent_id.to_string()),
                         ..Default::default()
                     },
-                    cache_update: PendingIngestionCacheUpdate::default(),
+                    cache_update: Box::new(PendingIngestionCacheUpdate::default()),
                 },
                 Ok(StoreOutcome::Replay(replay)) => {
                     ReportTxOutcome::RollbackAndRespond(replay.into_response(&request_id.0))
@@ -416,10 +416,11 @@ pub(super) async fn execute_report_in_tx<I: ReportInventory>(
         inventory_unchanged,
         inventory_revision: effective_inventory_revision,
         nodes: node_admission,
+        registered_networks,
     } = admission;
     let geo_provider = state.geo_config().provider;
     let history = state.capacity().history_gate();
-    let cache_update = match save_current(
+    let projection = match save_current(
         tx,
         &history,
         parsed,
@@ -430,7 +431,7 @@ pub(super) async fn execute_report_in_tx<I: ReportInventory>(
     )
     .await
     {
-        Ok(update) => update,
+        Ok(out) => out,
         Err(save_error) => {
             return ReportTxOutcome::RollbackAndRespond(storage_failure(
                 state,
@@ -440,9 +441,16 @@ pub(super) async fn execute_report_in_tx<I: ReportInventory>(
             ));
         }
     };
-    let block_admission = match admit(tx, parsed, &node_admission, &now_text, |at| {
-        stamp.history_at(at)
-    })
+    let mut cache_update = projection.cache_update;
+    let block_admission = match admit_with_preload(
+        tx,
+        parsed,
+        &node_admission,
+        &now_text,
+        &registered_networks,
+        &projection.preloaded_hwms,
+        |at| stamp.history_at(at),
+    )
     .await
     {
         Ok(admission) => admission,
@@ -477,14 +485,18 @@ pub(super) async fn execute_report_in_tx<I: ReportInventory>(
         .filter(|node| node_admission.admits(node.node_id))
         .map(|node| node.network_key.to_string())
         .collect::<Vec<_>>();
-    if let Err(failure) = update_network_references(tx, &network_keys, &now_text).await {
-        return ReportTxOutcome::RollbackAndRespond(storage_failure(
-            state,
-            &request_id.0,
-            "update network references",
-            &failure,
-        ));
-    }
+    let network_reference_heads =
+        match update_network_references(tx, &network_keys, &now_text).await {
+            Ok(heads) => heads,
+            Err(failure) => {
+                return ReportTxOutcome::RollbackAndRespond(storage_failure(
+                    state,
+                    &request_id.0,
+                    "update network references",
+                    &failure,
+                ));
+            }
+        };
     let nodes: Vec<NodeReceipt> = parsed
         .inventory
         .nodes()
@@ -686,17 +698,21 @@ pub(super) async fn execute_report_in_tx<I: ReportInventory>(
         platpulse_core::BootTransition::Closing => "closed",
         _ => "active",
     };
-    if let Err(stale_failure) = sqlx::query(
-        "UPDATE agent_boots SET status='closed', closed_at=COALESCE(closed_at, $1), updated_at=$2 \
+    let boot_id_str = parsed.boot_id.to_string();
+    let needs_stale_boot_close = agent.active_boot_id.as_deref() != Some(boot_id_str.as_str())
+        || agent.active_boot_status != "active";
+    if needs_stale_boot_close
+        && let Err(stale_failure) = sqlx::query(
+            "UPDATE agent_boots SET status='closed', closed_at=COALESCE(closed_at, $1), updated_at=$2 \
          WHERE agent_id=$3 AND agent_epoch=$4 AND boot_id<>$5 AND status IN ('active','closing')",
-    )
-    .bind(&now_text)
-    .bind(&now_text)
-    .bind(&auth.agent_id)
-    .bind(parsed.agent_epoch as i64)
-    .bind(parsed.boot_id.to_string())
-    .execute(&mut **tx)
-    .await
+        )
+        .bind(&now_text)
+        .bind(&now_text)
+        .bind(&auth.agent_id)
+        .bind(parsed.agent_epoch as i64)
+        .bind(&boot_id_str)
+        .execute(&mut **tx)
+        .await
     {
         return ReportTxOutcome::RollbackAndRespond(storage_failure(
             state,
@@ -840,16 +856,56 @@ pub(super) async fn execute_report_in_tx<I: ReportInventory>(
         .map(|node| node.node_id.to_string())
         .filter(|node_id| owned.contains(node_id))
         .collect();
-    let alert_changes = match crate::alerts::evaluate_report(
+    let mut preload_node_networks = std::collections::HashMap::new();
+    for node in parsed.inventory.nodes() {
+        if node_admission.admits(node.node_id) {
+            preload_node_networks.insert(node.node_id.to_string(), node.network_key.to_string());
+        }
+    }
+    let preload_networks = registered_networks
+        .into_iter()
+        .map(|(k, v)| {
+            (
+                k,
+                (
+                    Some(v.genesis_hash),
+                    Some(v.chain_id),
+                    Some(v.p2p_network_id),
+                    Some(v.address_hrp),
+                ),
+            )
+        })
+        .collect();
+    let mut cached_alert_states = std::collections::HashMap::new();
+    if let Some(hit) = state.ingestion_cache().get_alert_states(&auth.agent_id) {
+        cached_alert_states.insert(auth.agent_id.clone(), hit);
+    }
+    for nid in &node_ids {
+        if let Some(hit) = state.ingestion_cache().get_alert_states(nid) {
+            cached_alert_states.insert(nid.clone(), hit);
+        }
+    }
+    let eval_preload = crate::alerts::ReportEvalPreload {
+        host_disk: projection.host_disk,
+        host_memory: projection.host_memory,
+        node_networks: preload_node_networks,
+        networks: preload_networks,
+        network_reference_heads,
+        block_states: projection.block_states,
+        chain_obs: projection.chain_obs,
+        cached_states: cached_alert_states,
+    };
+    let (alert_changes, updated_alert_states) = match crate::alerts::evaluate_report_with_preload(
         tx,
         &auth.agent_id,
         &node_ids,
         state.channels(),
         crate::auth::now_utc(),
+        &eval_preload,
     )
     .await
     {
-        Ok(changes) => changes,
+        Ok(res) => res,
         Err(crate::alerts::AlertError::Database(failure)) => {
             return ReportTxOutcome::RollbackAndRespond(storage_failure(
                 state,
@@ -868,6 +924,7 @@ pub(super) async fn execute_report_in_tx<I: ReportInventory>(
             ));
         }
     };
+    cache_update.alert_states = updated_alert_states;
     let peer_component_present = parsed.nodes.iter().any(|node| node.chain.peers.is_some());
     let public_node_all = inventory_changed || parsed.inventory.nodes().is_empty();
     let public_node_ids = if !public_node_all {
@@ -899,7 +956,7 @@ pub(super) async fn execute_report_in_tx<I: ReportInventory>(
             alert_changes: alert_changes > 0,
             rejected_agent_id: None,
         },
-        cache_update,
+        cache_update: Box::new(cache_update),
     }
 }
 
@@ -2767,5 +2824,108 @@ mod tests {
         let reloaded = state.ingestion_cache().get_peers(V2_NODE_A).unwrap();
         assert!(reloaded.stored.contains_peer("peer-b"));
         assert!(!reloaded.stored.contains_peer("peer-a"));
+    }
+
+    #[tokio::test]
+    async fn phase5_metric_state_and_alert_caches_stay_consistent_across_steady_state_and_rollback()
+    {
+        let (_dir, state, agent_id) = state_with_agent().await;
+        let make_report = |report_id: &str, sequence: u64, offset_secs: i64| {
+            let mut val: serde_json::Value = serde_json::from_slice(&v2_report_body(
+                report_id,
+                sequence,
+                1,
+                V2_BOOT_ID,
+                &["ws://127.0.0.1:6790"],
+            ))
+            .unwrap();
+            restamp_fixture(
+                &mut val,
+                crate::auth::now_utc() + time::Duration::seconds(offset_secs),
+            );
+            val["agent_id"] = serde_json::json!(agent_id);
+            serde_json::to_vec(&val).unwrap()
+        };
+
+        // 1. Two accepted forward reports populate host/node metrics, state history, and alert state caches.
+        let r1 = submit_v2(
+            &state,
+            &agent_id,
+            make_report("0195f2a1-6000-4000-8000-000000000001", 1, -20),
+        )
+        .await;
+        assert_eq!(r1.disposition, ReceiptDisposition::Accepted);
+        let r2 = submit_v2(
+            &state,
+            &agent_id,
+            make_report("0195f2a1-6000-4000-8000-000000000002", 2, -10),
+        )
+        .await;
+        assert_eq!(r2.disposition, ReceiptDisposition::Accepted);
+        assert!(
+            state
+                .ingestion_cache()
+                .get_host_metrics(&agent_id)
+                .is_some()
+        );
+        assert!(
+            state
+                .ingestion_cache()
+                .get_node_metrics(V2_NODE_A)
+                .is_some()
+        );
+        assert!(
+            state
+                .ingestion_cache()
+                .get_alert_states(V2_NODE_A)
+                .is_some()
+        );
+        let host_hw_before = state.ingestion_cache().get_host_metrics(&agent_id).unwrap();
+
+        // 2. Conflicting/rolled-back report leaves caches unchanged.
+        let (status, _) = submit_v2_raw(
+            &state,
+            &agent_id,
+            make_report("0195f2a1-6000-4000-8000-000000000003", 2, -5),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let host_hw_after = state.ingestion_cache().get_host_metrics(&agent_id).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&host_hw_before, &host_hw_after));
+
+        // 3. clear_alert_states and invalidate_node clear cleanly and next report succeeds.
+        state.ingestion_cache().clear_alert_states();
+        assert!(
+            state
+                .ingestion_cache()
+                .get_alert_states(V2_NODE_A)
+                .is_none()
+        );
+        state.ingestion_cache().invalidate_node(V2_NODE_A);
+        assert!(
+            state
+                .ingestion_cache()
+                .get_node_metrics(V2_NODE_A)
+                .is_none()
+        );
+        let r3 = submit_v2(
+            &state,
+            &agent_id,
+            make_report("0195f2a1-6000-4000-8000-000000000004", 3, 0),
+        )
+        .await;
+        assert_eq!(r3.disposition, ReceiptDisposition::Accepted);
+        assert!(
+            state
+                .ingestion_cache()
+                .get_node_metrics(V2_NODE_A)
+                .is_some()
+        );
+        assert!(
+            state
+                .ingestion_cache()
+                .get_alert_states(V2_NODE_A)
+                .is_some()
+        );
     }
 }

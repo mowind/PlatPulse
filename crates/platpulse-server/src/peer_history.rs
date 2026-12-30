@@ -403,11 +403,12 @@ async fn aggregate_values(
         static_count += i64::from(peer.static_peer);
         consensus_count += i64::from(peer.consensus_peer);
 
-        if let Some(country_code) = peer
-            .remote_ip
-            .as_deref()
-            .and_then(crate::geo::GeoLoader::canonical_public_ip)
-            .and_then(|canonical_ip| countries_by_ip.get(&canonical_ip).cloned())
+        if !countries_by_ip.is_empty()
+            && let Some(country_code) = peer
+                .remote_ip
+                .as_deref()
+                .and_then(crate::geo::GeoLoader::canonical_public_ip)
+                .and_then(|canonical_ip| countries_by_ip.get(&canonical_ip).cloned())
         {
             *countries.entry(country_code).or_insert(0) += 1;
         }
@@ -622,11 +623,12 @@ fn aggregate_values_with_countries(
         static_count += i64::from(peer.static_peer);
         consensus_count += i64::from(peer.consensus_peer);
 
-        if let Some(country_code) = peer
-            .remote_ip
-            .as_deref()
-            .and_then(crate::geo::GeoLoader::canonical_public_ip)
-            .and_then(|canonical_ip| countries_by_ip.get(&canonical_ip).cloned())
+        if !countries_by_ip.is_empty()
+            && let Some(country_code) = peer
+                .remote_ip
+                .as_deref()
+                .and_then(crate::geo::GeoLoader::canonical_public_ip)
+                .and_then(|canonical_ip| countries_by_ip.get(&canonical_ip).cloned())
         {
             *countries.entry(country_code).or_insert(0) += 1;
         }

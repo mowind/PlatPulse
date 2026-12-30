@@ -267,16 +267,15 @@ fn host_series_samples(
     samples
 }
 
-/// The recorded-state window a delivery in this Report is judged against.
-///
-/// The state log is its own retention family (issue #217), so its floor comes
-/// from its own policy and is read through the open ingestion transaction for
-/// the same reason the raw window is (issue #213).
-async fn state_window_cutoff(tx: &mut Transaction<'_, Any>) -> Result<String, sqlx::Error> {
-    let days = crate::retention::state_retention_days_tx(tx).await?;
-    Ok(crate::auth::format_rfc3339(
-        crate::retention::family_cutoff(crate::auth::now_utc(), days),
-    ))
+/// Intra-transaction outputs produced by [`save_current`] so later stages
+/// (Block History and Alert Evaluation) reuse values without re-querying.
+pub(super) struct ProjectionOutput {
+    pub(super) cache_update: PendingIngestionCacheUpdate,
+    pub(super) preloaded_hwms: std::collections::HashMap<String, Option<i64>>,
+    pub(super) block_states: std::collections::HashMap<String, crate::alerts::BlockStateRow>,
+    pub(super) chain_obs: std::collections::HashMap<String, crate::alerts::ChainObsRow>,
+    pub(super) host_disk: Option<(Option<f64>, Option<String>)>,
+    pub(super) host_memory: Option<(Option<i64>, Option<i64>, Option<String>)>,
 }
 
 pub(super) async fn save_current<I: ReportInventory>(
@@ -287,17 +286,37 @@ pub(super) async fn save_current<I: ReportInventory>(
     cache: &IngestionStateCache,
     stamp: ReportStamp<'_>,
     geo_provider: crate::geo::GeoProvider,
-) -> Result<PendingIngestionCacheUpdate, sqlx::Error> {
+) -> Result<ProjectionOutput, sqlx::Error> {
     let received_at = stamp.received_at();
-    // Both retention windows are read once for the whole Report: they depend
-    // on the policy in this transaction's snapshot and on the clock, never on
-    // the series being written, and Report Ingestion holds the Server's single
-    // write connection (issue #213), so reading them per sample spent a round
-    // trip per sample to re-learn the same two instants.
-    let raw_window = crate::metric_history::RawWindow::current(tx).await?;
-    let state_cutoff = state_window_cutoff(tx).await?;
+    let (raw_days, state_days) = crate::retention::raw_and_state_retention_days_tx(tx).await?;
+    let raw_window = crate::metric_history::RawWindow::from_retention_days(raw_days);
+    let state_cutoff = crate::auth::format_rfc3339(crate::retention::family_cutoff(
+        crate::auth::now_utc(),
+        state_days,
+    ));
     let agent_id = report.agent_id.to_string();
     let host = &report.host;
+    let host_disk_preload = host.disk.latest.as_ref().map(|disk| {
+        let max_ratio = disk
+            .mounts
+            .iter()
+            .filter(|m| m.total_bytes > 0)
+            .map(|m| m.used_bytes as f64 / m.total_bytes as f64)
+            .reduce(f64::max);
+        let updated_at = if disk.mounts.is_empty() {
+            None
+        } else {
+            Some(received_at.to_owned())
+        };
+        (max_ratio, updated_at)
+    });
+    let host_memory_preload = host.memory.latest.map(|m| {
+        (
+            Some(m.used_bytes as i64),
+            Some(m.total_bytes as i64),
+            Some(received_at.to_owned()),
+        )
+    });
     let mut components = ComponentStatusBatch::new();
     components.push(
         &agent_id,
@@ -479,14 +498,22 @@ pub(super) async fn save_current<I: ReportInventory>(
             )
         })
         .collect();
-    crate::metric_history::record_batch(
+    let mut cache_update = PendingIngestionCacheUpdate::default();
+    let mut cached_host_metrics = std::collections::HashMap::new();
+    if let Some(hit) = cache.get_host_metrics(&agent_id) {
+        cached_host_metrics.insert(agent_id.clone(), hit);
+    }
+    let host_metric_cache_out = crate::metric_history::record_batch_with_cache(
         tx,
         history,
         &raw_window,
         crate::metric_history::HOST_HISTORY,
         &host_deliveries,
+        &cached_host_metrics,
     )
     .await?;
+    cache_update.host_metrics = host_metric_cache_out.updated;
+    cache_update.evict_host_metrics = host_metric_cache_out.evicted;
 
     // Preload prior node component rows needed for peer presence and state history.
     let admitted_nodes: Vec<(&platpulse_core::observation::NodeObservation, String)> = report
@@ -525,9 +552,7 @@ pub(super) async fn save_current<I: ReportInventory>(
     let mut state_items: Vec<(&str, &str, crate::state_history::StateObservation)> = Vec::new();
     let mut peer_batch = PeerWriteBatch::default();
     let mut peer_history_snapshots: Vec<crate::peer_history::PeerHistorySnapshot<'_>> = Vec::new();
-    let mut cache_update = PendingIngestionCacheUpdate::default();
-
-    let mut cached_peers_by_node: std::collections::HashMap<&str, CachedNodePeers> =
+    let mut cached_peers_by_node: std::collections::HashMap<&str, std::sync::Arc<CachedNodePeers>> =
         std::collections::HashMap::new();
     let mut missing_peer_node_ids: Vec<&str> = Vec::new();
     for (node, node_id) in &admitted_nodes {
@@ -555,7 +580,7 @@ pub(super) async fn save_current<I: ReportInventory>(
         load_open_presence_batch(tx, &missing_peer_node_ids).await?
     };
 
-    let mut rpc_by_node: std::collections::HashMap<&str, (CachedNodeRpc, bool)> =
+    let mut rpc_by_node: std::collections::HashMap<&str, (std::sync::Arc<CachedNodeRpc>, bool)> =
         std::collections::HashMap::new();
     let mut missing_rpc_node_ids: Vec<&str> = Vec::new();
     for (node, node_id) in &admitted_nodes {
@@ -568,18 +593,18 @@ pub(super) async fn save_current<I: ReportInventory>(
         }
     }
     if !missing_rpc_node_ids.is_empty() {
-        for nid in &missing_rpc_node_ids {
-            rpc_by_node.insert(
-                *nid,
+        let mut loaded_rpc: std::collections::HashMap<&str, CachedNodeRpc> = missing_rpc_node_ids
+            .iter()
+            .map(|nid| {
                 (
+                    *nid,
                     CachedNodeRpc {
                         namespaces: std::collections::BTreeSet::new(),
                         methods: std::collections::BTreeSet::new(),
                     },
-                    false,
-                ),
-            );
-        }
+                )
+            })
+            .collect();
         for chunk in missing_rpc_node_ids.chunks(500) {
             let ph = crate::database::placeholder_list(chunk.len());
             let ns_sql = crate::database::bind_placeholders_owned(
@@ -593,7 +618,7 @@ pub(super) async fn save_current<I: ReportInventory>(
                 ns_q = ns_q.bind(*nid);
             }
             for (nid, ns) in ns_q.fetch_all(&mut **tx).await? {
-                if let Some((entry, _)) = rpc_by_node.get_mut(nid.as_str()) {
+                if let Some(entry) = loaded_rpc.get_mut(nid.as_str()) {
                     entry.namespaces.insert(ns);
                 }
             }
@@ -608,10 +633,13 @@ pub(super) async fn save_current<I: ReportInventory>(
                 m_q = m_q.bind(*nid);
             }
             for (nid, method) in m_q.fetch_all(&mut **tx).await? {
-                if let Some((entry, _)) = rpc_by_node.get_mut(nid.as_str()) {
+                if let Some(entry) = loaded_rpc.get_mut(nid.as_str()) {
                     entry.methods.insert(method);
                 }
             }
+        }
+        for (nid, entry) in loaded_rpc {
+            rpc_by_node.insert(nid, (std::sync::Arc::new(entry), false));
         }
     }
 
@@ -764,32 +792,38 @@ pub(super) async fn save_current<I: ReportInventory>(
                 None => stamp.observed_at(None),
             };
             if let Some(snapshot) = snapshot {
-                let (stored_peers, mut open_ids) =
-                    if let Some(cached) = cached_peers_by_node.remove(node_id) {
-                        (cached.stored, cached.open_presence)
+                let (stored_peers, open_ids): (
+                    &StoredPeerState,
+                    std::sync::Arc<std::collections::HashSet<String>>,
+                );
+                let owned_stored;
+                let cached_arc = cached_peers_by_node.remove(node_id);
+                if let Some(cached) = &cached_arc {
+                    stored_peers = &cached.stored;
+                    open_ids = std::sync::Arc::clone(&cached.open_presence);
+                } else {
+                    owned_stored = loaded_stored_peers.remove(node_id).unwrap_or_default();
+                    stored_peers = &owned_stored;
+                    open_ids = std::sync::Arc::new(if had_previous_successful_snapshot {
+                        loaded_open_presence.remove(node_id).unwrap_or_default()
                     } else {
-                        let s = loaded_stored_peers.remove(node_id).unwrap_or_default();
-                        let o = if had_previous_successful_snapshot {
-                            loaded_open_presence.remove(node_id).unwrap_or_default()
-                        } else {
-                            std::collections::HashSet::new()
-                        };
-                        (s, o)
-                    };
-                let redacted_ids: Vec<String> = snapshot
+                        std::collections::HashSet::new()
+                    });
+                }
+                let redacted_ids: Vec<std::borrow::Cow<'_, str>> = snapshot
                     .peers
                     .iter()
-                    .map(|peer| crate::redaction::redact_peer_identity(&peer.peer_id))
+                    .map(|peer| crate::redaction::redact_peer_identity_cow(&peer.peer_id))
                     .collect();
-                let presence_delta = save_peer_presence_with_preloaded(
+                let (presence_delta, next_open_ids) = save_peer_presence_with_preloaded(
                     tx,
                     node_id,
                     snapshot,
                     &redacted_ids,
                     &peers_observed_at,
                     had_previous_successful_snapshot,
-                    &stored_peers,
-                    &mut open_ids,
+                    stored_peers,
+                    &open_ids,
                 )
                 .await?;
                 let next_stored = diff_current_peers_into(
@@ -797,7 +831,7 @@ pub(super) async fn save_current<I: ReportInventory>(
                     node_id,
                     snapshot,
                     &redacted_ids,
-                    &stored_peers,
+                    stored_peers,
                     &mut peer_batch,
                 )
                 .await?;
@@ -805,7 +839,7 @@ pub(super) async fn save_current<I: ReportInventory>(
                     node_id_ref.clone(),
                     CachedNodePeers {
                         stored: next_stored,
-                        open_presence: open_ids,
+                        open_presence: next_open_ids,
                     },
                 ));
                 let local_head = node.chain.sync.latest.map(|sync| sync.current_block);
@@ -942,12 +976,12 @@ pub(super) async fn save_current<I: ReportInventory>(
         {
             chain_obs_rows.push((node_id, &node.chain));
             if let Some(rpc) = node.chain.rpc.latest.as_ref() {
-                let (mut cached_rpc, was_hit) = rpc_by_node.remove(node_id).unwrap_or_else(|| {
+                let (cached_rpc, was_hit) = rpc_by_node.remove(node_id).unwrap_or_else(|| {
                     (
-                        CachedNodeRpc {
+                        std::sync::Arc::new(CachedNodeRpc {
                             namespaces: std::collections::BTreeSet::new(),
                             methods: std::collections::BTreeSet::new(),
-                        },
+                        }),
                         false,
                     )
                 });
@@ -956,6 +990,11 @@ pub(super) async fn save_current<I: ReportInventory>(
                         .namespaces
                         .iter()
                         .any(|ns| !cached_rpc.namespaces.contains(ns.as_str()));
+                let methods_changed = cached_rpc.methods.len() != rpc.methods.len()
+                    || rpc
+                        .methods
+                        .iter()
+                        .any(|method| !cached_rpc.methods.contains(method.as_str()));
                 if namespaces_changed {
                     sqlx::query("DELETE FROM current_node_rpc_namespaces WHERE node_id = $1")
                         .bind(node_id)
@@ -975,13 +1014,7 @@ pub(super) async fn save_current<I: ReportInventory>(
                         }
                         statement.execute(&mut **tx).await?;
                     }
-                    cached_rpc.namespaces = rpc.namespaces.iter().cloned().collect();
                 }
-                let methods_changed = cached_rpc.methods.len() != rpc.methods.len()
-                    || rpc
-                        .methods
-                        .iter()
-                        .any(|method| !cached_rpc.methods.contains(method.as_str()));
                 if methods_changed {
                     sqlx::query("DELETE FROM current_node_rpc_methods WHERE node_id = $1")
                         .bind(node_id)
@@ -1001,10 +1034,21 @@ pub(super) async fn save_current<I: ReportInventory>(
                         }
                         statement.execute(&mut **tx).await?;
                     }
-                    cached_rpc.methods = rpc.methods.iter().cloned().collect();
                 }
                 if !was_hit || namespaces_changed || methods_changed {
-                    cache_update.rpc.push((node_id_ref.clone(), cached_rpc));
+                    let next_rpc = CachedNodeRpc {
+                        namespaces: if namespaces_changed {
+                            rpc.namespaces.iter().cloned().collect()
+                        } else {
+                            cached_rpc.namespaces.clone()
+                        },
+                        methods: if methods_changed {
+                            rpc.methods.iter().cloned().collect()
+                        } else {
+                            cached_rpc.methods.clone()
+                        },
+                    };
+                    cache_update.rpc.push((node_id_ref.clone(), next_rpc));
                 }
             }
         }
@@ -1097,6 +1141,39 @@ pub(super) async fn save_current<I: ReportInventory>(
         }
         query.execute(&mut **tx).await?;
     }
+    let mut preloaded_hwms: std::collections::HashMap<String, Option<i64>> =
+        std::collections::HashMap::new();
+    let mut preloaded_block_states: std::collections::HashMap<
+        String,
+        crate::alerts::BlockStateRow,
+    > = std::collections::HashMap::new();
+    let mut preloaded_chain_obs: std::collections::HashMap<String, crate::alerts::ChainObsRow> =
+        std::collections::HashMap::new();
+    for &(node_id, chain) in &chain_obs_rows {
+        if let (Some(_rpc), Some(sync), Some(consensus), Some(identity), Some(_metadata)) = (
+            chain.rpc.latest.as_ref(),
+            chain.sync.latest,
+            chain.consensus.latest,
+            chain.network_identity.latest.as_ref(),
+            chain.static_metadata.latest.as_ref(),
+        ) {
+            preloaded_chain_obs.insert(
+                node_id.to_owned(),
+                crate::alerts::ChainObsRow {
+                    syncing: Some(sync.syncing as i64),
+                    current_block: Some(sync.current_block as i64),
+                    highest_block: Some(sync.highest_block as i64),
+                    consensus_epoch: Some(consensus.epoch as i64),
+                    consensus_view_number: Some(consensus.view_number as i64),
+                    consensus_highest_commit_block: Some(consensus.highest_commit_block as i64),
+                    network_genesis_hash: Some(identity.genesis_hash.to_string()),
+                    network_chain_id: Some(identity.chain_id as i64),
+                    network_p2p_network_id: Some(identity.p2p_network_id as i64),
+                    network_address_hrp: identity.address_hrp.clone(),
+                },
+            );
+        }
+    }
     if !head_upserts.is_empty() {
         for chunk in head_upserts.chunks(100) {
             let values = std::iter::repeat_n("(?,?,'normal',?,?,?)", chunk.len())
@@ -1116,6 +1193,14 @@ pub(super) async fn save_current<I: ReportInventory>(
                     .bind(current_timestamp)
                     .bind(received_at)
                     .bind(head_observed_at);
+                preloaded_block_states.insert(
+                    (*node_id).to_owned(),
+                    crate::alerts::BlockStateRow {
+                        current_head: Some(*current),
+                        observed_at: Some(head_observed_at.clone()),
+                        updated_at: Some(received_at.to_owned()),
+                    },
+                );
             }
             query.execute(&mut **tx).await?;
         }
@@ -1145,6 +1230,7 @@ pub(super) async fn save_current<I: ReportInventory>(
             for (nid, current_head, hwm, resync_state, started_at, updated_at) in
                 query.fetch_all(&mut **tx).await?
             {
+                preloaded_hwms.insert(nid.clone(), hwm);
                 let (Some(cur), Some(mark)) = (current_head, hwm) else {
                     continue;
                 };
@@ -1174,17 +1260,48 @@ pub(super) async fn save_current<I: ReportInventory>(
         geo_provider,
     )
     .await?;
-    crate::state_history::record_state_batch(tx, history, &state_items, &state_cutoff).await?;
+    let mut cached_state_history = std::collections::HashMap::new();
+    for &nid in &node_id_strings {
+        if let Some(hit) = cache.get_state_history(nid) {
+            cached_state_history.insert(nid.to_owned(), hit);
+        }
+    }
+    let state_cache_out = crate::state_history::record_state_batch_with_cache(
+        tx,
+        history,
+        &state_items,
+        &state_cutoff,
+        &cached_state_history,
+    )
+    .await?;
+    cache_update.state_history = state_cache_out.updated;
+    cache_update.evict_state_history = state_cache_out.evicted;
     components.flush(tx).await?;
-    crate::metric_history::record_batch(
+    let mut cached_node_metrics = std::collections::HashMap::new();
+    for &nid in &node_id_strings {
+        if let Some(hit) = cache.get_node_metrics(nid) {
+            cached_node_metrics.insert(nid.to_owned(), hit);
+        }
+    }
+    let node_metric_cache_out = crate::metric_history::record_batch_with_cache(
         tx,
         history,
         &raw_window,
         crate::metric_history::NODE_HISTORY,
         &node_deliveries,
+        &cached_node_metrics,
     )
     .await?;
-    Ok(cache_update)
+    cache_update.node_metrics = node_metric_cache_out.updated;
+    cache_update.evict_node_metrics = node_metric_cache_out.evicted;
+    Ok(ProjectionOutput {
+        cache_update,
+        preloaded_hwms,
+        block_states: preloaded_block_states,
+        chain_obs: preloaded_chain_obs,
+        host_disk: host_disk_preload,
+        host_memory: host_memory_preload,
+    })
 }
 
 #[cfg(test)]

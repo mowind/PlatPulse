@@ -9,16 +9,23 @@
 //! untouched.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
+
+use crate::alerts::RuleState;
+use crate::metric_history::CachedMetricOwner;
+use crate::state_history::{RetainedState, StateLedger};
 
 use super::peers::StoredPeerState;
 
 const MAX_CACHED_NODES: usize = 4096;
 
+pub(super) type CachedStateHistory = HashMap<String, (StateLedger, RetainedState)>;
+pub(super) type CachedAlertStates = HashMap<String, RuleState>;
+
 #[derive(Debug, Clone)]
 pub(super) struct CachedNodePeers {
     pub(super) stored: StoredPeerState,
-    pub(super) open_presence: HashSet<String>,
+    pub(super) open_presence: Arc<HashSet<String>>,
 }
 
 #[derive(Debug, Clone)]
@@ -29,25 +36,49 @@ pub(super) struct CachedNodeRpc {
 
 #[derive(Debug, Default)]
 struct CachedNodeEntry {
-    peers: Option<CachedNodePeers>,
-    rpc: Option<CachedNodeRpc>,
+    peers: Option<Arc<CachedNodePeers>>,
+    rpc: Option<Arc<CachedNodeRpc>>,
+    node_metrics: Option<Arc<CachedMetricOwner>>,
+    state_history: Option<Arc<CachedStateHistory>>,
 }
 
 #[derive(Debug, Default)]
 pub(super) struct PendingIngestionCacheUpdate {
     pub(super) peers: Vec<(String, CachedNodePeers)>,
     pub(super) rpc: Vec<(String, CachedNodeRpc)>,
+    pub(super) host_metrics: Vec<(String, CachedMetricOwner)>,
+    pub(super) evict_host_metrics: Vec<String>,
+    pub(super) node_metrics: Vec<(String, CachedMetricOwner)>,
+    pub(super) evict_node_metrics: Vec<String>,
+    pub(super) state_history: Vec<(String, CachedStateHistory)>,
+    pub(super) evict_state_history: Vec<String>,
+    pub(super) alert_states: Vec<(String, CachedAlertStates)>,
 }
 
 impl PendingIngestionCacheUpdate {
     pub(super) fn is_empty(&self) -> bool {
-        self.peers.is_empty() && self.rpc.is_empty()
+        self.peers.is_empty()
+            && self.rpc.is_empty()
+            && self.host_metrics.is_empty()
+            && self.evict_host_metrics.is_empty()
+            && self.node_metrics.is_empty()
+            && self.evict_node_metrics.is_empty()
+            && self.state_history.is_empty()
+            && self.evict_state_history.is_empty()
+            && self.alert_states.is_empty()
     }
 }
 
 #[derive(Default)]
+struct CacheInner {
+    nodes: HashMap<String, CachedNodeEntry>,
+    host_metrics: HashMap<String, Arc<CachedMetricOwner>>,
+    alert_states: HashMap<String, Arc<CachedAlertStates>>,
+}
+
+#[derive(Default)]
 pub(crate) struct IngestionStateCache {
-    entries: RwLock<HashMap<String, CachedNodeEntry>>,
+    inner: RwLock<CacheInner>,
 }
 
 impl IngestionStateCache {
@@ -55,54 +86,134 @@ impl IngestionStateCache {
         Self::default()
     }
 
-    pub(super) fn get_peers(&self, node_id: &str) -> Option<CachedNodePeers> {
-        let entries = self
-            .entries
+    pub(super) fn get_peers(&self, node_id: &str) -> Option<Arc<CachedNodePeers>> {
+        let inner = self
+            .inner
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        entries.get(node_id).and_then(|e| e.peers.clone())
+        inner.nodes.get(node_id).and_then(|e| e.peers.clone())
     }
 
-    pub(super) fn get_rpc(&self, node_id: &str) -> Option<CachedNodeRpc> {
-        let entries = self
-            .entries
+    pub(super) fn get_rpc(&self, node_id: &str) -> Option<Arc<CachedNodeRpc>> {
+        let inner = self
+            .inner
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        entries.get(node_id).and_then(|e| e.rpc.clone())
+        inner.nodes.get(node_id).and_then(|e| e.rpc.clone())
+    }
+
+    pub(super) fn get_host_metrics(&self, agent_id: &str) -> Option<Arc<CachedMetricOwner>> {
+        let inner = self
+            .inner
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.host_metrics.get(agent_id).cloned()
+    }
+
+    pub(super) fn get_node_metrics(&self, node_id: &str) -> Option<Arc<CachedMetricOwner>> {
+        let inner = self
+            .inner
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner
+            .nodes
+            .get(node_id)
+            .and_then(|e| e.node_metrics.clone())
+    }
+
+    pub(super) fn get_state_history(&self, node_id: &str) -> Option<Arc<CachedStateHistory>> {
+        let inner = self
+            .inner
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner
+            .nodes
+            .get(node_id)
+            .and_then(|e| e.state_history.clone())
+    }
+
+    pub(super) fn get_alert_states(&self, subject_key: &str) -> Option<Arc<CachedAlertStates>> {
+        let inner = self
+            .inner
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.alert_states.get(subject_key).cloned()
     }
 
     pub(super) fn apply(&self, update: PendingIngestionCacheUpdate) {
         if update.is_empty() {
             return;
         }
-        let mut entries = self
-            .entries
+        let mut inner = self
+            .inner
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if entries.len() >= MAX_CACHED_NODES {
-            entries.clear();
+        if inner.nodes.len() >= MAX_CACHED_NODES {
+            inner.nodes.clear();
+        }
+        if inner.host_metrics.len() >= MAX_CACHED_NODES {
+            inner.host_metrics.clear();
+        }
+        if inner.alert_states.len() >= MAX_CACHED_NODES {
+            inner.alert_states.clear();
         }
         for (node_id, peers) in update.peers {
-            entries.entry(node_id).or_default().peers = Some(peers);
+            inner.nodes.entry(node_id).or_default().peers = Some(Arc::new(peers));
         }
         for (node_id, rpc) in update.rpc {
-            entries.entry(node_id).or_default().rpc = Some(rpc);
+            inner.nodes.entry(node_id).or_default().rpc = Some(Arc::new(rpc));
         }
+        for agent_id in update.evict_host_metrics {
+            inner.host_metrics.remove(&agent_id);
+        }
+        for (agent_id, metrics) in update.host_metrics {
+            inner.host_metrics.insert(agent_id, Arc::new(metrics));
+        }
+        for node_id in update.evict_node_metrics {
+            if let Some(entry) = inner.nodes.get_mut(&node_id) {
+                entry.node_metrics = None;
+            }
+        }
+        for (node_id, metrics) in update.node_metrics {
+            inner.nodes.entry(node_id).or_default().node_metrics = Some(Arc::new(metrics));
+        }
+        for node_id in update.evict_state_history {
+            if let Some(entry) = inner.nodes.get_mut(&node_id) {
+                entry.state_history = None;
+            }
+        }
+        for (node_id, states) in update.state_history {
+            inner.nodes.entry(node_id).or_default().state_history = Some(Arc::new(states));
+        }
+        for (subject_key, states) in update.alert_states {
+            inner.alert_states.insert(subject_key, Arc::new(states));
+        }
+    }
+
+    pub(crate) fn clear_alert_states(&self) {
+        let mut inner = self
+            .inner
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.alert_states.clear();
     }
 
     pub(crate) fn invalidate_node(&self, node_id: &str) {
-        let mut entries = self
-            .entries
+        let mut inner = self
+            .inner
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        entries.remove(node_id);
+        inner.nodes.remove(node_id);
+        inner.alert_states.remove(node_id);
     }
 
     pub(crate) fn clear(&self) {
-        let mut entries = self
-            .entries
+        let mut inner = self
+            .inner
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        entries.clear();
+        inner.nodes.clear();
+        inner.host_metrics.clear();
+        inner.alert_states.clear();
     }
 }

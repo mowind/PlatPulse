@@ -44,7 +44,7 @@ pub(super) enum ReportVerdict {
     Refused(ReportRefusal),
     /// Answered with a rejection Receipt.
     Rejected(ReportRejection),
-    Admitted(Admission),
+    Admitted(Box<Admission>),
 }
 
 pub(super) enum ReportRefusal {
@@ -94,6 +94,9 @@ pub(super) struct Admission {
     pub(super) inventory_revision: u64,
     /// Purged Nodes are refused per Node; ownership is decided later.
     pub(super) nodes: NodeAdmission,
+    /// Network identity tuples already loaded during Network admission.
+    pub(super) registered_networks:
+        std::collections::HashMap<String, crate::block_history::RegisteredNetworkIdentity>,
 }
 
 /// A storage statement failed while a Report was ingested.
@@ -361,10 +364,10 @@ pub(super) async fn admit_report<I: ReportInventory>(
     hash: &Sha256Hex,
     cutover: InventoryCutover,
 ) -> Result<ReportVerdict, IngestFailure> {
-    if let Some(replay) = find_replay::<I>(tx, agent_id, report.report_id, hash)
+    let (replay, sequence_taken) = find_replay_or_sequence_taken::<I>(tx, agent_id, report, hash)
         .await
-        .map_err(IngestFailure::of("read stored receipt"))?
-    {
+        .map_err(IngestFailure::of("read stored receipt"))?;
+    if let Some(replay) = replay {
         return Ok(ReportVerdict::Replay(replay));
     }
     // After the coordinated cutover the frozen v1 route is replay-only. An
@@ -394,20 +397,10 @@ pub(super) async fn admit_report<I: ReportInventory>(
             "Agent epoch is stale",
         ));
     }
-    // A sequence is unique within one boot. This early read spares a doomed
+    // A sequence is unique within one boot. This early check spares a doomed
     // Report its projection work; store_receipt is the barrier that holds
     // under concurrency.
-    let taken = sqlx::query_scalar::<_, String>(
-        "SELECT report_id FROM agent_report_receipts WHERE agent_id = $1 AND agent_epoch = $2 AND boot_id = $3 AND report_sequence = $4",
-    )
-    .bind(agent_id)
-    .bind(report.agent_epoch as i64)
-    .bind(report.boot_id.to_string())
-    .bind(report.report_sequence as i64)
-    .fetch_optional(&mut **tx)
-    .await
-    .map_err(IngestFailure::of("read report sequence"))?;
-    if taken.is_some() {
+    if sequence_taken {
         return Ok(ReportVerdict::Refused(ReportRefusal::SequenceTaken));
     }
     if let Some(verdict) = boot_fence(tx, agent_id, report, &agent).await? {
@@ -473,28 +466,41 @@ pub(super) async fn admit_report<I: ReportInventory>(
             network_keys_to_check.insert(node.network_key.as_str());
         }
     }
+    let mut registered_networks: std::collections::HashMap<
+        String,
+        crate::block_history::RegisteredNetworkIdentity,
+    > = std::collections::HashMap::new();
     if !network_keys_to_check.is_empty() {
         let keys: Vec<&str> = network_keys_to_check.into_iter().collect();
-        let mut known_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
         for chunk in keys.chunks(500) {
             let ph = crate::database::placeholder_list(chunk.len());
             let sql = crate::database::bind_placeholders_owned(
                 tx,
-                format!("SELECT network_key FROM networks WHERE network_key IN ({ph})"),
+                format!(
+                    "SELECT network_key, genesis_hash, chain_id, p2p_network_id, address_hrp FROM networks WHERE network_key IN ({ph})"
+                ),
             );
-            let mut query = sqlx::query_scalar::<_, String>(&sql);
+            let mut query = sqlx::query_as::<_, (String, String, i64, i64, String)>(&sql);
             for key in chunk {
                 query = query.bind(*key);
             }
-            for key in query
+            for (key, genesis_hash, chain_id, p2p_network_id, address_hrp) in query
                 .fetch_all(&mut **tx)
                 .await
                 .map_err(IngestFailure::of("read network"))?
             {
-                known_keys.insert(key);
+                registered_networks.insert(
+                    key,
+                    crate::block_history::RegisteredNetworkIdentity::new(
+                        genesis_hash,
+                        chain_id,
+                        p2p_network_id,
+                        address_hrp,
+                    ),
+                );
             }
         }
-        if keys.iter().any(|k| !known_keys.contains(*k)) {
+        if keys.iter().any(|k| !registered_networks.contains_key(*k)) {
             return Ok(ReportRejection::plain(
                 RejectionCode::NetworkKeyUnknown,
                 "Network key is not registered",
@@ -525,14 +531,15 @@ pub(super) async fn admit_report<I: ReportInventory>(
             next
         }
     };
-    Ok(ReportVerdict::Admitted(Admission {
+    Ok(ReportVerdict::Admitted(Box::new(Admission {
         agent,
         declared_revision,
         inventory_hash,
         inventory_unchanged,
         inventory_revision,
         nodes,
-    }))
+        registered_networks,
+    })))
 }
 
 /// The Boot fences: a Report either continues the active Boot with a newer

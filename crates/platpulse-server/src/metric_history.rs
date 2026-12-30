@@ -1387,15 +1387,14 @@ pub(crate) struct RawWindow {
 }
 
 impl RawWindow {
-    /// The window the persisted raw policy defines right now.
-    pub(crate) async fn current(tx: &mut Transaction<'_, Any>) -> Result<Self, sqlx::Error> {
-        let days = crate::retention::metric_sample_retention_days_tx(tx).await?;
-        Ok(Self {
+    /// Build a raw window directly from an already-read retention day count.
+    pub(crate) fn from_retention_days(days: i64) -> Self {
+        Self {
             cutoff: format_rfc3339(crate::retention::family_cutoff(
                 crate::auth::now_utc(),
                 days,
             )),
-        })
+        }
     }
 
     /// A window with a fixed cutoff, for tests that place deliveries on either
@@ -1534,6 +1533,26 @@ pub(crate) async fn record(
 /// delivery in this batch is delegated whole to [`record`] in original order
 /// so all edge-case invariants stay identical. When low-space protection is
 /// paused, every delivery delegates to [`record`].
+/// Cached high-water marks and latest aggregate bucket gap state for one
+/// metric owner (an Agent for Host metrics, or a Node for Node metrics).
+pub(crate) type AggregateBucketKey = (String, String, i64);
+pub(crate) type AggregateBucketSummary = (String, String, String, i64);
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CachedMetricOwner {
+    pub(crate) series_hw: std::collections::HashMap<(String, String), String>,
+    pub(crate) latest_buckets:
+        std::collections::HashMap<AggregateBucketKey, AggregateBucketSummary>,
+}
+
+/// Output of [`record_batch_with_cache`] for transactional post-commit apply.
+#[derive(Debug, Default)]
+pub(crate) struct MetricBatchCacheOutput {
+    pub(crate) updated: Vec<(String, CachedMetricOwner)>,
+    pub(crate) evicted: Vec<String>,
+}
+
+#[cfg(test)]
 pub(crate) async fn record_batch(
     tx: &mut Transaction<'_, Any>,
     gate: &crate::capacity::HistoryGate,
@@ -1541,14 +1560,34 @@ pub(crate) async fn record_batch(
     schema: HistorySchema,
     deliveries: &[MetricDelivery<'_>],
 ) -> Result<(), sqlx::Error> {
+    let empty = std::collections::HashMap::new();
+    let _ = record_batch_with_cache(tx, gate, window, schema, deliveries, &empty).await?;
+    Ok(())
+}
+
+pub(crate) async fn record_batch_with_cache(
+    tx: &mut Transaction<'_, Any>,
+    gate: &crate::capacity::HistoryGate,
+    window: &RawWindow,
+    schema: HistorySchema,
+    deliveries: &[MetricDelivery<'_>],
+    cached_owners: &std::collections::HashMap<String, std::sync::Arc<CachedMetricOwner>>,
+) -> Result<MetricBatchCacheOutput, sqlx::Error> {
+    let mut cache_out = MetricBatchCacheOutput::default();
     if deliveries.is_empty() {
-        return Ok(());
+        return Ok(cache_out);
     }
     if matches!(gate, crate::capacity::HistoryGate::Paused { .. }) {
         for delivery in deliveries {
             record(tx, gate, window, *delivery).await?;
         }
-        return Ok(());
+        let mut evicted_seen = std::collections::HashSet::new();
+        for delivery in deliveries {
+            if evicted_seen.insert(delivery.scope.scope_key) {
+                cache_out.evicted.push(delivery.scope.scope_key.to_owned());
+            }
+        }
+        return Ok(cache_out);
     }
 
     let mut owner_ids: Vec<&str> = Vec::new();
@@ -1560,10 +1599,23 @@ pub(crate) async fn record_batch(
         }
     }
 
-    // 1. Batch-load existing series high-water marks.
-    let mut high_waters: std::collections::HashMap<(String, String, String), String> =
+    // 1. Reuse cached series high-water marks; query DB only for cache misses.
+    let mut working_hw: std::collections::HashMap<(String, String, String), String> =
         std::collections::HashMap::new();
-    for chunk in owner_ids.chunks(500) {
+    let mut missing_owners: Vec<&str> = Vec::new();
+    for &owner_id in &owner_ids {
+        if let Some(cached) = cached_owners.get(owner_id) {
+            for ((metric, dimension), hw) in &cached.series_hw {
+                working_hw.insert(
+                    (owner_id.to_owned(), metric.clone(), dimension.clone()),
+                    hw.clone(),
+                );
+            }
+        } else {
+            missing_owners.push(owner_id);
+        }
+    }
+    for chunk in missing_owners.chunks(500) {
         let placeholders = crate::database::placeholder_list(chunk.len());
         let sql = if schema.has_dimension {
             crate::database::bind_placeholders_owned(
@@ -1585,7 +1637,7 @@ pub(crate) async fn record_batch(
             query = query.bind(*owner_id);
         }
         for (owner, metric, dimension, last_observed_at) in query.fetch_all(&mut **tx).await? {
-            high_waters.insert((owner, metric, dimension), last_observed_at);
+            working_hw.insert((owner, metric, dimension), last_observed_at);
         }
     }
 
@@ -1599,7 +1651,6 @@ pub(crate) async fn record_batch(
     let mut prepared: Vec<Prepared<'_>> = Vec::with_capacity(deliveries.len());
     let mut slow_series: std::collections::HashSet<(String, String, String)> =
         std::collections::HashSet::new();
-    let mut working_hw = high_waters;
     for delivery in deliveries {
         let key = (
             delivery.scope.scope_key.to_owned(),
@@ -1656,7 +1707,7 @@ pub(crate) async fn record_batch(
         }
         let raw_list: Vec<&Prepared<'_>> = raw_rows.into_values().map(|(item,)| item).collect();
         let raw_cols = if schema.has_dimension { 7 } else { 6 };
-        for chunk in raw_list.chunks(80) {
+        for chunk in raw_list.chunks(200) {
             let values = crate::database::row_placeholders(raw_cols, chunk.len());
             let sql = if schema.has_dimension {
                 crate::database::bind_placeholders_owned(
@@ -1735,7 +1786,7 @@ pub(crate) async fn record_batch(
         }
         let ledger_list: Vec<LedgerDelta<'_>> = ledger_map.into_values().collect();
         let ledger_cols = if schema.has_dimension { 10 } else { 9 };
-        for chunk in ledger_list.chunks(60) {
+        for chunk in ledger_list.chunks(150) {
             let values = crate::database::row_placeholders(ledger_cols, chunk.len());
             let sql = if schema.has_dimension {
                 crate::database::bind_placeholders_owned(
@@ -1788,56 +1839,92 @@ pub(crate) async fn record_batch(
             type BucketGapState = (String, String, i64);
             let mut bucket_state: std::collections::HashMap<BucketKey, BucketGapState> =
                 std::collections::HashMap::new();
-            let pair_list: Vec<(i64, String)> = bucket_pairs.into_iter().collect();
-            let mut fast_owners: Vec<&str> = Vec::new();
-            let mut seen_fast_owners: std::collections::HashSet<&str> =
+            let mut missing_bucket_pairs: std::collections::BTreeSet<(i64, String)> =
+                std::collections::BTreeSet::new();
+            let mut missing_bucket_owners: std::collections::HashSet<&str> =
                 std::collections::HashSet::new();
-            for item in &fast {
-                if seen_fast_owners.insert(item.delivery.scope.scope_key) {
-                    fast_owners.push(item.delivery.scope.scope_key);
+            for &(idx, grain_seconds, ref b_start) in &aligned_buckets {
+                let item = &fast[idx];
+                let owner = item.delivery.scope.scope_key;
+                let cached_hit = cached_owners.get(owner).and_then(|c| {
+                    let (c_start, c_first, c_last, c_gap) = c.latest_buckets.get(&(
+                        item.key.1.clone(),
+                        item.key.2.clone(),
+                        grain_seconds,
+                    ))?;
+                    if b_start == c_start {
+                        Some(Some((c_first.clone(), c_last.clone(), *c_gap)))
+                    } else if b_start > c_start {
+                        Some(None)
+                    } else {
+                        None
+                    }
+                });
+                match cached_hit {
+                    Some(Some(state)) => {
+                        bucket_state.insert(
+                            (
+                                item.key.0.clone(),
+                                item.key.1.clone(),
+                                item.key.2.clone(),
+                                grain_seconds,
+                                b_start.clone(),
+                            ),
+                            state,
+                        );
+                    }
+                    Some(None) => {}
+                    None => {
+                        missing_bucket_owners.insert(owner);
+                        missing_bucket_pairs.insert((grain_seconds, b_start.clone()));
+                    }
                 }
             }
-            for owner_chunk in fast_owners.chunks(300) {
-                for pair_chunk in pair_list.chunks(100) {
-                    let owner_ph = crate::database::placeholder_list(owner_chunk.len());
-                    let pair_ph = std::iter::repeat_n(
-                        "(grain_seconds = ? AND bucket_start = ?)",
-                        pair_chunk.len(),
-                    )
-                    .collect::<Vec<_>>()
-                    .join(" OR ");
-                    let sql = if schema.has_dimension {
-                        crate::database::bind_placeholders_owned(
-                            tx,
-                            format!(
-                                "SELECT agent_id, metric, dimension, grain_seconds, bucket_start, first_observed_at, last_observed_at, max_gap_seconds FROM host_metric_aggregates WHERE agent_id IN ({owner_ph}) AND ({pair_ph})"
-                            ),
+            if !missing_bucket_owners.is_empty() && !missing_bucket_pairs.is_empty() {
+                let pair_list: Vec<(i64, String)> = missing_bucket_pairs.into_iter().collect();
+                let fast_owners: Vec<&str> = missing_bucket_owners.into_iter().collect();
+                for owner_chunk in fast_owners.chunks(300) {
+                    for pair_chunk in pair_list.chunks(100) {
+                        let owner_ph = crate::database::placeholder_list(owner_chunk.len());
+                        let pair_ph = std::iter::repeat_n(
+                            "(grain_seconds = ? AND bucket_start = ?)",
+                            pair_chunk.len(),
                         )
-                    } else {
-                        crate::database::bind_placeholders_owned(
-                            tx,
-                            format!(
-                                "SELECT node_id, metric, '' AS dimension, grain_seconds, bucket_start, first_observed_at, last_observed_at, max_gap_seconds FROM node_metric_aggregates WHERE node_id IN ({owner_ph}) AND ({pair_ph})"
-                            ),
-                        )
-                    };
-                    let mut query = sqlx::query_as::<
-                        _,
-                        (String, String, String, i64, String, String, String, i64),
-                    >(&sql);
-                    for owner in owner_chunk {
-                        query = query.bind(*owner);
-                    }
-                    for (grain, start) in pair_chunk {
-                        query = query.bind(*grain).bind(start);
-                    }
-                    for (owner, metric, dimension, grain, start, first, last, max_gap) in
-                        query.fetch_all(&mut **tx).await?
-                    {
-                        bucket_state.insert(
-                            (owner, metric, dimension, grain, start),
-                            (first, last, max_gap),
-                        );
+                        .collect::<Vec<_>>()
+                        .join(" OR ");
+                        let sql = if schema.has_dimension {
+                            crate::database::bind_placeholders_owned(
+                                tx,
+                                format!(
+                                    "SELECT agent_id, metric, dimension, grain_seconds, bucket_start, first_observed_at, last_observed_at, max_gap_seconds FROM host_metric_aggregates WHERE agent_id IN ({owner_ph}) AND ({pair_ph})"
+                                ),
+                            )
+                        } else {
+                            crate::database::bind_placeholders_owned(
+                                tx,
+                                format!(
+                                    "SELECT node_id, metric, '' AS dimension, grain_seconds, bucket_start, first_observed_at, last_observed_at, max_gap_seconds FROM node_metric_aggregates WHERE node_id IN ({owner_ph}) AND ({pair_ph})"
+                                ),
+                            )
+                        };
+                        let mut query = sqlx::query_as::<
+                            _,
+                            (String, String, String, i64, String, String, String, i64),
+                        >(&sql);
+                        for owner in owner_chunk {
+                            query = query.bind(*owner);
+                        }
+                        for (grain, start) in pair_chunk {
+                            query = query.bind(*grain).bind(start);
+                        }
+                        for (owner, metric, dimension, grain, start, first, last, max_gap) in
+                            query.fetch_all(&mut **tx).await?
+                        {
+                            bucket_state.insert(
+                                (owner, metric, dimension, grain, start),
+                                (first, last, max_gap),
+                            );
+                        }
                     }
                 }
             }
@@ -1944,7 +2031,7 @@ pub(crate) async fn record_batch(
             }
             let agg_list: Vec<AggDelta> = agg_map.into_values().collect();
             let agg_cols = if schema.has_dimension { 14 } else { 13 };
-            for chunk in agg_list.chunks(50) {
+            for chunk in agg_list.chunks(200) {
                 let values = crate::database::row_placeholders(agg_cols, chunk.len());
                 let sql = if schema.has_dimension {
                     crate::database::bind_placeholders_owned(
@@ -1982,6 +2069,55 @@ pub(crate) async fn record_batch(
                 }
                 query.execute(&mut **tx).await?;
             }
+            let slow_owners: std::collections::HashSet<&str> =
+                slow.iter().map(|d| d.scope.scope_key).collect();
+            let mut updated_map: std::collections::HashMap<String, CachedMetricOwner> =
+                std::collections::HashMap::new();
+            for &owner_id in &owner_ids {
+                if slow_owners.contains(owner_id) {
+                    continue;
+                }
+                let mut entry = cached_owners
+                    .get(owner_id)
+                    .map(|c| (**c).clone())
+                    .unwrap_or_default();
+                for ((owner, metric, dim), hw) in &working_hw {
+                    if owner == owner_id {
+                        entry
+                            .series_hw
+                            .insert((metric.clone(), dim.clone()), hw.clone());
+                    }
+                }
+                updated_map.insert(owner_id.to_owned(), entry);
+            }
+            for delta in &agg_list {
+                if let Some(entry) = updated_map.get_mut(&delta.owner) {
+                    let bkey = (
+                        delta.metric.clone(),
+                        delta.dimension.clone(),
+                        delta.grain_seconds,
+                    );
+                    let replace = entry
+                        .latest_buckets
+                        .get(&bkey)
+                        .is_none_or(|(prev_start, _, _, _)| delta.bucket_start >= *prev_start);
+                    if replace {
+                        entry.latest_buckets.insert(
+                            bkey,
+                            (
+                                delta.bucket_start.clone(),
+                                delta.gap_first.clone(),
+                                delta.gap_last.clone(),
+                                delta.max_gap_seconds,
+                            ),
+                        );
+                    }
+                }
+            }
+            for owner in slow_owners {
+                cache_out.evicted.push(owner.to_owned());
+            }
+            cache_out.updated.extend(updated_map);
         }
     }
 
@@ -1989,7 +2125,7 @@ pub(crate) async fn record_batch(
     for delivery in slow {
         record(tx, gate, window, delivery).await?;
     }
-    Ok(())
+    Ok(cache_out)
 }
 
 /// What one delivery turned out to be, judged against the series ledger.

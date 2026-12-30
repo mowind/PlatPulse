@@ -88,14 +88,28 @@ impl BlockIdentityRejection {
 
 /// The Registry identity tuple a Node's Network is registered under.
 #[derive(Debug, Clone, sqlx::FromRow)]
-pub(super) struct RegisteredNetworkIdentity {
-    genesis_hash: String,
-    chain_id: i64,
-    p2p_network_id: i64,
-    address_hrp: String,
+pub(crate) struct RegisteredNetworkIdentity {
+    pub(crate) genesis_hash: String,
+    pub(crate) chain_id: i64,
+    pub(crate) p2p_network_id: i64,
+    pub(crate) address_hrp: String,
 }
 
 impl RegisteredNetworkIdentity {
+    pub(crate) fn new(
+        genesis_hash: String,
+        chain_id: i64,
+        p2p_network_id: i64,
+        address_hrp: String,
+    ) -> Self {
+        Self {
+            genesis_hash,
+            chain_id,
+            p2p_network_id,
+            address_hrp,
+        }
+    }
+
     /// Load the identity tuples of multiple Networks in one query.
     pub(super) async fn load_batch(
         tx: &mut Transaction<'_, Any>,

@@ -820,6 +820,34 @@ pub async fn metric_sample_retention_days(pool: &AnyPool) -> Result<i64, sqlx::E
 /// release. Reading inside the ingestion transaction is also the stronger
 /// guarantee: no policy edit can land between the read and the samples it
 /// classifies, because an edit needs that same connection.
+/// Read both the raw metric sample and observation state retention windows in
+/// one query inside the ingestion transaction.
+pub(crate) async fn raw_and_state_retention_days_tx(
+    tx: &mut Transaction<'_, Any>,
+) -> Result<(i64, i64), sqlx::Error> {
+    let mut raw_days = catalog_family(FAMILY_RAW_METRIC_SAMPLE)
+        .map(|policy| policy.default_days)
+        .unwrap_or(MIN_INVESTIGATION_RAW_DAYS);
+    let mut state_days = catalog_family(FAMILY_OBSERVATION_STATE)
+        .map(|policy| policy.default_days)
+        .unwrap_or(MIN_INVESTIGATION_AGGREGATE_DAYS);
+    let rows: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT family, retention_days FROM retention_policies WHERE family IN ($1, $2)",
+    )
+    .bind(FAMILY_RAW_METRIC_SAMPLE)
+    .bind(FAMILY_OBSERVATION_STATE)
+    .fetch_all(&mut **tx)
+    .await?;
+    for (family, days) in rows {
+        if family == FAMILY_RAW_METRIC_SAMPLE {
+            raw_days = days;
+        } else if family == FAMILY_OBSERVATION_STATE {
+            state_days = days;
+        }
+    }
+    Ok((raw_days, state_days))
+}
+
 pub async fn metric_sample_retention_days_tx(
     tx: &mut Transaction<'_, Any>,
 ) -> Result<i64, sqlx::Error> {

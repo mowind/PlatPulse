@@ -131,7 +131,7 @@ pub(super) enum ReportTxOutcome {
     CommitAndRespond {
         response: Response,
         events: PostCommitEvents,
-        cache_update: PendingIngestionCacheUpdate,
+        cache_update: Box<PendingIngestionCacheUpdate>,
     },
 }
 
@@ -335,7 +335,7 @@ impl SqliteGroupCommit {
                     any_writes = true;
                     events_to_publish.push(events);
                     if !cache_update.is_empty() {
-                        cache_updates.push(cache_update);
+                        cache_updates.push(*cache_update);
                     }
                     pending_replies.push((item.reply_tx, item.input.request_id, response));
                 }

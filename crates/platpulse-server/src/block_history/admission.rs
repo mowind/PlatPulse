@@ -316,11 +316,35 @@ impl NodeHistory {
 ///
 /// `received_at` is the Report's receipt instant; `history_at` places a
 /// sample's Agent-clock observation instant on the Server clock (ADR 0014).
+#[cfg(test)]
 pub(crate) async fn admit<I: ReportInventory>(
     tx: &mut Transaction<'_, Any>,
     report: &AgentReport<I>,
     nodes: &NodeAdmission,
     received_at: &str,
+    history_at: impl Fn(Rfc3339) -> Rfc3339,
+) -> Result<BlockAdmission, sqlx::Error> {
+    let empty_nets = HashMap::new();
+    let empty_hwms = HashMap::new();
+    admit_with_preload(
+        tx,
+        report,
+        nodes,
+        received_at,
+        &empty_nets,
+        &empty_hwms,
+        history_at,
+    )
+    .await
+}
+
+pub(crate) async fn admit_with_preload<I: ReportInventory>(
+    tx: &mut Transaction<'_, Any>,
+    report: &AgentReport<I>,
+    nodes: &NodeAdmission,
+    received_at: &str,
+    preloaded_identities: &HashMap<String, RegisteredNetworkIdentity>,
+    preloaded_hwms: &HashMap<String, Option<i64>>,
     history_at: impl Fn(Rfc3339) -> Rfc3339,
 ) -> Result<BlockAdmission, sqlx::Error> {
     let mut histories: HashMap<NodeId, NodeHistory> = HashMap::new();
@@ -332,7 +356,8 @@ pub(crate) async fn admit<I: ReportInventory>(
     let mut identity_window_deletes = 0usize;
 
     // Preload registered network identities and high-water marks once for all
-    // non-purged Nodes referenced by this Report's block summaries.
+    // non-purged Nodes referenced by this Report's block summaries, skipping
+    // anything already provided by the caller's intra-transaction preload.
     if !report.block_summaries.is_empty() {
         let mut needed_nodes: Vec<NodeId> = Vec::new();
         let mut seen_nodes: std::collections::HashSet<NodeId> = std::collections::HashSet::new();
@@ -356,11 +381,23 @@ pub(crate) async fn admit<I: ReportInventory>(
             }
         }
         if !needed_nodes.is_empty() {
-            let net_keys: Vec<&str> = needed_nets.into_iter().collect();
-            let identities = RegisteredNetworkIdentity::load_batch(tx, &net_keys).await?;
+            let missing_net_keys: Vec<&str> = needed_nets
+                .into_iter()
+                .filter(|key| !preloaded_identities.contains_key(*key))
+                .collect();
+            let loaded_identities = if missing_net_keys.is_empty() {
+                HashMap::new()
+            } else {
+                RegisteredNetworkIdentity::load_batch(tx, &missing_net_keys).await?
+            };
             let node_id_strs: Vec<String> = needed_nodes.iter().map(ToString::to_string).collect();
-            let mut hwms: HashMap<String, Option<i64>> = HashMap::new();
-            for chunk in node_id_strs.chunks(500) {
+            let missing_hwm_nids: Vec<&str> = node_id_strs
+                .iter()
+                .map(String::as_str)
+                .filter(|nid| !preloaded_hwms.contains_key(*nid))
+                .collect();
+            let mut loaded_hwms: HashMap<String, Option<i64>> = HashMap::new();
+            for chunk in missing_hwm_nids.chunks(500) {
                 let ph = crate::database::placeholder_list(chunk.len());
                 let sql = crate::database::bind_placeholders_owned(
                     tx,
@@ -370,19 +407,24 @@ pub(crate) async fn admit<I: ReportInventory>(
                 );
                 let mut query = sqlx::query_as::<_, (String, Option<i64>)>(&sql);
                 for nid in chunk {
-                    query = query.bind(nid);
+                    query = query.bind(*nid);
                 }
                 for (nid, hwm) in query.fetch_all(&mut **tx).await? {
-                    hwms.insert(nid, hwm);
+                    loaded_hwms.insert(nid, hwm);
                 }
             }
             for (node_id, node_id_str) in needed_nodes.into_iter().zip(node_id_strs) {
                 let net_key = node_net[&node_id];
-                let registered = identities
+                let registered = preloaded_identities
                     .get(net_key)
+                    .or_else(|| loaded_identities.get(net_key))
                     .cloned()
                     .ok_or(sqlx::Error::RowNotFound)?;
-                let high_watermark = hwms.get(&node_id_str).copied().flatten();
+                let high_watermark = preloaded_hwms
+                    .get(&node_id_str)
+                    .or_else(|| loaded_hwms.get(&node_id_str))
+                    .copied()
+                    .flatten();
                 histories.insert(
                     node_id,
                     NodeHistory {

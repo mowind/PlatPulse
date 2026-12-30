@@ -264,6 +264,56 @@ impl Replay {
     }
 }
 
+/// Look up both an exact replay by `report_id` and any conflicting report
+/// holding `(agent_id, agent_epoch, boot_id, report_sequence)` in one query.
+pub(super) async fn find_replay_or_sequence_taken<I: ReportInventory>(
+    tx: &mut Transaction<'_, Any>,
+    agent_id: &str,
+    report: &AgentReport<I>,
+    hash: &Sha256Hex,
+) -> Result<(Option<Replay>, bool), sqlx::Error> {
+    #[derive(FromRow)]
+    struct ReceiptPrecheckRow {
+        report_id: String,
+        report_body_sha256: String,
+        receipt_body: Vec<u8>,
+    }
+    let report_id_str = report.report_id.to_string();
+    let rows = sqlx::query_as::<_, ReceiptPrecheckRow>(
+        "SELECT report_id, report_body_sha256, receipt_body FROM agent_report_receipts \
+         WHERE report_id = $1 OR (agent_id = $2 AND agent_epoch = $3 AND boot_id = $4 AND report_sequence = $5)",
+    )
+    .bind(&report_id_str)
+    .bind(agent_id)
+    .bind(report.agent_epoch as i64)
+    .bind(report.boot_id.to_string())
+    .bind(report.report_sequence as i64)
+    .fetch_all(&mut **tx)
+    .await?;
+    if let Some(stored) = rows.iter().find(|r| r.report_id == report_id_str) {
+        if stored.report_body_sha256 != hash.to_string() {
+            return Ok((Some(Replay::IdentityConflict), false));
+        }
+        let live = sqlx::query_scalar::<_, i64>(
+            "SELECT 1 FROM agents WHERE agent_id = $1 AND deleted_at IS NULL",
+        )
+        .bind(agent_id)
+        .fetch_optional(&mut **tx)
+        .await?;
+        if live.is_none() {
+            return Ok((Some(Replay::AgentRemoved), false));
+        }
+        return Ok((
+            Some(
+                replay_receipt::<I>(&stored.receipt_body)
+                    .map_or(Replay::Unreadable, Replay::Receipt),
+            ),
+            false,
+        ));
+    }
+    Ok((None, !rows.is_empty()))
+}
+
 /// The exact replay of a stored Report identity, or `None` when the identity
 /// holds no Receipt yet.
 pub(super) async fn find_replay<I: ReportInventory>(

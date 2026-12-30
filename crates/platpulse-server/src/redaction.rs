@@ -111,13 +111,20 @@ pub fn redact_sensitive_bounded(input: &str, max_bytes: usize) -> String {
 /// sensitive material or share the redacted prefix receive a deterministic,
 /// non-reversible fingerprint so current-state primary keys and presence
 /// comparisons cannot collide.
-pub fn redact_peer_identity(input: &str) -> String {
+pub fn redact_peer_identity_cow(input: &str) -> Cow<'_, str> {
+    if !input.is_empty() && input.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Cow::Borrowed(input);
+    }
     let redacted = redact_sensitive_cow(input);
     if redacted.as_ref() == input && !input.starts_with(REDACTED_PEER_PREFIX) {
-        return input.to_owned();
+        return Cow::Borrowed(input);
     }
     let digest = format!("{:x}", Sha256::digest(input.as_bytes()));
-    format!("{REDACTED_PEER_PREFIX}{}]", &digest[..32])
+    Cow::Owned(format!("{REDACTED_PEER_PREFIX}{}]", &digest[..32]))
+}
+
+pub fn redact_peer_identity(input: &str) -> String {
+    redact_peer_identity_cow(input).into_owned()
 }
 
 fn redact_sensitive_cow(input: &str) -> Cow<'_, str> {
@@ -450,9 +457,11 @@ fn redact_sensitive_key_values(input: &str) -> Cow<'_, str> {
 
 #[cfg(test)]
 mod tests {
+    use std::borrow::Cow;
+
     use super::{
-        redact_json_value, redact_peer_identity, redact_sensitive, redact_sensitive_bounded,
-        truncate_utf8_bytes,
+        REDACTED_PEER_PREFIX, redact_json_value, redact_peer_identity, redact_peer_identity_cow,
+        redact_sensitive, redact_sensitive_bounded, truncate_utf8_bytes,
     };
 
     #[test]
@@ -687,5 +696,18 @@ mod tests {
             redact_sensitive("https://user:pass@example.com/path"),
             "https://[REDACTED]@example.com/path"
         );
+    }
+
+    #[test]
+    fn redact_peer_identity_cow_borrows_hex_ids_without_allocation() {
+        let hex_id = "abcdef0123456789".repeat(8);
+        assert!(matches!(
+            redact_peer_identity_cow(&hex_id),
+            Cow::Borrowed(borrowed) if borrowed == hex_id
+        ));
+        let sensitive = "Bearer super-secret-token";
+        let redacted = redact_peer_identity_cow(sensitive);
+        assert!(matches!(redacted, Cow::Owned(_)));
+        assert!(redacted.starts_with(REDACTED_PEER_PREFIX));
     }
 }
