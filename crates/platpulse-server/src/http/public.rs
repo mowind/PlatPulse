@@ -1155,11 +1155,18 @@ pub(crate) async fn public_node_metrics(
     let at = crate::auth::now_utc();
     match state
         .public_metrics_cache()
-        .get_or_build(&node_id, window, cursor, at.unix_timestamp(), || async {
-            public_projection(&state)
-                .metrics(&node_id, window, at)
-                .await
-        })
+        .get_or_build(
+            &node_id,
+            window,
+            cursor,
+            at.unix_timestamp(),
+            || state.public_realtime().current_id(),
+            || async {
+                public_projection(&state)
+                    .metrics(&node_id, window, at)
+                    .await
+            },
+        )
         .await
     {
         Ok(Some(rendered)) => respond_with_cached_json(&headers, &rendered),
@@ -1357,9 +1364,11 @@ pub(crate) async fn public_networks(
     };
     match state
         .public_networks_cache()
-        .get_or_build(key, || async {
-            public_projection(&state).networks(at).await
-        })
+        .get_or_build(
+            key,
+            || state.public_realtime().current_id(),
+            || async { public_projection(&state).networks(at).await },
+        )
         .await
     {
         Ok(rendered) => respond_with_cached_json(&headers, &rendered),

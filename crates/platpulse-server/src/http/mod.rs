@@ -510,6 +510,8 @@ pub struct AppState {
     /// Leader-follower durable group commit coordinator for SQLite Report
     /// Ingestion.
     report_group_commit: Arc<crate::http::report_ingestion::SqliteGroupCommit>,
+    /// Transactional write-through cache for per-Node Peer and RPC projections.
+    ingestion_cache: Arc<crate::http::report_ingestion::IngestionStateCache>,
 }
 
 impl AppState {
@@ -687,6 +689,7 @@ impl AppState {
             capacity,
             write_fences: Arc::new(WriteFences::new()),
             report_group_commit: Arc::new(crate::http::report_ingestion::SqliteGroupCommit::new()),
+            ingestion_cache: Arc::new(crate::http::report_ingestion::IngestionStateCache::new()),
         }
     }
 
@@ -711,6 +714,10 @@ impl AppState {
 
     pub(crate) fn report_group_commit(&self) -> &crate::http::report_ingestion::SqliteGroupCommit {
         &self.report_group_commit
+    }
+
+    pub(crate) fn ingestion_cache(&self) -> &crate::http::report_ingestion::IngestionStateCache {
+        &self.ingestion_cache
     }
 
     pub(crate) fn begin_shutdown(&self) {

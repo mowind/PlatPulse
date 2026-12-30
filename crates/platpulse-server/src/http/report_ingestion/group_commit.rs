@@ -27,7 +27,10 @@ use crate::http::realtime::{AdminResource, PublicResource};
 use crate::http::{AppState, RequestId};
 use platpulse_core::{AgentReport, InventoryDeclaration, Sha256Hex};
 
-use super::{error, execute_report_in_tx, record_security_event, storage_failure};
+use super::{
+    PendingIngestionCacheUpdate, error, execute_report_in_tx, record_security_event,
+    storage_failure,
+};
 
 const MAX_GROUP_SIZE: usize = 16;
 
@@ -123,11 +126,12 @@ pub(super) enum ReportTxOutcome {
         response: Response,
         agent_id: String,
     },
-    /// Commit this Report's writes (accepted receipt or durable rejection receipt)
-    /// and publish `events` only after the outer commit succeeds.
+    /// Commit this Report's writes (accepted receipt or durable rejection receipt),
+    /// apply `cache_update`, and publish `events` only after the outer commit succeeds.
     CommitAndRespond {
         response: Response,
         events: PostCommitEvents,
+        cache_update: PendingIngestionCacheUpdate,
     },
 }
 
@@ -253,6 +257,7 @@ impl SqliteGroupCommit {
         let mut pending_replies: Vec<(oneshot::Sender<Response>, RequestId, Response)> =
             Vec::with_capacity(batch.len());
         let mut events_to_publish: Vec<PostCommitEvents> = Vec::with_capacity(batch.len());
+        let mut cache_updates: Vec<PendingIngestionCacheUpdate> = Vec::with_capacity(batch.len());
         let mut any_writes = false;
         let mut iter = batch.into_iter().enumerate();
         let mut aborted = None;
@@ -307,7 +312,11 @@ impl SqliteGroupCommit {
             };
 
             match outcome {
-                ReportTxOutcome::CommitAndRespond { response, events } => {
+                ReportTxOutcome::CommitAndRespond {
+                    response,
+                    events,
+                    cache_update,
+                } => {
                     if let Some(sp) = &sp_name
                         && let Err(failure) = sqlx::query(&format!("RELEASE SAVEPOINT {sp}"))
                             .execute(&mut *tx)
@@ -325,6 +334,9 @@ impl SqliteGroupCommit {
                     }
                     any_writes = true;
                     events_to_publish.push(events);
+                    if !cache_update.is_empty() {
+                        cache_updates.push(cache_update);
+                    }
                     pending_replies.push((item.reply_tx, item.input.request_id, response));
                 }
                 ReportTxOutcome::RollbackAndRespond(response) => {
@@ -453,6 +465,9 @@ impl SqliteGroupCommit {
                 self.group_commits.fetch_add(1, Ordering::AcqRel);
                 self.grouped_reports
                     .fetch_add(events_to_publish.len() as u64, Ordering::AcqRel);
+            }
+            for update in cache_updates {
+                state.ingestion_cache().apply(update);
             }
             publish_coalesced(state, events_to_publish);
         } else {

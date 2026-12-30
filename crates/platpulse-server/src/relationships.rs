@@ -202,6 +202,54 @@ impl RecordedRelations {
     }
 }
 
+/// Batch variant of [`record_relations`]: loads all open intervals for the
+/// given `(node_id, agent_key, network_key)` items in one query, skips
+/// unchanged Nodes with zero writes, and falls back to [`record_relations`]
+/// only for missing or changed Nodes.
+pub async fn record_relations_batch(
+    connection: &mut AnyConnection,
+    items: &[(&str, &str, &str)],
+    recorded_at: &str,
+) -> Result<(), sqlx::Error> {
+    if items.is_empty() {
+        return Ok(());
+    }
+    let node_ids: Vec<&str> = items.iter().map(|(node_id, _, _)| *node_id).collect();
+    let mut open_by_node: std::collections::HashMap<String, (Option<String>, Option<String>)> =
+        std::collections::HashMap::with_capacity(items.len());
+    for chunk in node_ids.chunks(500) {
+        let ph = crate::database::placeholder_list(chunk.len());
+        let sql = crate::database::bind_placeholders_owned(
+            connection,
+            format!(
+                "SELECT node_id, relation_kind, related_key FROM node_relationship_intervals \
+             WHERE node_id IN ({ph}) AND valid_until IS NULL"
+            ),
+        );
+        let mut query = sqlx::query_as::<_, (String, String, String)>(&sql);
+        for nid in chunk {
+            query = query.bind(*nid);
+        }
+        for (nid, kind, related_key) in query.fetch_all(&mut *connection).await? {
+            let entry = open_by_node.entry(nid).or_default();
+            if kind == RELATION_AGENT {
+                entry.0 = Some(related_key);
+            } else if kind == RELATION_NETWORK {
+                entry.1 = Some(related_key);
+            }
+        }
+    }
+    for &(node_id, agent_key, network_key) in items {
+        let matches = open_by_node.get(node_id).is_some_and(|(agent, network)| {
+            agent.as_deref() == Some(agent_key) && network.as_deref() == Some(network_key)
+        });
+        if !matches {
+            record_relations(connection, node_id, agent_key, network_key, recorded_at).await?;
+        }
+    }
+    Ok(())
+}
+
 /// Record the relations the Server accepts for a Node from `recorded_at` on.
 ///
 /// Called on every accepted Report with the Agent that reported and the Network

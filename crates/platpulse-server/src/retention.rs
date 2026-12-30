@@ -1083,6 +1083,7 @@ pub async fn sweep(state: &AppState, gap_cursor: &mut i64) -> u64 {
     if removed > 0 {
         state.public_metrics_cache().clear();
         state.public_networks_cache().clear();
+        state.ingestion_cache().clear();
     }
     removed
 }

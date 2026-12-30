@@ -243,6 +243,7 @@ pub(crate) async fn purge_node(
     let _sweep_off = crate::retention::hold_sweep_off().await;
     match crate::node_purge::execute(state.db().pool(), &node_id, &principal.0.user_id).await {
         Ok(Some(outcome)) => {
+            state.ingestion_cache().invalidate_node(&node_id);
             // A purge is a collection change for both namespaces. The Admin
             // event may name the Node; the Public reset never carries a
             // private Node ID.

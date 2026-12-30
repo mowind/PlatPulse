@@ -1348,6 +1348,39 @@ pub(crate) fn number_placeholders(sql: &str) -> String {
     numbered
 }
 
+/// Adapt `?` placeholders for the active connection's backend.
+///
+/// PostgreSQL requires numbered `$1, $2, ...` placeholders, whereas SQLite
+/// binds anonymous `?` placeholders in O(1) (numbered `$N` parameters in
+/// SQLite are named VList entries that trigger O(P^2) scans in both
+/// `sqlite3_prepare_v2` and `sqlx-sqlite`'s `bind_parameter_name` loop).
+pub(crate) fn bind_placeholders_owned(conn: &AnyConnection, sql: String) -> String {
+    if conn.backend_name() == sqlite::BACKEND_NAME {
+        #[cfg(debug_assertions)]
+        assert_unnumbered_placeholders(&sql);
+        sql
+    } else {
+        number_placeholders(&sql)
+    }
+}
+
+#[cfg(debug_assertions)]
+fn assert_unnumbered_placeholders(sql: &str) {
+    let mut quote: Option<char> = None;
+    for character in sql.chars() {
+        match (quote, character) {
+            (Some(open), _) if character == open => quote = None,
+            (Some(_), _) => {}
+            (None, '\'' | '"') => quote = Some(character),
+            (None, '$') => debug_assert!(
+                false,
+                "bind_placeholders received text that is already numbered: {sql}"
+            ),
+            (None, _) => {}
+        }
+    }
+}
+
 /// Number of `?` placeholders in one row of a batched statement.
 ///
 /// Report Ingestion writes a variable number of rows per statement — a Peer
@@ -2376,6 +2409,26 @@ mod tests {
             );
         }
 
+        let _ = tx.rollback().await;
+        database.close().await;
+    }
+
+    #[tokio::test]
+    async fn bind_placeholders_keeps_qmarks_on_sqlite_and_numbers_on_postgres() {
+        let dir = tempdir().unwrap();
+        let database = crate::test_support::test_database_in(dir.path()).await;
+        let tx = begin(database.pool()).await.unwrap();
+        let raw = "SELECT * FROM users WHERE user_id = ? AND username = ?";
+        let adapted = bind_placeholders_owned(&tx, raw.to_owned());
+        match database.backend() {
+            StorageBackend::Sqlite => assert_eq!(adapted, raw),
+            StorageBackend::Postgres => {
+                assert_eq!(
+                    adapted,
+                    "SELECT * FROM users WHERE user_id = $1 AND username = $2"
+                );
+            }
+        }
         let _ = tx.rollback().await;
         database.close().await;
     }

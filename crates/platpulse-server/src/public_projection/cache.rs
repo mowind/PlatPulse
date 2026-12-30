@@ -213,6 +213,7 @@ impl PublicNetworksCache {
     pub(crate) async fn get_or_build<T, F, Fut>(
         &self,
         key: NetworksSnapshotKey,
+        current_cursor: impl Fn() -> u64,
         build: F,
     ) -> Result<Arc<PreRenderedJson>, Unavailable>
     where
@@ -227,10 +228,14 @@ impl PublicNetworksCache {
         if let Some(hit) = self.get_if_matching(&key) {
             return Ok(hit);
         }
+        let build_cursor = current_cursor();
         let value = build().await?;
         let rendered = Arc::new(PreRenderedJson::from_serializable(&value)?);
         let entry = Arc::new(NetworksSnapshotEntry {
-            key,
+            key: NetworksSnapshotKey {
+                realtime_cursor: build_cursor,
+                ..key
+            },
             rendered: Arc::clone(&rendered),
         });
         let mut slot = self
@@ -249,7 +254,13 @@ impl PublicNetworksCache {
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         slot.as_ref()
-            .filter(|entry| entry.key == *key)
+            .filter(|entry| {
+                entry.key.realtime_cursor >= key.realtime_cursor
+                    && entry.key.second_bucket == key.second_bucket
+                    && entry.key.geo_provider == key.geo_provider
+                    && entry.key.geo_status == key.geo_status
+                    && entry.key.validator_freshness_seconds == key.validator_freshness_seconds
+            })
             .map(|entry| Arc::clone(&entry.rendered))
     }
 
@@ -306,6 +317,7 @@ impl PublicMetricsCache {
         window: PublicMetricWindow,
         realtime_cursor: u64,
         second_bucket: i64,
+        current_cursor: impl Fn() -> u64,
         build: F,
     ) -> Result<Option<Arc<PreRenderedJson>>, Unavailable>
     where
@@ -321,6 +333,7 @@ impl PublicMetricsCache {
         if let Some(hit) = self.get_if_matching(node_id, window, realtime_cursor, second_bucket) {
             return Ok(Some(hit));
         }
+        let build_cursor = current_cursor();
         let Some(value) = build().await? else {
             return Ok(None);
         };
@@ -343,7 +356,7 @@ impl PublicMetricsCache {
         entries.insert(
             key,
             MetricsSnapshotEntry {
-                realtime_cursor,
+                realtime_cursor: build_cursor,
                 second_bucket,
                 rendered: Arc::clone(&rendered),
                 last_used_seq: AtomicU64::new(seq),
@@ -366,7 +379,7 @@ impl PublicMetricsCache {
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let entry = entries.get(&(node_id.to_owned(), window))?;
-        if entry.realtime_cursor != realtime_cursor || entry.second_bucket != second_bucket {
+        if entry.realtime_cursor < realtime_cursor || entry.second_bucket != second_bucket {
             return None;
         }
         entry.last_used_seq.store(
@@ -467,5 +480,65 @@ mod tests {
 
         headers.insert(header::IF_NONE_MATCH, HeaderValue::from_static("\"miss\""));
         assert!(!if_none_match_matches(&headers, &etag));
+    }
+
+    #[tokio::test]
+    async fn public_networks_cache_coalesces_linearizably_across_cursor_advance() {
+        let cache = PublicNetworksCache::new();
+        let cursor = AtomicU64::new(10);
+        let key_at = |c: u64| NetworksSnapshotKey {
+            realtime_cursor: c,
+            second_bucket: 1_700_000_000,
+            geo_provider: GeoProvider::Disabled,
+            geo_status: crate::geo::GeoLoader::disabled().status(),
+            validator_freshness_seconds: 300,
+        };
+
+        // Caller enters at cursor 10, while the cursor advances to 12 just
+        // before the build runs.
+        cursor.store(12, Ordering::Release);
+        let first = cache
+            .get_or_build(
+                key_at(10),
+                || cursor.load(Ordering::Acquire),
+                || async { Ok(serde_json::json!({ "cursor": 12 })) },
+            )
+            .await
+            .unwrap();
+        assert_eq!(cache.rebuilds(), 1);
+
+        // Both cursor 10 and cursor 12 reuse the snapshot built at 12.
+        let hit_10 = cache
+            .get_or_build(
+                key_at(10),
+                || cursor.load(Ordering::Acquire),
+                || async { Ok(serde_json::json!({ "cursor": 999 })) },
+            )
+            .await
+            .unwrap();
+        let hit_12 = cache
+            .get_or_build(
+                key_at(12),
+                || cursor.load(Ordering::Acquire),
+                || async { Ok(serde_json::json!({ "cursor": 999 })) },
+            )
+            .await
+            .unwrap();
+        assert_eq!(cache.rebuilds(), 1);
+        assert!(Arc::ptr_eq(&first, &hit_10));
+        assert!(Arc::ptr_eq(&first, &hit_12));
+
+        // Cursor 13 is newer than the cached snapshot and must rebuild.
+        cursor.store(13, Ordering::Release);
+        let next = cache
+            .get_or_build(
+                key_at(13),
+                || cursor.load(Ordering::Acquire),
+                || async { Ok(serde_json::json!({ "cursor": 13 })) },
+            )
+            .await
+            .unwrap();
+        assert_eq!(cache.rebuilds(), 2);
+        assert!(!Arc::ptr_eq(&first, &next));
     }
 }

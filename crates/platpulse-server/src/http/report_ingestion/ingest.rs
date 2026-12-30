@@ -264,7 +264,11 @@ async fn ingest_report(
             }
             response
         }
-        ReportTxOutcome::CommitAndRespond { response, events } => {
+        ReportTxOutcome::CommitAndRespond {
+            response,
+            events,
+            cache_update,
+        } => {
             if let Err(commit_failure) = tx.commit().await {
                 return storage_failure(
                     &state,
@@ -273,6 +277,7 @@ async fn ingest_report(
                     &commit_failure,
                 );
             }
+            state.ingestion_cache().apply(cache_update);
             events.publish_single(&state);
             response
         }
@@ -348,6 +353,7 @@ pub(super) async fn execute_report_in_tx<I: ReportInventory>(
                         rejected_agent_id: Some(parsed.agent_id.to_string()),
                         ..Default::default()
                     },
+                    cache_update: PendingIngestionCacheUpdate::default(),
                 },
                 Ok(StoreOutcome::Replay(replay)) => {
                     ReportTxOutcome::RollbackAndRespond(replay.into_response(&request_id.0))
@@ -411,24 +417,29 @@ pub(super) async fn execute_report_in_tx<I: ReportInventory>(
         inventory_revision: effective_inventory_revision,
         nodes: node_admission,
     } = admission;
-    let mut projection_report = parsed.clone();
-    projection_report
-        .nodes
-        .retain(|node| node_admission.admits(node.node_id));
-    projection_report.block_summaries.clear();
-    projection_report.history_gaps.clear();
     let geo_provider = state.geo_config().provider;
     let history = state.capacity().history_gate();
-    if let Err(save_error) =
-        save_current(tx, &history, &projection_report, stamp, geo_provider).await
+    let cache_update = match save_current(
+        tx,
+        &history,
+        parsed,
+        &node_admission,
+        state.ingestion_cache(),
+        stamp,
+        geo_provider,
+    )
+    .await
     {
-        return ReportTxOutcome::RollbackAndRespond(storage_failure(
-            state,
-            &request_id.0,
-            "save current observations",
-            &save_error,
-        ));
-    }
+        Ok(update) => update,
+        Err(save_error) => {
+            return ReportTxOutcome::RollbackAndRespond(storage_failure(
+                state,
+                &request_id.0,
+                "save current observations",
+                &save_error,
+            ));
+        }
+    };
     let block_admission = match admit(tx, parsed, &node_admission, &now_text, |at| {
         stamp.history_at(at)
     })
@@ -459,7 +470,7 @@ pub(super) async fn execute_report_in_tx<I: ReportInventory>(
             &failure,
         ));
     }
-    let network_keys = projection_report
+    let network_keys = parsed
         .inventory
         .nodes()
         .iter()
@@ -860,15 +871,16 @@ pub(super) async fn execute_report_in_tx<I: ReportInventory>(
     let peer_component_present = parsed.nodes.iter().any(|node| node.chain.peers.is_some());
     let public_node_all = inventory_changed || parsed.inventory.nodes().is_empty();
     let public_node_ids = if !public_node_all {
-        projection_report
+        parsed
             .nodes
             .iter()
+            .filter(|node| node_admission.admits(node.node_id))
             .map(|node| node.node_id.to_string())
             .collect::<Vec<_>>()
     } else {
         Vec::new()
     };
-    let public_network_keys = projection_report
+    let public_network_keys = parsed
         .inventory
         .nodes()
         .iter()
@@ -887,6 +899,7 @@ pub(super) async fn execute_report_in_tx<I: ReportInventory>(
             alert_changes: alert_changes > 0,
             rejected_agent_id: None,
         },
+        cache_update,
     }
 }
 
@@ -2675,5 +2688,84 @@ mod tests {
             security_events, 1,
             "conflicting sibling must record its security event without aborting neighbors"
         );
+    }
+
+    #[tokio::test]
+    async fn ingestion_state_cache_serves_steady_state_and_rolls_back_cleanly_on_failure() {
+        let (_dir, state, agent_id) = state_with_agent().await;
+        let make_report = |report_id: &str, sequence: u64, peer_id: &str| {
+            let mut val: serde_json::Value = serde_json::from_slice(&v2_report_body(
+                report_id,
+                sequence,
+                1,
+                V2_BOOT_ID,
+                &["ws://127.0.0.1:6790"],
+            ))
+            .unwrap();
+            val["agent_id"] = serde_json::json!(agent_id);
+            let obs = val["generated_at"].clone();
+            val["nodes"][0]["chain"]["peers"] = serde_json::json!({
+                "status": "ok",
+                "attempted_at": obs,
+                "latest_observed_at": obs,
+                "state_revision": sequence,
+                "value_revision": sequence,
+                "latest": {
+                    "peers": [{
+                        "peer_id": peer_id,
+                        "remote_ip": "203.0.113.5",
+                        "direction": "inbound",
+                        "trusted": true,
+                        "static_peer": false,
+                        "consensus_peer": false,
+                        "client_name": "PlatON/v1.4.0",
+                        "caps": ["cbft/1"],
+                        "cbft_protocol_version": 1,
+                        "cbft_highest_qc_block": 100,
+                        "cbft_locked_block": 99,
+                        "cbft_commit_block": 98
+                    }]
+                }
+            });
+            serde_json::to_vec(&val).unwrap()
+        };
+
+        // 1. Accepted report populates cache.
+        let r1 = submit_v2(
+            &state,
+            &agent_id,
+            make_report("0195f2a1-5000-4000-8000-000000000001", 1, "peer-a"),
+        )
+        .await;
+        assert_eq!(r1.disposition, ReceiptDisposition::Accepted);
+        assert!(state.ingestion_cache().get_peers(V2_NODE_A).is_some());
+        assert!(state.ingestion_cache().get_rpc(V2_NODE_A).is_some());
+
+        // 2. Conflicting/rolled-back report must NOT pollute the cache.
+        let (status, _) = submit_v2_raw(
+            &state,
+            &agent_id,
+            make_report("0195f2a1-5000-4000-8000-000000000002", 1, "peer-bad"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let cached = state.ingestion_cache().get_peers(V2_NODE_A).unwrap();
+        assert_eq!(cached.stored.peer_count(), 1);
+        assert!(cached.stored.contains_peer("peer-a"));
+        assert!(!cached.stored.contains_peer("peer-bad"));
+
+        // 3. invalidate_node clears cache and next accepted report reloads it.
+        state.ingestion_cache().invalidate_node(V2_NODE_A);
+        assert!(state.ingestion_cache().get_peers(V2_NODE_A).is_none());
+        let r2 = submit_v2(
+            &state,
+            &agent_id,
+            make_report("0195f2a1-5000-4000-8000-000000000003", 2, "peer-b"),
+        )
+        .await;
+        assert_eq!(r2.disposition, ReceiptDisposition::Accepted);
+        let reloaded = state.ingestion_cache().get_peers(V2_NODE_A).unwrap();
+        assert!(reloaded.stored.contains_peer("peer-b"));
+        assert!(!reloaded.stored.contains_peer("peer-a"));
     }
 }

@@ -438,13 +438,16 @@ pub async fn record_state_batch(
         std::collections::HashMap::new();
     for chunk in node_ids.chunks(500) {
         let ph = crate::database::placeholder_list(chunk.len());
-        let sql = crate::database::number_placeholders(&format!(
-            "SELECT node_id, component, first_observed_at, last_observed_at, last_received_at, \
+        let sql = crate::database::bind_placeholders_owned(
+            tx,
+            format!(
+                "SELECT node_id, component, first_observed_at, last_observed_at, last_received_at, \
              last_collection_state, last_value_source, last_value_observed_at, last_error_code, \
              last_syncing, last_entry_at, last_delivery_at, entry_count, change_count, \
              anchor_count, replayed_count, corrected_count, released_before \
              FROM node_state_series_state WHERE node_id IN ({ph})"
-        ));
+            ),
+        );
         let mut query = sqlx::query_as::<_, StateLedgerRow>(&sql);
         for node_id in chunk {
             query = query.bind(*node_id);
@@ -459,8 +462,10 @@ pub async fn record_state_batch(
         std::collections::HashMap::new();
     for chunk in node_ids.chunks(500) {
         let ph = crate::database::placeholder_list(chunk.len());
-        let sql = crate::database::number_placeholders(&format!(
-            "SELECT o.node_id, o.component, o.observed_at, o.collection_state, o.value_source, o.error_code, o.syncing \
+        let sql = crate::database::bind_placeholders_owned(
+            tx,
+            format!(
+                "SELECT o.node_id, o.component, o.observed_at, o.collection_state, o.value_source, o.error_code, o.syncing \
              FROM node_state_observations o \
              JOIN ( \
                  SELECT node_id, component, MAX(observed_at) AS max_observed_at \
@@ -468,7 +473,8 @@ pub async fn record_state_batch(
                  WHERE node_id IN ({ph}) \
                  GROUP BY node_id, component \
              ) m ON o.node_id = m.node_id AND o.component = m.component AND o.observed_at = m.max_observed_at"
-        ));
+            ),
+        );
         let mut query = sqlx::query_as::<
             _,
             (
@@ -557,7 +563,7 @@ pub async fn record_state_batch(
         let values = std::iter::repeat_n("(?,?,?,?,?,?,?,?,?,?,NULL,?,1,1,0,0,0,?)", chunk.len())
             .collect::<Vec<_>>()
             .join(",");
-        let sql = crate::database::number_placeholders(&format!(
+        let sql = crate::database::bind_placeholders_owned(tx, format!(
             "INSERT INTO node_state_series_state (
                 node_id, component, first_observed_at, last_observed_at, last_received_at,
                 last_collection_state, last_value_source, last_value_observed_at, last_error_code,

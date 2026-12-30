@@ -262,6 +262,7 @@ pub(crate) async fn remove_agent(
     .await
     {
         Ok(crate::agent_removal::AgentRemovalOutcome::Removed(result)) => {
+            state.ingestion_cache().clear();
             state.db().notify_agent_auth_changed();
             state
                 .admin_realtime()

@@ -168,46 +168,69 @@ impl Admission {
             self.retire_undeclared(tx, agent_id, report, now_text)
                 .await?;
         }
-        for node in report.inventory.nodes() {
-            if !self.nodes.admits(node.node_id) {
-                continue;
+        let admitted_nodes: Vec<_> = report
+            .inventory
+            .nodes()
+            .iter()
+            .filter(|node| self.nodes.admits(node.node_id))
+            .map(|node| (node, node.node_id.to_string()))
+            .collect();
+        for chunk in admitted_nodes.chunks(100) {
+            let values = std::iter::repeat_n("(?,?,?,?,?,'active','private',?,?,?)", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = crate::database::bind_placeholders_owned(
+                tx,
+                format!(
+                    "INSERT INTO nodes (node_id, agent_id, network_key, display_name, rpc_endpoint, lifecycle, visibility, inventory_revision, first_seen_at, updated_at) \
+                 VALUES {values} \
+                 ON CONFLICT(node_id) DO UPDATE SET \
+                 network_key=excluded.network_key, \
+                 display_name=COALESCE(nodes.display_name, excluded.display_name), \
+                 rpc_endpoint=excluded.rpc_endpoint, \
+                 lifecycle='active', \
+                 inventory_revision=excluded.inventory_revision, \
+                 updated_at=excluded.updated_at \
+                 WHERE nodes.agent_id=excluded.agent_id \
+                 RETURNING node_id"
+                ),
+            );
+            let mut query = sqlx::query_scalar::<_, String>(&sql);
+            for (node, node_id) in chunk {
+                query = query
+                    .bind(node_id.as_str())
+                    .bind(agent_id)
+                    .bind(node.network_key.as_str())
+                    .bind(&node.display_name)
+                    .bind(node.rpc_endpoint.as_str())
+                    .bind(self.inventory_revision as i64)
+                    .bind(now_text)
+                    .bind(now_text);
             }
-            let projected = sqlx::query("INSERT INTO nodes (node_id, agent_id, network_key, display_name, rpc_endpoint, lifecycle, visibility, inventory_revision, first_seen_at, updated_at) VALUES ($1, $2, $3, $4, $5, 'active', 'private', $6, $7, $8) ON CONFLICT(node_id) DO UPDATE SET network_key=excluded.network_key, display_name=COALESCE(nodes.display_name, excluded.display_name), rpc_endpoint=excluded.rpc_endpoint, lifecycle='active', inventory_revision=excluded.inventory_revision, updated_at=excluded.updated_at WHERE nodes.agent_id=excluded.agent_id")
-                .bind(node.node_id.to_string())
-                .bind(agent_id)
-                .bind(node.network_key.as_str())
-                .bind(&node.display_name)
-                .bind(node.rpc_endpoint.as_str())
-                .bind(self.inventory_revision as i64)
-                .bind(now_text)
-                .bind(now_text)
-                .execute(&mut **tx)
+            let returned = query
+                .fetch_all(&mut **tx)
                 .await
                 .map_err(IngestFailure::of("project inventory node"))?;
             // The projection only ever follows its owner: a row another Agent
             // owns is never overwritten here, even if a writer got past the
             // ownership check above.
-            if projected.rows_affected() != 1 {
+            if returned.len() != chunk.len() {
                 tracing::warn!(
-                    node_id = %node.node_id,
-                    "node owner changed between admission and projection; report refused for retry"
+                    agent_id = %agent_id,
+                    "node owner changed between admission and projection (expected {}, projected {}); report refused for retry",
+                    chunk.len(),
+                    returned.len()
                 );
                 return Ok(InventoryApplied::OwnerChanged);
             }
-            // A first Report opens the relation intervals; a change of
-            // reporting Agent or Network key closes the old interval and opens
-            // the new one, so history is never read from the Node's current
-            // columns.
-            crate::relationships::record_relations(
-                tx,
-                &node.node_id.to_string(),
-                agent_id,
-                node.network_key.as_str(),
-                now_text,
-            )
+        }
+        let relation_items: Vec<(&str, &str, &str)> = admitted_nodes
+            .iter()
+            .map(|(node, node_id)| (node_id.as_str(), agent_id, node.network_key.as_str()))
+            .collect();
+        crate::relationships::record_relations_batch(tx, &relation_items, now_text)
             .await
             .map_err(IngestFailure::of("record node relations"))?;
-        }
         Ok(InventoryApplied::Applied {
             ownership_contradiction,
         })
@@ -236,9 +259,10 @@ impl Admission {
             std::collections::HashMap::with_capacity(admitted_ids.len());
         for chunk in admitted_ids.chunks(500) {
             let placeholders = crate::database::placeholder_list(chunk.len());
-            let sql = crate::database::number_placeholders(&format!(
-                "SELECT node_id, agent_id FROM nodes WHERE node_id IN ({placeholders})"
-            ));
+            let sql = crate::database::bind_placeholders_owned(
+                tx,
+                format!("SELECT node_id, agent_id FROM nodes WHERE node_id IN ({placeholders})"),
+            );
             let mut query = sqlx::query_as::<_, (String, String)>(&sql);
             for nid in chunk {
                 query = query.bind(nid);
@@ -315,9 +339,12 @@ impl Admission {
         let placeholders = std::iter::repeat_n("?", accepted.len())
             .collect::<Vec<_>>()
             .join(",");
-        let sql = crate::database::number_placeholders(&format!(
-            "UPDATE nodes SET lifecycle='retired', updated_at=? WHERE agent_id=? AND node_id NOT IN ({placeholders})"
-        ));
+        let sql = crate::database::bind_placeholders_owned(
+            tx,
+            format!(
+                "UPDATE nodes SET lifecycle='retired', updated_at=? WHERE agent_id=? AND node_id NOT IN ({placeholders})"
+            ),
+        );
         let mut query = sqlx::query(&sql).bind(now_text).bind(agent_id);
         for node_id in &accepted {
             query = query.bind(node_id);
@@ -412,29 +439,62 @@ pub(super) async fn admit_report<I: ReportInventory>(
     // Transfer written ahead of it would be committed together with the
     // rejection receipt.
     let mut nodes = NodeAdmission::default();
-    for node in report.inventory.nodes() {
-        // A purged Node ID is a permanent admission boundary (design §15.3,
-        // ADR 0004, issue #170): the Owner already erased this Node's
-        // projection, monitoring history, and Validator Links, and no later
-        // Inventory revision, retry, restart, or background write may
-        // reconstruct them. Reject the entry per Node so a valid sibling in
-        // the same legal report still reports, and do not let a stale or
-        // unknown Network key on the removed ID block the rest of the report.
-        if crate::node_purge::is_purged(tx, &node.node_id.to_string())
+    let inv_node_ids: Vec<String> = report
+        .inventory
+        .nodes()
+        .iter()
+        .map(|node| node.node_id.to_string())
+        .collect();
+    let mut purged_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for chunk in inv_node_ids.chunks(500) {
+        let ph = crate::database::placeholder_list(chunk.len());
+        let sql = crate::database::bind_placeholders_owned(
+            tx,
+            format!("SELECT node_id FROM deleted_nodes WHERE node_id IN ({ph})"),
+        );
+        let mut query = sqlx::query_scalar::<_, String>(&sql);
+        for nid in chunk {
+            query = query.bind(nid);
+        }
+        for nid in query
+            .fetch_all(&mut **tx)
             .await
             .map_err(IngestFailure::of("read node purge"))?
         {
-            nodes.refuse_purged(node.node_id);
-            continue;
+            purged_ids.insert(nid);
         }
-        let known = sqlx::query_scalar::<_, String>(
-            "SELECT network_key FROM networks WHERE network_key = $1",
-        )
-        .bind(node.network_key.as_str())
-        .fetch_optional(&mut **tx)
-        .await
-        .map_err(IngestFailure::of("read network"))?;
-        if known.is_none() {
+    }
+    let mut network_keys_to_check: std::collections::BTreeSet<&str> =
+        std::collections::BTreeSet::new();
+    for (node, node_id) in report.inventory.nodes().iter().zip(&inv_node_ids) {
+        if purged_ids.contains(node_id.as_str()) {
+            nodes.refuse_purged(node.node_id);
+        } else {
+            network_keys_to_check.insert(node.network_key.as_str());
+        }
+    }
+    if !network_keys_to_check.is_empty() {
+        let keys: Vec<&str> = network_keys_to_check.into_iter().collect();
+        let mut known_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for chunk in keys.chunks(500) {
+            let ph = crate::database::placeholder_list(chunk.len());
+            let sql = crate::database::bind_placeholders_owned(
+                tx,
+                format!("SELECT network_key FROM networks WHERE network_key IN ({ph})"),
+            );
+            let mut query = sqlx::query_scalar::<_, String>(&sql);
+            for key in chunk {
+                query = query.bind(*key);
+            }
+            for key in query
+                .fetch_all(&mut **tx)
+                .await
+                .map_err(IngestFailure::of("read network"))?
+            {
+                known_keys.insert(key);
+            }
+        }
+        if keys.iter().any(|k| !known_keys.contains(*k)) {
             return Ok(ReportRejection::plain(
                 RejectionCode::NetworkKeyUnknown,
                 "Network key is not registered",

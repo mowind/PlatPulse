@@ -2082,9 +2082,10 @@ impl ReportEvalContext {
         if !node_ids.is_empty() {
             for chunk in node_ids.chunks(500) {
                 let ph = crate::database::placeholder_list(chunk.len());
-                let sql = crate::database::number_placeholders(&format!(
-                    "SELECT node_id, network_key FROM nodes WHERE node_id IN ({ph})"
-                ));
+                let sql = crate::database::bind_placeholders_owned(
+                    executor,
+                    format!("SELECT node_id, network_key FROM nodes WHERE node_id IN ({ph})"),
+                );
                 let mut q = sqlx::query_as::<_, (String, Option<String>)>(&sql);
                 for nid in chunk {
                     q = q.bind(nid);
@@ -2106,14 +2107,20 @@ impl ReportEvalContext {
             for chunk in node_ids.chunks(400) {
                 let node_ph = crate::database::placeholder_list(chunk.len());
                 let sql = if network_keys.is_empty() {
-                    crate::database::number_placeholders(&format!(
-                        "SELECT rule_key, scope_kind, scope_value, enabled, severity, condition_json FROM alert_rule_overrides WHERE scope_kind = 'node' AND scope_value IN ({node_ph})"
-                    ))
+                    crate::database::bind_placeholders_owned(
+                        executor,
+                        format!(
+                            "SELECT rule_key, scope_kind, scope_value, enabled, severity, condition_json FROM alert_rule_overrides WHERE scope_kind = 'node' AND scope_value IN ({node_ph})"
+                        ),
+                    )
                 } else {
                     let net_ph = crate::database::placeholder_list(network_keys.len());
-                    crate::database::number_placeholders(&format!(
-                        "SELECT rule_key, scope_kind, scope_value, enabled, severity, condition_json FROM alert_rule_overrides WHERE (scope_kind = 'node' AND scope_value IN ({node_ph})) OR (scope_kind = 'network' AND scope_value IN ({net_ph}))"
-                    ))
+                    crate::database::bind_placeholders_owned(
+                        executor,
+                        format!(
+                            "SELECT rule_key, scope_kind, scope_value, enabled, severity, condition_json FROM alert_rule_overrides WHERE (scope_kind = 'node' AND scope_value IN ({node_ph})) OR (scope_kind = 'network' AND scope_value IN ({net_ph}))"
+                        ),
+                    )
                 };
                 let mut q = sqlx::query_as::<
                     _,
@@ -2150,9 +2157,12 @@ impl ReportEvalContext {
 
             for chunk in node_ids.chunks(500) {
                 let ph = crate::database::placeholder_list(chunk.len());
-                let sql = crate::database::number_placeholders(&format!(
-                    "SELECT node_id, scope, component_key, state, error_code, error_message, value_revision, observation_at, received_at, value_received_at FROM component_status WHERE node_id IN ({ph})"
-                ));
+                let sql = crate::database::bind_placeholders_owned(
+                    executor,
+                    format!(
+                        "SELECT node_id, scope, component_key, state, error_code, error_message, value_revision, observation_at, received_at, value_received_at FROM component_status WHERE node_id IN ({ph})"
+                    ),
+                );
                 let mut q = sqlx::query_as::<
                     _,
                     (
@@ -2215,9 +2225,12 @@ impl ReportEvalContext {
 
             for chunk in node_ids.chunks(500) {
                 let ph = crate::database::placeholder_list(chunk.len());
-                let sql = crate::database::number_placeholders(&format!(
-                    "SELECT node_id, current_head, COALESCE(observation_at, updated_at), updated_at FROM block_history_state WHERE node_id IN ({ph})"
-                ));
+                let sql = crate::database::bind_placeholders_owned(
+                    executor,
+                    format!(
+                        "SELECT node_id, current_head, COALESCE(observation_at, updated_at), updated_at FROM block_history_state WHERE node_id IN ({ph})"
+                    ),
+                );
                 let mut q = sqlx::query_as::<
                     _,
                     (String, Option<i64>, Option<String>, Option<String>),
@@ -2241,9 +2254,12 @@ impl ReportEvalContext {
 
             for chunk in node_ids.chunks(500) {
                 let ph = crate::database::placeholder_list(chunk.len());
-                let sql = crate::database::number_placeholders(&format!(
-                    "SELECT node_id, syncing, current_block, highest_block, consensus_epoch, consensus_view_number, consensus_highest_commit_block, network_genesis_hash, network_chain_id, network_p2p_network_id, network_address_hrp FROM current_node_chain_observations WHERE node_id IN ({ph})"
-                ));
+                let sql = crate::database::bind_placeholders_owned(
+                    executor,
+                    format!(
+                        "SELECT node_id, syncing, current_block, highest_block, consensus_epoch, consensus_view_number, consensus_highest_commit_block, network_genesis_hash, network_chain_id, network_p2p_network_id, network_address_hrp FROM current_node_chain_observations WHERE node_id IN ({ph})"
+                    ),
+                );
                 let mut q = sqlx::query_as::<
                     _,
                     (
@@ -2298,9 +2314,12 @@ impl ReportEvalContext {
             if !network_keys.is_empty() {
                 for chunk in network_keys.chunks(500) {
                     let ph = crate::database::placeholder_list(chunk.len());
-                    let sql = crate::database::number_placeholders(&format!(
-                        "SELECT network_key, genesis_hash, chain_id, p2p_network_id, address_hrp FROM networks WHERE network_key IN ({ph})"
-                    ));
+                    let sql = crate::database::bind_placeholders_owned(
+                        executor,
+                        format!(
+                            "SELECT network_key, genesis_hash, chain_id, p2p_network_id, address_hrp FROM networks WHERE network_key IN ({ph})"
+                        ),
+                    );
                     let mut q = sqlx::query_as::<
                         _,
                         (
@@ -2320,9 +2339,12 @@ impl ReportEvalContext {
                 }
                 for chunk in network_keys.chunks(500) {
                     let ph = crate::database::placeholder_list(chunk.len());
-                    let sql = crate::database::number_placeholders(&format!(
-                        "SELECT network_key, block_number FROM network_reference_heads WHERE network_key IN ({ph})"
-                    ));
+                    let sql = crate::database::bind_placeholders_owned(
+                        executor,
+                        format!(
+                            "SELECT network_key, block_number FROM network_reference_heads WHERE network_key IN ({ph})"
+                        ),
+                    );
                     let mut q = sqlx::query_as::<_, (String, Option<i64>)>(&sql);
                     for nk in chunk {
                         q = q.bind(nk);
@@ -2344,9 +2366,12 @@ impl ReportEvalContext {
         let mut states = HashMap::new();
         for chunk in subject_keys.chunks(500) {
             let ph = crate::database::placeholder_list(chunk.len());
-            let sql = crate::database::number_placeholders(&format!(
-                "SELECT rule_key, subject_key, state, since, pending_since, firing_since, recovering_since, input_kind, input_value, input_detail, evidence_json, evaluation_unavailable, last_evaluated_at FROM alert_rule_state WHERE subject_key IN ({ph})"
-            ));
+            let sql = crate::database::bind_placeholders_owned(
+                executor,
+                format!(
+                    "SELECT rule_key, subject_key, state, since, pending_since, firing_since, recovering_since, input_kind, input_value, input_detail, evidence_json, evaluation_unavailable, last_evaluated_at FROM alert_rule_state WHERE subject_key IN ({ph})"
+                ),
+            );
             let mut q = sqlx::query_as::<
                 _,
                 (
@@ -2806,9 +2831,12 @@ async fn flush_rule_state_upserts(
 ) -> Result<(), sqlx::Error> {
     for chunk in upserts.chunks(50) {
         let values = crate::database::row_placeholders(14, chunk.len());
-        let sql = crate::database::number_placeholders(&format!(
-            "INSERT INTO alert_rule_state (rule_key, subject_kind, subject_key, state, since, pending_since, firing_since, recovering_since, input_kind, input_value, input_detail, evidence_json, evaluation_unavailable, last_evaluated_at) VALUES {values} ON CONFLICT(rule_key, subject_key) DO UPDATE SET state=excluded.state, since=excluded.since, pending_since=excluded.pending_since, firing_since=excluded.firing_since, recovering_since=excluded.recovering_since, input_kind=excluded.input_kind, input_value=excluded.input_value, input_detail=excluded.input_detail, evidence_json=excluded.evidence_json, evaluation_unavailable=excluded.evaluation_unavailable, last_evaluated_at=excluded.last_evaluated_at"
-        ));
+        let sql = crate::database::bind_placeholders_owned(
+            executor,
+            format!(
+                "INSERT INTO alert_rule_state (rule_key, subject_kind, subject_key, state, since, pending_since, firing_since, recovering_since, input_kind, input_value, input_detail, evidence_json, evaluation_unavailable, last_evaluated_at) VALUES {values} ON CONFLICT(rule_key, subject_key) DO UPDATE SET state=excluded.state, since=excluded.since, pending_since=excluded.pending_since, firing_since=excluded.firing_since, recovering_since=excluded.recovering_since, input_kind=excluded.input_kind, input_value=excluded.input_value, input_detail=excluded.input_detail, evidence_json=excluded.evidence_json, evaluation_unavailable=excluded.evaluation_unavailable, last_evaluated_at=excluded.last_evaluated_at"
+            ),
+        );
         let mut query = sqlx::query(&sql);
         for row in chunk {
             query = query

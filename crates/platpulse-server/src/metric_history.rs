@@ -1566,13 +1566,19 @@ pub(crate) async fn record_batch(
     for chunk in owner_ids.chunks(500) {
         let placeholders = crate::database::placeholder_list(chunk.len());
         let sql = if schema.has_dimension {
-            crate::database::number_placeholders(&format!(
-                "SELECT agent_id, metric, dimension, last_observed_at FROM host_metric_series_state WHERE agent_id IN ({placeholders})"
-            ))
+            crate::database::bind_placeholders_owned(
+                tx,
+                format!(
+                    "SELECT agent_id, metric, dimension, last_observed_at FROM host_metric_series_state WHERE agent_id IN ({placeholders})"
+                ),
+            )
         } else {
-            crate::database::number_placeholders(&format!(
-                "SELECT node_id, metric, '' AS dimension, last_observed_at FROM node_metric_series_state WHERE node_id IN ({placeholders})"
-            ))
+            crate::database::bind_placeholders_owned(
+                tx,
+                format!(
+                    "SELECT node_id, metric, '' AS dimension, last_observed_at FROM node_metric_series_state WHERE node_id IN ({placeholders})"
+                ),
+            )
         };
         let mut query = sqlx::query_as::<_, (String, String, String, String)>(&sql);
         for owner_id in chunk {
@@ -1653,13 +1659,19 @@ pub(crate) async fn record_batch(
         for chunk in raw_list.chunks(80) {
             let values = crate::database::row_placeholders(raw_cols, chunk.len());
             let sql = if schema.has_dimension {
-                crate::database::number_placeholders(&format!(
-                    "INSERT INTO host_metric_samples (agent_id, metric, dimension, source_observed_at, observed_at, received_at, value) VALUES {values} ON CONFLICT(agent_id, metric, dimension, source_observed_at) DO UPDATE SET value = excluded.value"
-                ))
+                crate::database::bind_placeholders_owned(
+                    tx,
+                    format!(
+                        "INSERT INTO host_metric_samples (agent_id, metric, dimension, source_observed_at, observed_at, received_at, value) VALUES {values} ON CONFLICT(agent_id, metric, dimension, source_observed_at) DO UPDATE SET value = excluded.value"
+                    ),
+                )
             } else {
-                crate::database::number_placeholders(&format!(
-                    "INSERT INTO node_metric_samples (node_id, metric, source_observed_at, observed_at, received_at, value) VALUES {values} ON CONFLICT(node_id, metric, source_observed_at) DO UPDATE SET value = excluded.value"
-                ))
+                crate::database::bind_placeholders_owned(
+                    tx,
+                    format!(
+                        "INSERT INTO node_metric_samples (node_id, metric, source_observed_at, observed_at, received_at, value) VALUES {values} ON CONFLICT(node_id, metric, source_observed_at) DO UPDATE SET value = excluded.value"
+                    ),
+                )
             };
             let mut query = sqlx::query(&sql);
             for item in chunk {
@@ -1726,13 +1738,19 @@ pub(crate) async fn record_batch(
         for chunk in ledger_list.chunks(60) {
             let values = crate::database::row_placeholders(ledger_cols, chunk.len());
             let sql = if schema.has_dimension {
-                crate::database::number_placeholders(&format!(
-                    "INSERT INTO host_metric_series_state (agent_id, metric, dimension, first_observed_at, last_observed_at, last_received_at, observation_count, replayed_count, corrected_count, updated_at) VALUES {values} ON CONFLICT(agent_id, metric, dimension) DO UPDATE SET first_observed_at = CASE WHEN host_metric_series_state.first_observed_at <= excluded.first_observed_at THEN host_metric_series_state.first_observed_at ELSE excluded.first_observed_at END, last_received_at = CASE WHEN excluded.last_observed_at >= host_metric_series_state.last_observed_at THEN excluded.last_received_at ELSE host_metric_series_state.last_received_at END, last_observed_at = CASE WHEN host_metric_series_state.last_observed_at >= excluded.last_observed_at THEN host_metric_series_state.last_observed_at ELSE excluded.last_observed_at END, observation_count = host_metric_series_state.observation_count + excluded.observation_count, updated_at = excluded.updated_at"
-                ))
+                crate::database::bind_placeholders_owned(
+                    tx,
+                    format!(
+                        "INSERT INTO host_metric_series_state (agent_id, metric, dimension, first_observed_at, last_observed_at, last_received_at, observation_count, replayed_count, corrected_count, updated_at) VALUES {values} ON CONFLICT(agent_id, metric, dimension) DO UPDATE SET first_observed_at = CASE WHEN host_metric_series_state.first_observed_at <= excluded.first_observed_at THEN host_metric_series_state.first_observed_at ELSE excluded.first_observed_at END, last_received_at = CASE WHEN excluded.last_observed_at >= host_metric_series_state.last_observed_at THEN excluded.last_received_at ELSE host_metric_series_state.last_received_at END, last_observed_at = CASE WHEN host_metric_series_state.last_observed_at >= excluded.last_observed_at THEN host_metric_series_state.last_observed_at ELSE excluded.last_observed_at END, observation_count = host_metric_series_state.observation_count + excluded.observation_count, updated_at = excluded.updated_at"
+                    ),
+                )
             } else {
-                crate::database::number_placeholders(&format!(
-                    "INSERT INTO node_metric_series_state (node_id, metric, first_observed_at, last_observed_at, last_received_at, observation_count, replayed_count, corrected_count, updated_at) VALUES {values} ON CONFLICT(node_id, metric) DO UPDATE SET first_observed_at = CASE WHEN node_metric_series_state.first_observed_at <= excluded.first_observed_at THEN node_metric_series_state.first_observed_at ELSE excluded.first_observed_at END, last_received_at = CASE WHEN excluded.last_observed_at >= node_metric_series_state.last_observed_at THEN excluded.last_received_at ELSE node_metric_series_state.last_received_at END, last_observed_at = CASE WHEN node_metric_series_state.last_observed_at >= excluded.last_observed_at THEN node_metric_series_state.last_observed_at ELSE excluded.last_observed_at END, observation_count = node_metric_series_state.observation_count + excluded.observation_count, updated_at = excluded.updated_at"
-                ))
+                crate::database::bind_placeholders_owned(
+                    tx,
+                    format!(
+                        "INSERT INTO node_metric_series_state (node_id, metric, first_observed_at, last_observed_at, last_received_at, observation_count, replayed_count, corrected_count, updated_at) VALUES {values} ON CONFLICT(node_id, metric) DO UPDATE SET first_observed_at = CASE WHEN node_metric_series_state.first_observed_at <= excluded.first_observed_at THEN node_metric_series_state.first_observed_at ELSE excluded.first_observed_at END, last_received_at = CASE WHEN excluded.last_observed_at >= node_metric_series_state.last_observed_at THEN excluded.last_received_at ELSE node_metric_series_state.last_received_at END, last_observed_at = CASE WHEN node_metric_series_state.last_observed_at >= excluded.last_observed_at THEN node_metric_series_state.last_observed_at ELSE excluded.last_observed_at END, observation_count = node_metric_series_state.observation_count + excluded.observation_count, updated_at = excluded.updated_at"
+                    ),
+                )
             };
             let mut query = sqlx::query(&sql);
             for delta in chunk {
@@ -1789,13 +1807,19 @@ pub(crate) async fn record_batch(
                     .collect::<Vec<_>>()
                     .join(" OR ");
                     let sql = if schema.has_dimension {
-                        crate::database::number_placeholders(&format!(
-                            "SELECT agent_id, metric, dimension, grain_seconds, bucket_start, first_observed_at, last_observed_at, max_gap_seconds FROM host_metric_aggregates WHERE agent_id IN ({owner_ph}) AND ({pair_ph})"
-                        ))
+                        crate::database::bind_placeholders_owned(
+                            tx,
+                            format!(
+                                "SELECT agent_id, metric, dimension, grain_seconds, bucket_start, first_observed_at, last_observed_at, max_gap_seconds FROM host_metric_aggregates WHERE agent_id IN ({owner_ph}) AND ({pair_ph})"
+                            ),
+                        )
                     } else {
-                        crate::database::number_placeholders(&format!(
-                            "SELECT node_id, metric, '' AS dimension, grain_seconds, bucket_start, first_observed_at, last_observed_at, max_gap_seconds FROM node_metric_aggregates WHERE node_id IN ({owner_ph}) AND ({pair_ph})"
-                        ))
+                        crate::database::bind_placeholders_owned(
+                            tx,
+                            format!(
+                                "SELECT node_id, metric, '' AS dimension, grain_seconds, bucket_start, first_observed_at, last_observed_at, max_gap_seconds FROM node_metric_aggregates WHERE node_id IN ({owner_ph}) AND ({pair_ph})"
+                            ),
+                        )
                     };
                     let mut query = sqlx::query_as::<
                         _,
@@ -1923,13 +1947,19 @@ pub(crate) async fn record_batch(
             for chunk in agg_list.chunks(50) {
                 let values = crate::database::row_placeholders(agg_cols, chunk.len());
                 let sql = if schema.has_dimension {
-                    crate::database::number_placeholders(&format!(
-                        "INSERT INTO host_metric_aggregates (agent_id, metric, dimension, grain_seconds, bucket_start, sample_count, min_value, max_value, last_value, first_observed_at, last_observed_at, last_received_at, max_gap_seconds, updated_at) VALUES {values} ON CONFLICT (agent_id, metric, dimension, grain_seconds, bucket_start) DO UPDATE SET sample_count = host_metric_aggregates.sample_count + excluded.sample_count, min_value = CASE WHEN host_metric_aggregates.min_value <= excluded.min_value THEN host_metric_aggregates.min_value ELSE excluded.min_value END, max_value = CASE WHEN host_metric_aggregates.max_value >= excluded.max_value THEN host_metric_aggregates.max_value ELSE excluded.max_value END, last_value = CASE WHEN excluded.last_observed_at >= host_metric_aggregates.last_observed_at THEN excluded.last_value ELSE host_metric_aggregates.last_value END, first_observed_at = CASE WHEN host_metric_aggregates.first_observed_at <= excluded.first_observed_at THEN host_metric_aggregates.first_observed_at ELSE excluded.first_observed_at END, last_observed_at = CASE WHEN excluded.last_observed_at >= host_metric_aggregates.last_observed_at THEN excluded.last_observed_at ELSE host_metric_aggregates.last_observed_at END, last_received_at = CASE WHEN excluded.last_observed_at >= host_metric_aggregates.last_observed_at THEN excluded.last_received_at ELSE host_metric_aggregates.last_received_at END, max_gap_seconds = CASE WHEN host_metric_aggregates.max_gap_seconds >= excluded.max_gap_seconds THEN host_metric_aggregates.max_gap_seconds ELSE excluded.max_gap_seconds END, updated_at = excluded.updated_at"
-                    ))
+                    crate::database::bind_placeholders_owned(
+                        tx,
+                        format!(
+                            "INSERT INTO host_metric_aggregates (agent_id, metric, dimension, grain_seconds, bucket_start, sample_count, min_value, max_value, last_value, first_observed_at, last_observed_at, last_received_at, max_gap_seconds, updated_at) VALUES {values} ON CONFLICT (agent_id, metric, dimension, grain_seconds, bucket_start) DO UPDATE SET sample_count = host_metric_aggregates.sample_count + excluded.sample_count, min_value = CASE WHEN host_metric_aggregates.min_value <= excluded.min_value THEN host_metric_aggregates.min_value ELSE excluded.min_value END, max_value = CASE WHEN host_metric_aggregates.max_value >= excluded.max_value THEN host_metric_aggregates.max_value ELSE excluded.max_value END, last_value = CASE WHEN excluded.last_observed_at >= host_metric_aggregates.last_observed_at THEN excluded.last_value ELSE host_metric_aggregates.last_value END, first_observed_at = CASE WHEN host_metric_aggregates.first_observed_at <= excluded.first_observed_at THEN host_metric_aggregates.first_observed_at ELSE excluded.first_observed_at END, last_observed_at = CASE WHEN excluded.last_observed_at >= host_metric_aggregates.last_observed_at THEN excluded.last_observed_at ELSE host_metric_aggregates.last_observed_at END, last_received_at = CASE WHEN excluded.last_observed_at >= host_metric_aggregates.last_observed_at THEN excluded.last_received_at ELSE host_metric_aggregates.last_received_at END, max_gap_seconds = CASE WHEN host_metric_aggregates.max_gap_seconds >= excluded.max_gap_seconds THEN host_metric_aggregates.max_gap_seconds ELSE excluded.max_gap_seconds END, updated_at = excluded.updated_at"
+                        ),
+                    )
                 } else {
-                    crate::database::number_placeholders(&format!(
-                        "INSERT INTO node_metric_aggregates (node_id, metric, grain_seconds, bucket_start, sample_count, min_value, max_value, last_value, first_observed_at, last_observed_at, last_received_at, max_gap_seconds, updated_at) VALUES {values} ON CONFLICT (node_id, metric, grain_seconds, bucket_start) DO UPDATE SET sample_count = node_metric_aggregates.sample_count + excluded.sample_count, min_value = CASE WHEN node_metric_aggregates.min_value <= excluded.min_value THEN node_metric_aggregates.min_value ELSE excluded.min_value END, max_value = CASE WHEN node_metric_aggregates.max_value >= excluded.max_value THEN node_metric_aggregates.max_value ELSE excluded.max_value END, last_value = CASE WHEN excluded.last_observed_at >= node_metric_aggregates.last_observed_at THEN excluded.last_value ELSE node_metric_aggregates.last_value END, first_observed_at = CASE WHEN node_metric_aggregates.first_observed_at <= excluded.first_observed_at THEN node_metric_aggregates.first_observed_at ELSE excluded.first_observed_at END, last_observed_at = CASE WHEN excluded.last_observed_at >= node_metric_aggregates.last_observed_at THEN excluded.last_observed_at ELSE node_metric_aggregates.last_observed_at END, last_received_at = CASE WHEN excluded.last_observed_at >= node_metric_aggregates.last_observed_at THEN excluded.last_received_at ELSE node_metric_aggregates.last_received_at END, max_gap_seconds = CASE WHEN node_metric_aggregates.max_gap_seconds >= excluded.max_gap_seconds THEN node_metric_aggregates.max_gap_seconds ELSE excluded.max_gap_seconds END, updated_at = excluded.updated_at"
-                    ))
+                    crate::database::bind_placeholders_owned(
+                        tx,
+                        format!(
+                            "INSERT INTO node_metric_aggregates (node_id, metric, grain_seconds, bucket_start, sample_count, min_value, max_value, last_value, first_observed_at, last_observed_at, last_received_at, max_gap_seconds, updated_at) VALUES {values} ON CONFLICT (node_id, metric, grain_seconds, bucket_start) DO UPDATE SET sample_count = node_metric_aggregates.sample_count + excluded.sample_count, min_value = CASE WHEN node_metric_aggregates.min_value <= excluded.min_value THEN node_metric_aggregates.min_value ELSE excluded.min_value END, max_value = CASE WHEN node_metric_aggregates.max_value >= excluded.max_value THEN node_metric_aggregates.max_value ELSE excluded.max_value END, last_value = CASE WHEN excluded.last_observed_at >= node_metric_aggregates.last_observed_at THEN excluded.last_value ELSE node_metric_aggregates.last_value END, first_observed_at = CASE WHEN node_metric_aggregates.first_observed_at <= excluded.first_observed_at THEN node_metric_aggregates.first_observed_at ELSE excluded.first_observed_at END, last_observed_at = CASE WHEN excluded.last_observed_at >= node_metric_aggregates.last_observed_at THEN excluded.last_observed_at ELSE node_metric_aggregates.last_observed_at END, last_received_at = CASE WHEN excluded.last_observed_at >= node_metric_aggregates.last_observed_at THEN excluded.last_received_at ELSE node_metric_aggregates.last_received_at END, max_gap_seconds = CASE WHEN node_metric_aggregates.max_gap_seconds >= excluded.max_gap_seconds THEN node_metric_aggregates.max_gap_seconds ELSE excluded.max_gap_seconds END, updated_at = excluded.updated_at"
+                        ),
+                    )
                 };
                 let mut query = sqlx::query(&sql);
                 for delta in chunk {

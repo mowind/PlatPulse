@@ -87,7 +87,7 @@ impl BlockIdentityRejection {
 }
 
 /// The Registry identity tuple a Node's Network is registered under.
-#[derive(Debug, sqlx::FromRow)]
+#[derive(Debug, Clone, sqlx::FromRow)]
 pub(super) struct RegisteredNetworkIdentity {
     genesis_hash: String,
     chain_id: i64,
@@ -96,6 +96,37 @@ pub(super) struct RegisteredNetworkIdentity {
 }
 
 impl RegisteredNetworkIdentity {
+    /// Load the identity tuples of multiple Networks in one query.
+    pub(super) async fn load_batch(
+        tx: &mut Transaction<'_, Any>,
+        network_keys: &[&str],
+    ) -> Result<std::collections::HashMap<String, Self>, sqlx::Error> {
+        #[derive(sqlx::FromRow)]
+        struct NetworkIdentityRow {
+            network_key: String,
+            #[sqlx(flatten)]
+            identity: RegisteredNetworkIdentity,
+        }
+        let mut map = std::collections::HashMap::with_capacity(network_keys.len());
+        for chunk in network_keys.chunks(500) {
+            let ph = crate::database::placeholder_list(chunk.len());
+            let sql = crate::database::bind_placeholders_owned(
+                tx,
+                format!(
+                    "SELECT network_key, genesis_hash, chain_id, p2p_network_id, address_hrp FROM networks WHERE network_key IN ({ph})"
+                ),
+            );
+            let mut query = sqlx::query_as::<_, NetworkIdentityRow>(&sql);
+            for key in chunk {
+                query = query.bind(*key);
+            }
+            for row in query.fetch_all(&mut **tx).await? {
+                map.insert(row.network_key, row.identity);
+            }
+        }
+        Ok(map)
+    }
+
     /// The tuple of the Network registered under `network_key`.
     pub(super) async fn load(
         tx: &mut Transaction<'_, Any>,
@@ -229,6 +260,109 @@ pub(crate) async fn prune_expired_block_identity(
     .execute(&mut **tx)
     .await?;
     Ok(())
+}
+
+/// Remove expired rows from multiple Nodes' block identity windows in one pass.
+pub(crate) async fn prune_expired_block_identity_batch(
+    tx: &mut Transaction<'_, Any>,
+    node_ids: &[&str],
+    received_at: &str,
+) -> Result<(), sqlx::Error> {
+    for chunk in node_ids.chunks(500) {
+        let ph = crate::database::placeholder_list(chunk.len());
+        let sql = crate::database::bind_placeholders_owned(
+            tx,
+            format!(
+                "DELETE FROM block_identity_window WHERE node_id IN ({ph}) AND retained_until IS NOT NULL AND retained_until < ?"
+            ),
+        );
+        let mut query = sqlx::query(&sql);
+        for node_id in chunk {
+            query = query.bind(*node_id);
+        }
+        query.bind(received_at).execute(&mut **tx).await?;
+    }
+    Ok(())
+}
+
+/// Load existing block hashes for a batch of `(node_id, height)` keys.
+pub(crate) async fn load_block_identity_batch(
+    tx: &mut Transaction<'_, Any>,
+    keys: &[(&str, i64)],
+) -> Result<std::collections::HashMap<(String, i64), String>, sqlx::Error> {
+    let mut map = std::collections::HashMap::new();
+    for chunk in keys.chunks(200) {
+        let predicates = std::iter::repeat_n("(node_id=? AND height=?)", chunk.len())
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        let sql = crate::database::bind_placeholders_owned(
+            tx,
+            format!(
+                "SELECT node_id, height, block_hash FROM block_identity_window WHERE {predicates}"
+            ),
+        );
+        let mut query = sqlx::query_as::<_, (String, i64, String)>(&sql);
+        for (node_id, height) in chunk {
+            query = query.bind(*node_id).bind(*height);
+        }
+        for (node_id, height, block_hash) in query.fetch_all(&mut **tx).await? {
+            map.insert((node_id, height), block_hash);
+        }
+    }
+    Ok(map)
+}
+
+/// Insert new block identity window entries in batched multi-row statements.
+/// Caller ensures `(node_id, height)` pairs are unique within `rows`.
+pub(crate) async fn insert_block_identity_batch(
+    tx: &mut Transaction<'_, Any>,
+    rows: &[(&str, i64, &str, Option<&str>, &str)],
+) -> Result<(), sqlx::Error> {
+    for chunk in rows.chunks(100) {
+        let values = crate::database::row_placeholders(5, chunk.len());
+        let sql = crate::database::bind_placeholders_owned(
+            tx,
+            format!(
+                "INSERT INTO block_identity_window (node_id, height, block_hash, retained_until, observed_at) VALUES {values} ON CONFLICT DO NOTHING"
+            ),
+        );
+        let mut query = sqlx::query(&sql);
+        for (node_id, height, block_hash, retained_until, observed_at) in chunk {
+            query = query
+                .bind(*node_id)
+                .bind(*height)
+                .bind(*block_hash)
+                .bind(*retained_until)
+                .bind(*observed_at);
+        }
+        query.execute(&mut **tx).await?;
+    }
+    Ok(())
+}
+
+/// Return only the Nodes whose block identity window exceeds [`MAX_WINDOW_HEIGHTS`].
+pub(crate) async fn nodes_needing_identity_trim(
+    tx: &mut Transaction<'_, Any>,
+    node_ids: &[&str],
+) -> Result<Vec<String>, sqlx::Error> {
+    let mut needing = Vec::new();
+    for chunk in node_ids.chunks(500) {
+        let ph = crate::database::placeholder_list(chunk.len());
+        let sql = crate::database::bind_placeholders_owned(
+            tx,
+            format!(
+                "SELECT node_id FROM block_identity_window WHERE node_id IN ({ph}) GROUP BY node_id HAVING COUNT(*) > ?"
+            ),
+        );
+        let mut query = sqlx::query_scalar::<_, String>(&sql);
+        for node_id in chunk {
+            query = query.bind(*node_id);
+        }
+        let rows = query.bind(MAX_WINDOW_HEIGHTS).fetch_all(&mut **tx).await?;
+        needing.extend(rows);
+    }
+    needing.sort();
+    Ok(needing)
 }
 
 /// Record one Block Summary's identity evidence into its Node's window without

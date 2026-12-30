@@ -119,10 +119,13 @@ async fn open_coverage_gap(
             .execute(&mut **tx)
             .await?;
         for chunk in rest.chunks(128) {
-            let sql = crate::database::number_placeholders(&format!(
-                "DELETE FROM block_coverage_intervals WHERE coverage_id IN ({})",
-                crate::database::placeholder_list(chunk.len())
-            ));
+            let sql = crate::database::bind_placeholders_owned(
+                tx,
+                format!(
+                    "DELETE FROM block_coverage_intervals WHERE coverage_id IN ({})",
+                    crate::database::placeholder_list(chunk.len())
+                ),
+            );
             let mut statement = sqlx::query(&sql);
             for (coverage_id, _, _, _) in chunk {
                 statement = statement.bind(*coverage_id);
@@ -198,6 +201,160 @@ async fn mark_covered_range(
     };
     if !extended {
         insert_covered_interval(tx, node_id, first_height, last_height, now_text).await?;
+    }
+    Ok(())
+}
+
+async fn open_gaps_overlapping_batch(
+    tx: &mut Transaction<'_, Any>,
+    node_ids: &[&str],
+    min_height: u64,
+    max_height: u64,
+) -> Result<std::collections::HashMap<String, Vec<(i64, u64, u64)>>, sqlx::Error> {
+    let mut map: std::collections::HashMap<String, Vec<(i64, u64, u64)>> =
+        std::collections::HashMap::new();
+    for chunk in node_ids.chunks(500) {
+        let ph = crate::database::placeholder_list(chunk.len());
+        let sql = crate::database::bind_placeholders_owned(
+            tx,
+            format!(
+                "SELECT node_id, coverage_id, first_height, last_height FROM block_coverage_intervals \
+             WHERE node_id IN ({ph}) AND status='open_recoverable_gap' AND first_height <= ? AND last_height >= ? \
+             ORDER BY node_id, coverage_id"
+            ),
+        );
+        let mut query = sqlx::query_as::<_, (String, i64, i64, i64)>(&sql);
+        for node_id in chunk {
+            query = query.bind(*node_id);
+        }
+        for (node_id, id, first, last) in query
+            .bind(max_height as i64)
+            .bind(min_height as i64)
+            .fetch_all(&mut **tx)
+            .await?
+        {
+            map.entry(node_id)
+                .or_default()
+                .push((id, first as u64, last as u64));
+        }
+    }
+    Ok(map)
+}
+
+/// Batch variant of [`mark_covered_range`] for the common case where each
+/// `node_id` appears once in `ranges`: preloads adjacent covered neighbors in
+/// one query and updates/inserts each interval without per-Node SELECTs.
+async fn mark_covered_ranges_batch(
+    tx: &mut Transaction<'_, Any>,
+    ranges: &[(&str, u64, u64)],
+    now_text: &str,
+) -> Result<(), sqlx::Error> {
+    if ranges.is_empty() {
+        return Ok(());
+    }
+    if ranges.len() == 1 {
+        let (node_id, first, last) = ranges[0];
+        return mark_covered_range(tx, node_id, first, last, now_text).await;
+    }
+    let mut seen_nodes = std::collections::HashSet::with_capacity(ranges.len());
+    let unique_nodes = ranges.iter().all(|(nid, _, _)| seen_nodes.insert(*nid));
+    if !unique_nodes {
+        for &(node_id, first, last) in ranges {
+            mark_covered_range(tx, node_id, first, last, now_text).await?;
+        }
+        return Ok(());
+    }
+
+    let mut below_by_node: std::collections::HashMap<String, i64> =
+        std::collections::HashMap::new();
+    let mut above_by_node: std::collections::HashMap<String, (i64, i64)> =
+        std::collections::HashMap::new();
+    for chunk in ranges.chunks(150) {
+        let predicates = vec!["(node_id=? AND (last_height=? OR first_height=?))"; chunk.len()];
+        let sql = crate::database::bind_placeholders_owned(
+            tx,
+            format!(
+                "SELECT node_id, coverage_id, first_height, last_height FROM block_coverage_intervals \
+             WHERE status='covered' AND ({}) ORDER BY coverage_id",
+                predicates.join(" OR ")
+            ),
+        );
+        let mut query = sqlx::query_as::<_, (String, i64, i64, i64)>(&sql);
+        for &(node_id, first, last) in chunk {
+            let prev = first.checked_sub(1).map(|v| v as i64).unwrap_or(-1);
+            let next = last
+                .checked_add(1)
+                .and_then(|v| i64::try_from(v).ok())
+                .unwrap_or(-1);
+            query = query.bind(node_id).bind(prev).bind(next);
+        }
+        for (nid, coverage_id, existing_first, existing_last) in query.fetch_all(&mut **tx).await? {
+            if let Some(&(_, first, last)) = ranges.iter().find(|(n, _, _)| *n == nid.as_str()) {
+                if first
+                    .checked_sub(1)
+                    .is_some_and(|prev| existing_last == prev as i64)
+                {
+                    below_by_node.entry(nid.clone()).or_insert(coverage_id);
+                }
+                if last
+                    .checked_add(1)
+                    .and_then(|next| i64::try_from(next).ok())
+                    .is_some_and(|next| existing_first == next)
+                {
+                    above_by_node
+                        .entry(nid)
+                        .or_insert((coverage_id, existing_last));
+                }
+            }
+        }
+    }
+
+    for &(node_id, first_height, last_height) in ranges {
+        let below = below_by_node.get(node_id).copied();
+        let above = above_by_node.get(node_id).copied();
+        let extended = match (below, above) {
+            (Some(below), Some((above, above_last))) => {
+                let extended = sqlx::query("UPDATE block_coverage_intervals SET last_height=$1, updated_at=$2 WHERE coverage_id=$3")
+                    .bind(above_last)
+                    .bind(now_text)
+                    .bind(below)
+                    .execute(&mut **tx)
+                    .await?
+                    .rows_affected()
+                    == 1;
+                if extended {
+                    sqlx::query("DELETE FROM block_coverage_intervals WHERE coverage_id=$1")
+                        .bind(above)
+                        .execute(&mut **tx)
+                        .await?;
+                }
+                extended
+            }
+            (Some(below), None) => {
+                sqlx::query("UPDATE block_coverage_intervals SET last_height=$1, updated_at=$2 WHERE coverage_id=$3")
+                    .bind(last_height as i64)
+                    .bind(now_text)
+                    .bind(below)
+                    .execute(&mut **tx)
+                    .await?
+                    .rows_affected()
+                    == 1
+            }
+            (None, Some((above, _))) => {
+                sqlx::query("UPDATE block_coverage_intervals SET first_height=$1, updated_at=$2 WHERE coverage_id=$3")
+                    .bind(first_height as i64)
+                    .bind(now_text)
+                    .bind(above)
+                    .execute(&mut **tx)
+                    .await?
+                    .rows_affected()
+                    == 1
+            }
+            (None, None) => false,
+        };
+        if !extended {
+            insert_covered_interval(tx, node_id, first_height, last_height, now_text).await?;
+        }
     }
     Ok(())
 }

@@ -237,9 +237,12 @@ pub async fn record_accepted_blocks_batch(
         let clauses = std::iter::repeat_n("(node_id = ? AND block_number = ?)", chunk.len())
             .collect::<Vec<_>>()
             .join(" OR ");
-        let sql = crate::database::number_placeholders(&format!(
-            "SELECT node_id, block_number, block_timestamp_ms, observed_at FROM block_summaries WHERE {clauses}"
-        ));
+        let sql = crate::database::bind_placeholders_owned(
+            tx,
+            format!(
+                "SELECT node_id, block_number, block_timestamp_ms, observed_at FROM block_summaries WHERE {clauses}"
+            ),
+        );
         let mut query = sqlx::query_as::<_, (String, i64, i64, String)>(&sql);
         for (node_id, height) in chunk {
             query = query.bind(*node_id).bind(*height);
@@ -290,9 +293,12 @@ pub async fn record_accepted_blocks_batch(
         )
         .collect::<Vec<_>>()
         .join(" OR ");
-        let sql = crate::database::number_placeholders(&format!(
-            "SELECT node_id, grain_seconds, bucket_start, first_observed_at, last_observed_at, max_gap_seconds FROM node_block_aggregates WHERE {clauses}"
-        ));
+        let sql = crate::database::bind_placeholders_owned(
+            tx,
+            format!(
+                "SELECT node_id, grain_seconds, bucket_start, first_observed_at, last_observed_at, max_gap_seconds FROM node_block_aggregates WHERE {clauses}"
+            ),
+        );
         let mut query = sqlx::query_as::<_, (String, i64, String, String, String, i64)>(&sql);
         for (node_id, grain, start) in chunk {
             query = query.bind(*node_id).bind(*grain).bind(start);
@@ -417,9 +423,12 @@ pub async fn record_accepted_blocks_batch(
     let delta_list: Vec<BlockAggDelta<'_>> = deltas.into_values().collect();
     for chunk in delta_list.chunks(40) {
         let values = crate::database::row_placeholders(18, chunk.len());
-        let sql = crate::database::number_placeholders(&format!(
-            "INSERT INTO node_block_aggregates (node_id, grain_seconds, bucket_start, block_count, transaction_total, transaction_min, transaction_max, last_transaction_count, interval_count, interval_min_ms, interval_max_ms, last_interval_ms, last_interval_observed_at, first_observed_at, last_observed_at, last_received_at, max_gap_seconds, updated_at) VALUES {values} ON CONFLICT (node_id, grain_seconds, bucket_start) DO UPDATE SET block_count = node_block_aggregates.block_count + excluded.block_count, transaction_total = node_block_aggregates.transaction_total + excluded.transaction_total, transaction_min = CASE WHEN node_block_aggregates.transaction_min <= excluded.transaction_min THEN node_block_aggregates.transaction_min ELSE excluded.transaction_min END, transaction_max = CASE WHEN node_block_aggregates.transaction_max >= excluded.transaction_max THEN node_block_aggregates.transaction_max ELSE excluded.transaction_max END, last_transaction_count = CASE WHEN excluded.last_observed_at >= node_block_aggregates.last_observed_at THEN excluded.last_transaction_count ELSE node_block_aggregates.last_transaction_count END, interval_count = node_block_aggregates.interval_count + excluded.interval_count, interval_min_ms = CASE WHEN COALESCE(node_block_aggregates.interval_min_ms, excluded.interval_min_ms) <= COALESCE(excluded.interval_min_ms, node_block_aggregates.interval_min_ms) THEN COALESCE(node_block_aggregates.interval_min_ms, excluded.interval_min_ms) ELSE COALESCE(excluded.interval_min_ms, node_block_aggregates.interval_min_ms) END, interval_max_ms = CASE WHEN COALESCE(node_block_aggregates.interval_max_ms, excluded.interval_max_ms) >= COALESCE(excluded.interval_max_ms, node_block_aggregates.interval_max_ms) THEN COALESCE(node_block_aggregates.interval_max_ms, excluded.interval_max_ms) ELSE COALESCE(excluded.interval_max_ms, node_block_aggregates.interval_max_ms) END, last_interval_ms = CASE WHEN excluded.last_interval_observed_at IS NOT NULL AND (node_block_aggregates.last_interval_observed_at IS NULL OR excluded.last_interval_observed_at >= node_block_aggregates.last_interval_observed_at) THEN excluded.last_interval_ms ELSE node_block_aggregates.last_interval_ms END, last_interval_observed_at = CASE WHEN excluded.last_interval_observed_at IS NOT NULL AND (node_block_aggregates.last_interval_observed_at IS NULL OR excluded.last_interval_observed_at >= node_block_aggregates.last_interval_observed_at) THEN excluded.last_interval_observed_at ELSE node_block_aggregates.last_interval_observed_at END, first_observed_at = CASE WHEN node_block_aggregates.first_observed_at <= excluded.first_observed_at THEN node_block_aggregates.first_observed_at ELSE excluded.first_observed_at END, last_observed_at = CASE WHEN node_block_aggregates.last_observed_at >= excluded.last_observed_at THEN node_block_aggregates.last_observed_at ELSE excluded.last_observed_at END, last_received_at = CASE WHEN excluded.last_observed_at >= node_block_aggregates.last_observed_at THEN excluded.last_received_at ELSE node_block_aggregates.last_received_at END, max_gap_seconds = CASE WHEN node_block_aggregates.max_gap_seconds >= excluded.max_gap_seconds THEN node_block_aggregates.max_gap_seconds ELSE excluded.max_gap_seconds END, updated_at = excluded.updated_at"
-        ));
+        let sql = crate::database::bind_placeholders_owned(
+            tx,
+            format!(
+                "INSERT INTO node_block_aggregates (node_id, grain_seconds, bucket_start, block_count, transaction_total, transaction_min, transaction_max, last_transaction_count, interval_count, interval_min_ms, interval_max_ms, last_interval_ms, last_interval_observed_at, first_observed_at, last_observed_at, last_received_at, max_gap_seconds, updated_at) VALUES {values} ON CONFLICT (node_id, grain_seconds, bucket_start) DO UPDATE SET block_count = node_block_aggregates.block_count + excluded.block_count, transaction_total = node_block_aggregates.transaction_total + excluded.transaction_total, transaction_min = CASE WHEN node_block_aggregates.transaction_min <= excluded.transaction_min THEN node_block_aggregates.transaction_min ELSE excluded.transaction_min END, transaction_max = CASE WHEN node_block_aggregates.transaction_max >= excluded.transaction_max THEN node_block_aggregates.transaction_max ELSE excluded.transaction_max END, last_transaction_count = CASE WHEN excluded.last_observed_at >= node_block_aggregates.last_observed_at THEN excluded.last_transaction_count ELSE node_block_aggregates.last_transaction_count END, interval_count = node_block_aggregates.interval_count + excluded.interval_count, interval_min_ms = CASE WHEN COALESCE(node_block_aggregates.interval_min_ms, excluded.interval_min_ms) <= COALESCE(excluded.interval_min_ms, node_block_aggregates.interval_min_ms) THEN COALESCE(node_block_aggregates.interval_min_ms, excluded.interval_min_ms) ELSE COALESCE(excluded.interval_min_ms, node_block_aggregates.interval_min_ms) END, interval_max_ms = CASE WHEN COALESCE(node_block_aggregates.interval_max_ms, excluded.interval_max_ms) >= COALESCE(excluded.interval_max_ms, node_block_aggregates.interval_max_ms) THEN COALESCE(node_block_aggregates.interval_max_ms, excluded.interval_max_ms) ELSE COALESCE(excluded.interval_max_ms, node_block_aggregates.interval_max_ms) END, last_interval_ms = CASE WHEN excluded.last_interval_observed_at IS NOT NULL AND (node_block_aggregates.last_interval_observed_at IS NULL OR excluded.last_interval_observed_at >= node_block_aggregates.last_interval_observed_at) THEN excluded.last_interval_ms ELSE node_block_aggregates.last_interval_ms END, last_interval_observed_at = CASE WHEN excluded.last_interval_observed_at IS NOT NULL AND (node_block_aggregates.last_interval_observed_at IS NULL OR excluded.last_interval_observed_at >= node_block_aggregates.last_interval_observed_at) THEN excluded.last_interval_observed_at ELSE node_block_aggregates.last_interval_observed_at END, first_observed_at = CASE WHEN node_block_aggregates.first_observed_at <= excluded.first_observed_at THEN node_block_aggregates.first_observed_at ELSE excluded.first_observed_at END, last_observed_at = CASE WHEN node_block_aggregates.last_observed_at >= excluded.last_observed_at THEN node_block_aggregates.last_observed_at ELSE excluded.last_observed_at END, last_received_at = CASE WHEN excluded.last_observed_at >= node_block_aggregates.last_observed_at THEN excluded.last_received_at ELSE node_block_aggregates.last_received_at END, max_gap_seconds = CASE WHEN node_block_aggregates.max_gap_seconds >= excluded.max_gap_seconds THEN node_block_aggregates.max_gap_seconds ELSE excluded.max_gap_seconds END, updated_at = excluded.updated_at"
+            ),
+        );
         let mut query = sqlx::query(&sql);
         for d in chunk {
             query = query
