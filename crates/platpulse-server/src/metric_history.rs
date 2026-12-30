@@ -177,7 +177,42 @@ pub struct HistorySchema {
     /// How a write of this scope that protection refused is spelled in the
     /// capacity ledger.
     pub skipped_scope: SkippedScope,
+    /// Pre-rendered SQL statements for this scope's hot ingestion path,
+    /// avoiding repeated template expansion and placeholder numbering.
+    write_sql: &'static WriteSql,
 }
+
+/// Pre-rendered SQL strings for one [`HistorySchema`]'s hot write path.
+#[derive(Debug, PartialEq, Eq)]
+struct WriteSql {
+    ledger_select: &'static str,
+    stored_sample_select: &'static str,
+    sample_upsert: &'static str,
+    delivery_upsert: &'static str,
+    evidence_floor_update: &'static str,
+    bucket_gap_state_select: &'static str,
+    aggregate_upsert: &'static str,
+}
+
+const NODE_WRITE_SQL: WriteSql = WriteSql {
+    ledger_select: "SELECT last_observed_at, released_before FROM node_metric_series_state WHERE node_id = $1 AND metric = $2",
+    stored_sample_select: "SELECT value, observed_at FROM node_metric_samples WHERE node_id = $1 AND metric = $2 AND source_observed_at = $3",
+    sample_upsert: "INSERT INTO node_metric_samples (node_id, metric, source_observed_at, observed_at, received_at, value) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT(node_id, metric, source_observed_at) DO UPDATE SET value = excluded.value",
+    delivery_upsert: "INSERT INTO node_metric_series_state (node_id, metric, first_observed_at, last_observed_at, last_received_at, observation_count, replayed_count, corrected_count, updated_at) VALUES ($1, $2, $3, $4, $5, 1, 0, 0, $6) ON CONFLICT(node_id, metric) DO UPDATE SET first_observed_at = CASE WHEN node_metric_series_state.first_observed_at <= excluded.first_observed_at THEN node_metric_series_state.first_observed_at ELSE excluded.first_observed_at END, last_received_at = CASE WHEN excluded.last_observed_at >= node_metric_series_state.last_observed_at THEN excluded.last_received_at ELSE node_metric_series_state.last_received_at END, last_observed_at = CASE WHEN node_metric_series_state.last_observed_at >= excluded.last_observed_at THEN node_metric_series_state.last_observed_at ELSE excluded.last_observed_at END, observation_count = node_metric_series_state.observation_count + $7, replayed_count = node_metric_series_state.replayed_count + $8, corrected_count = node_metric_series_state.corrected_count + $9, updated_at = excluded.updated_at",
+    evidence_floor_update: "UPDATE node_metric_series_state SET released_before = $1 WHERE node_id = $2 AND metric = $3 AND released_before < $4",
+    bucket_gap_state_select: "SELECT first_observed_at, last_observed_at, max_gap_seconds FROM node_metric_aggregates WHERE node_id = $1 AND metric = $2 AND grain_seconds = $3 AND bucket_start = $4",
+    aggregate_upsert: "INSERT INTO node_metric_aggregates (node_id, metric, grain_seconds, bucket_start, sample_count, min_value, max_value, last_value, first_observed_at, last_observed_at, last_received_at, max_gap_seconds, updated_at) VALUES ($1, $2, $3, $4, 1, $5, $6, $7, $8, $9, $10, $11, $12) ON CONFLICT (node_id, metric, grain_seconds, bucket_start) DO UPDATE SET sample_count = node_metric_aggregates.sample_count + 1, min_value = CASE WHEN node_metric_aggregates.min_value <= excluded.min_value THEN node_metric_aggregates.min_value ELSE excluded.min_value END, max_value = CASE WHEN node_metric_aggregates.max_value >= excluded.max_value THEN node_metric_aggregates.max_value ELSE excluded.max_value END, last_value = CASE WHEN excluded.last_observed_at >= node_metric_aggregates.last_observed_at THEN excluded.last_value ELSE node_metric_aggregates.last_value END, first_observed_at = CASE WHEN node_metric_aggregates.first_observed_at <= excluded.first_observed_at THEN node_metric_aggregates.first_observed_at ELSE excluded.first_observed_at END, last_observed_at = CASE WHEN node_metric_aggregates.last_observed_at >= excluded.last_observed_at THEN node_metric_aggregates.last_observed_at ELSE excluded.last_observed_at END, last_received_at = CASE WHEN excluded.last_observed_at >= node_metric_aggregates.last_observed_at THEN excluded.last_received_at ELSE node_metric_aggregates.last_received_at END, max_gap_seconds = CASE WHEN node_metric_aggregates.max_gap_seconds >= excluded.max_gap_seconds THEN node_metric_aggregates.max_gap_seconds ELSE excluded.max_gap_seconds END, updated_at = excluded.updated_at",
+};
+
+const HOST_WRITE_SQL: WriteSql = WriteSql {
+    ledger_select: "SELECT last_observed_at, released_before FROM host_metric_series_state WHERE agent_id = $1 AND metric = $2 AND dimension = $3",
+    stored_sample_select: "SELECT value, observed_at FROM host_metric_samples WHERE agent_id = $1 AND metric = $2 AND dimension = $3 AND source_observed_at = $4",
+    sample_upsert: "INSERT INTO host_metric_samples (agent_id, metric, dimension, source_observed_at, observed_at, received_at, value) VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT(agent_id, metric, dimension, source_observed_at) DO UPDATE SET value = excluded.value",
+    delivery_upsert: "INSERT INTO host_metric_series_state (agent_id, metric, dimension, first_observed_at, last_observed_at, last_received_at, observation_count, replayed_count, corrected_count, updated_at) VALUES ($1, $2, $3, $4, $5, $6, 1, 0, 0, $7) ON CONFLICT(agent_id, metric, dimension) DO UPDATE SET first_observed_at = CASE WHEN host_metric_series_state.first_observed_at <= excluded.first_observed_at THEN host_metric_series_state.first_observed_at ELSE excluded.first_observed_at END, last_received_at = CASE WHEN excluded.last_observed_at >= host_metric_series_state.last_observed_at THEN excluded.last_received_at ELSE host_metric_series_state.last_received_at END, last_observed_at = CASE WHEN host_metric_series_state.last_observed_at >= excluded.last_observed_at THEN host_metric_series_state.last_observed_at ELSE excluded.last_observed_at END, observation_count = host_metric_series_state.observation_count + $8, replayed_count = host_metric_series_state.replayed_count + $9, corrected_count = host_metric_series_state.corrected_count + $10, updated_at = excluded.updated_at",
+    evidence_floor_update: "UPDATE host_metric_series_state SET released_before = $1 WHERE agent_id = $2 AND metric = $3 AND dimension = $4 AND released_before < $5",
+    bucket_gap_state_select: "SELECT first_observed_at, last_observed_at, max_gap_seconds FROM host_metric_aggregates WHERE agent_id = $1 AND metric = $2 AND dimension = $3 AND grain_seconds = $4 AND bucket_start = $5",
+    aggregate_upsert: "INSERT INTO host_metric_aggregates (agent_id, metric, dimension, grain_seconds, bucket_start, sample_count, min_value, max_value, last_value, first_observed_at, last_observed_at, last_received_at, max_gap_seconds, updated_at) VALUES ($1, $2, $3, $4, $5, 1, $6, $7, $8, $9, $10, $11, $12, $13) ON CONFLICT (agent_id, metric, dimension, grain_seconds, bucket_start) DO UPDATE SET sample_count = host_metric_aggregates.sample_count + 1, min_value = CASE WHEN host_metric_aggregates.min_value <= excluded.min_value THEN host_metric_aggregates.min_value ELSE excluded.min_value END, max_value = CASE WHEN host_metric_aggregates.max_value >= excluded.max_value THEN host_metric_aggregates.max_value ELSE excluded.max_value END, last_value = CASE WHEN excluded.last_observed_at >= host_metric_aggregates.last_observed_at THEN excluded.last_value ELSE host_metric_aggregates.last_value END, first_observed_at = CASE WHEN host_metric_aggregates.first_observed_at <= excluded.first_observed_at THEN host_metric_aggregates.first_observed_at ELSE excluded.first_observed_at END, last_observed_at = CASE WHEN host_metric_aggregates.last_observed_at >= excluded.last_observed_at THEN host_metric_aggregates.last_observed_at ELSE excluded.last_observed_at END, last_received_at = CASE WHEN excluded.last_observed_at >= host_metric_aggregates.last_observed_at THEN excluded.last_received_at ELSE host_metric_aggregates.last_received_at END, max_gap_seconds = CASE WHEN host_metric_aggregates.max_gap_seconds >= excluded.max_gap_seconds THEN host_metric_aggregates.max_gap_seconds ELSE excluded.max_gap_seconds END, updated_at = excluded.updated_at",
+};
 
 /// The Node scope: one set of series per Node, keyed by Node (issues #213 and
 /// #214).
@@ -190,6 +225,7 @@ pub const NODE_HISTORY: HistorySchema = HistorySchema {
     scope_column: "node_id",
     has_dimension: false,
     skipped_scope: SkippedScope::Node,
+    write_sql: &NODE_WRITE_SQL,
 };
 
 /// The Host scope: one set of series per Agent, shared by every Node of that
@@ -203,6 +239,7 @@ pub const HOST_HISTORY: HistorySchema = HistorySchema {
     scope_column: "agent_id",
     has_dimension: true,
     skipped_scope: SkippedScope::Host,
+    write_sql: &HOST_WRITE_SQL,
 };
 
 impl HistorySchema {
@@ -1350,15 +1387,14 @@ pub(crate) struct RawWindow {
 }
 
 impl RawWindow {
-    /// The window the persisted raw policy defines right now.
-    pub(crate) async fn current(tx: &mut Transaction<'_, Any>) -> Result<Self, sqlx::Error> {
-        let days = crate::retention::metric_sample_retention_days_tx(tx).await?;
-        Ok(Self {
+    /// Build a raw window directly from an already-read retention day count.
+    pub(crate) fn from_retention_days(days: i64) -> Self {
+        Self {
             cutoff: format_rfc3339(crate::retention::family_cutoff(
                 crate::auth::now_utc(),
                 days,
             )),
-        })
+        }
     }
 
     /// A window with a fixed cutoff, for tests that place deliveries on either
@@ -1418,21 +1454,12 @@ pub(crate) async fn record(
     let timeline = delivery.timeline.to_string();
     let received_at = delivery.received_at;
     let value = delivery.value;
-    // The ledger and the raw window's own cutoff decide novelty, not the sample
-    // row alone: retention releases the row once it leaves the window while the
-    // ledger keeps counting.
-    let stored = stored_sample(tx, scope, &identity).await?;
+    // The ledger decides the fast path first: an observation strictly past the
+    // series' high-water mark cannot already exist in the sample table, so we
+    // avoid querying `stored_sample` on the common steady-state path.
+    let (classified, stored) =
+        classify_delivery(tx, scope, &identity, &timeline, value, &window.cutoff).await?;
     let stored_value = stored.as_ref().map(|s| s.value);
-    let classified = classify_delivery(
-        tx,
-        scope,
-        &identity,
-        &timeline,
-        stored_value,
-        value,
-        &window.cutoff,
-    )
-    .await?;
     if let crate::capacity::HistoryGate::Paused { interval_id } = gate {
         if classified == Delivery::Observed {
             crate::capacity::record_skipped_series(
@@ -1495,6 +1522,610 @@ pub(crate) async fn record(
         }
     }
     Ok(classified)
+}
+
+/// Record a batch of same-scope metric deliveries inside the caller's
+/// transaction, collapsing the common steady-state fast path (observations
+/// strictly past each series' high-water mark and inside the retained raw
+/// window) into chunked multi-row statements.
+///
+/// Any series with a replay, correction, out-of-order, or out-of-window
+/// delivery in this batch is delegated whole to [`record`] in original order
+/// so all edge-case invariants stay identical. When low-space protection is
+/// paused, every delivery delegates to [`record`].
+/// Cached high-water marks and latest aggregate bucket gap state for one
+/// metric owner (an Agent for Host metrics, or a Node for Node metrics).
+pub(crate) type AggregateBucketKey = (String, String, i64);
+pub(crate) type AggregateBucketSummary = (String, String, String, i64);
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CachedMetricOwner {
+    pub(crate) series_hw: std::collections::HashMap<(String, String), String>,
+    pub(crate) latest_buckets:
+        std::collections::HashMap<AggregateBucketKey, AggregateBucketSummary>,
+}
+
+/// Output of [`record_batch_with_cache`] for transactional post-commit apply.
+#[derive(Debug, Default)]
+pub(crate) struct MetricBatchCacheOutput {
+    pub(crate) updated: Vec<(String, CachedMetricOwner)>,
+    pub(crate) evicted: Vec<String>,
+}
+
+#[cfg(test)]
+pub(crate) async fn record_batch(
+    tx: &mut Transaction<'_, Any>,
+    gate: &crate::capacity::HistoryGate,
+    window: &RawWindow,
+    schema: HistorySchema,
+    deliveries: &[MetricDelivery<'_>],
+) -> Result<(), sqlx::Error> {
+    let empty = std::collections::HashMap::new();
+    let _ = record_batch_with_cache(tx, gate, window, schema, deliveries, &empty).await?;
+    Ok(())
+}
+
+pub(crate) async fn record_batch_with_cache(
+    tx: &mut Transaction<'_, Any>,
+    gate: &crate::capacity::HistoryGate,
+    window: &RawWindow,
+    schema: HistorySchema,
+    deliveries: &[MetricDelivery<'_>],
+    cached_owners: &std::collections::HashMap<String, std::sync::Arc<CachedMetricOwner>>,
+) -> Result<MetricBatchCacheOutput, sqlx::Error> {
+    let mut cache_out = MetricBatchCacheOutput::default();
+    if deliveries.is_empty() {
+        return Ok(cache_out);
+    }
+    if matches!(gate, crate::capacity::HistoryGate::Paused { .. }) {
+        for delivery in deliveries {
+            record(tx, gate, window, *delivery).await?;
+        }
+        let mut evicted_seen = std::collections::HashSet::new();
+        for delivery in deliveries {
+            if evicted_seen.insert(delivery.scope.scope_key) {
+                cache_out.evicted.push(delivery.scope.scope_key.to_owned());
+            }
+        }
+        return Ok(cache_out);
+    }
+
+    let mut owner_ids: Vec<&str> = Vec::new();
+    let mut seen_owners: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for delivery in deliveries {
+        debug_assert_eq!(*delivery.scope.schema, schema);
+        if seen_owners.insert(delivery.scope.scope_key) {
+            owner_ids.push(delivery.scope.scope_key);
+        }
+    }
+
+    // 1. Reuse cached series high-water marks; query DB only for cache misses.
+    let mut working_hw: std::collections::HashMap<(String, String, String), String> =
+        std::collections::HashMap::new();
+    let mut missing_owners: Vec<&str> = Vec::new();
+    for &owner_id in &owner_ids {
+        if let Some(cached) = cached_owners.get(owner_id) {
+            for ((metric, dimension), hw) in &cached.series_hw {
+                working_hw.insert(
+                    (owner_id.to_owned(), metric.clone(), dimension.clone()),
+                    hw.clone(),
+                );
+            }
+        } else {
+            missing_owners.push(owner_id);
+        }
+    }
+    for chunk in missing_owners.chunks(500) {
+        let placeholders = crate::database::placeholder_list(chunk.len());
+        let sql = if schema.has_dimension {
+            crate::database::bind_placeholders_owned(
+                tx,
+                format!(
+                    "SELECT agent_id, metric, dimension, last_observed_at FROM host_metric_series_state WHERE agent_id IN ({placeholders})"
+                ),
+            )
+        } else {
+            crate::database::bind_placeholders_owned(
+                tx,
+                format!(
+                    "SELECT node_id, metric, '' AS dimension, last_observed_at FROM node_metric_series_state WHERE node_id IN ({placeholders})"
+                ),
+            )
+        };
+        let mut query = sqlx::query_as::<_, (String, String, String, String)>(&sql);
+        for owner_id in chunk {
+            query = query.bind(*owner_id);
+        }
+        for (owner, metric, dimension, last_observed_at) in query.fetch_all(&mut **tx).await? {
+            working_hw.insert((owner, metric, dimension), last_observed_at);
+        }
+    }
+
+    // 2. Partition pure fast-path series from series that need slow fallback.
+    struct Prepared<'a> {
+        delivery: MetricDelivery<'a>,
+        key: (String, String, String),
+        identity: String,
+        timeline: String,
+    }
+    let mut prepared: Vec<Prepared<'_>> = Vec::with_capacity(deliveries.len());
+    let mut slow_series: std::collections::HashSet<(String, String, String)> =
+        std::collections::HashSet::new();
+    for delivery in deliveries {
+        let key = (
+            delivery.scope.scope_key.to_owned(),
+            delivery.scope.series.metric.to_owned(),
+            delivery.scope.series.dimension.to_owned(),
+        );
+        let identity = delivery.identity.to_string();
+        let timeline = delivery.timeline.to_string();
+        let is_fast = timeline.as_str() >= window.cutoff.as_str()
+            && !slow_series.contains(&key)
+            && working_hw
+                .get(&key)
+                .is_none_or(|last| identity.as_str() > last.as_str());
+        if is_fast {
+            working_hw.insert(key.clone(), identity.clone());
+        } else {
+            slow_series.insert(key.clone());
+        }
+        prepared.push(Prepared {
+            delivery: *delivery,
+            key,
+            identity,
+            timeline,
+        });
+    }
+
+    let mut fast: Vec<Prepared<'_>> = Vec::with_capacity(prepared.len());
+    let mut slow: Vec<MetricDelivery<'_>> = Vec::new();
+    for item in prepared {
+        if slow_series.contains(&item.key) {
+            slow.push(item.delivery);
+        } else {
+            fast.push(item);
+        }
+    }
+
+    // 3. Flush pure fast-path deliveries in batched statements.
+    if !fast.is_empty() {
+        // 3a. Raw samples upsert (deduplicated by conflict key).
+        let mut raw_rows: std::collections::BTreeMap<
+            (String, String, String, String),
+            (&Prepared<'_>,),
+        > = std::collections::BTreeMap::new();
+        for item in &fast {
+            raw_rows.insert(
+                (
+                    item.key.0.clone(),
+                    item.key.1.clone(),
+                    item.key.2.clone(),
+                    item.identity.clone(),
+                ),
+                (item,),
+            );
+        }
+        let raw_list: Vec<&Prepared<'_>> = raw_rows.into_values().map(|(item,)| item).collect();
+        let raw_cols = if schema.has_dimension { 7 } else { 6 };
+        for chunk in raw_list.chunks(200) {
+            let values = crate::database::row_placeholders(raw_cols, chunk.len());
+            let sql = if schema.has_dimension {
+                crate::database::bind_placeholders_owned(
+                    tx,
+                    format!(
+                        "INSERT INTO host_metric_samples (agent_id, metric, dimension, source_observed_at, observed_at, received_at, value) VALUES {values} ON CONFLICT(agent_id, metric, dimension, source_observed_at) DO UPDATE SET value = excluded.value"
+                    ),
+                )
+            } else {
+                crate::database::bind_placeholders_owned(
+                    tx,
+                    format!(
+                        "INSERT INTO node_metric_samples (node_id, metric, source_observed_at, observed_at, received_at, value) VALUES {values} ON CONFLICT(node_id, metric, source_observed_at) DO UPDATE SET value = excluded.value"
+                    ),
+                )
+            };
+            let mut query = sqlx::query(&sql);
+            for item in chunk {
+                query = query
+                    .bind(item.delivery.scope.scope_key)
+                    .bind(item.delivery.scope.series.metric);
+                if schema.has_dimension {
+                    query = query.bind(item.delivery.scope.series.dimension);
+                }
+                query = query
+                    .bind(&item.identity)
+                    .bind(&item.timeline)
+                    .bind(item.delivery.received_at)
+                    .bind(item.delivery.value);
+            }
+            query.execute(&mut **tx).await?;
+        }
+
+        // 3b. Series ledger upsert (folded per series).
+        struct LedgerDelta<'a> {
+            owner: &'a str,
+            metric: &'a str,
+            dimension: &'a str,
+            first_observed_at: &'a str,
+            last_observed_at: &'a str,
+            last_received_at: &'a str,
+            obs_count: i64,
+            updated_at: &'a str,
+        }
+        let mut ledger_map: std::collections::BTreeMap<(&str, &str, &str), LedgerDelta<'_>> =
+            std::collections::BTreeMap::new();
+        for item in &fast {
+            let key = (
+                item.delivery.scope.scope_key,
+                item.delivery.scope.series.metric,
+                item.delivery.scope.series.dimension,
+            );
+            ledger_map
+                .entry(key)
+                .and_modify(|delta| {
+                    delta.obs_count += 1;
+                    if item.identity.as_str() < delta.first_observed_at {
+                        delta.first_observed_at = item.identity.as_str();
+                    }
+                    if item.identity.as_str() >= delta.last_observed_at {
+                        delta.last_observed_at = item.identity.as_str();
+                        delta.last_received_at = item.delivery.received_at;
+                    }
+                    delta.updated_at = item.delivery.received_at;
+                })
+                .or_insert(LedgerDelta {
+                    owner: item.delivery.scope.scope_key,
+                    metric: item.delivery.scope.series.metric,
+                    dimension: item.delivery.scope.series.dimension,
+                    first_observed_at: item.identity.as_str(),
+                    last_observed_at: item.identity.as_str(),
+                    last_received_at: item.delivery.received_at,
+                    obs_count: 1,
+                    updated_at: item.delivery.received_at,
+                });
+        }
+        let ledger_list: Vec<LedgerDelta<'_>> = ledger_map.into_values().collect();
+        let ledger_cols = if schema.has_dimension { 10 } else { 9 };
+        for chunk in ledger_list.chunks(150) {
+            let values = crate::database::row_placeholders(ledger_cols, chunk.len());
+            let sql = if schema.has_dimension {
+                crate::database::bind_placeholders_owned(
+                    tx,
+                    format!(
+                        "INSERT INTO host_metric_series_state (agent_id, metric, dimension, first_observed_at, last_observed_at, last_received_at, observation_count, replayed_count, corrected_count, updated_at) VALUES {values} ON CONFLICT(agent_id, metric, dimension) DO UPDATE SET first_observed_at = CASE WHEN host_metric_series_state.first_observed_at <= excluded.first_observed_at THEN host_metric_series_state.first_observed_at ELSE excluded.first_observed_at END, last_received_at = CASE WHEN excluded.last_observed_at >= host_metric_series_state.last_observed_at THEN excluded.last_received_at ELSE host_metric_series_state.last_received_at END, last_observed_at = CASE WHEN host_metric_series_state.last_observed_at >= excluded.last_observed_at THEN host_metric_series_state.last_observed_at ELSE excluded.last_observed_at END, observation_count = host_metric_series_state.observation_count + excluded.observation_count, updated_at = excluded.updated_at"
+                    ),
+                )
+            } else {
+                crate::database::bind_placeholders_owned(
+                    tx,
+                    format!(
+                        "INSERT INTO node_metric_series_state (node_id, metric, first_observed_at, last_observed_at, last_received_at, observation_count, replayed_count, corrected_count, updated_at) VALUES {values} ON CONFLICT(node_id, metric) DO UPDATE SET first_observed_at = CASE WHEN node_metric_series_state.first_observed_at <= excluded.first_observed_at THEN node_metric_series_state.first_observed_at ELSE excluded.first_observed_at END, last_received_at = CASE WHEN excluded.last_observed_at >= node_metric_series_state.last_observed_at THEN excluded.last_received_at ELSE node_metric_series_state.last_received_at END, last_observed_at = CASE WHEN node_metric_series_state.last_observed_at >= excluded.last_observed_at THEN node_metric_series_state.last_observed_at ELSE excluded.last_observed_at END, observation_count = node_metric_series_state.observation_count + excluded.observation_count, updated_at = excluded.updated_at"
+                    ),
+                )
+            };
+            let mut query = sqlx::query(&sql);
+            for delta in chunk {
+                query = query.bind(delta.owner).bind(delta.metric);
+                if schema.has_dimension {
+                    query = query.bind(delta.dimension);
+                }
+                query = query
+                    .bind(delta.first_observed_at)
+                    .bind(delta.last_observed_at)
+                    .bind(delta.last_received_at)
+                    .bind(delta.obs_count)
+                    .bind(0_i64)
+                    .bind(0_i64)
+                    .bind(delta.updated_at);
+            }
+            query.execute(&mut **tx).await?;
+        }
+
+        // 3c. Batch-load existing aggregate bucket gap state.
+        let mut bucket_pairs: std::collections::BTreeSet<(i64, String)> =
+            std::collections::BTreeSet::new();
+        let mut aligned_buckets: Vec<(usize, i64, String)> =
+            Vec::with_capacity(fast.len() * AGGREGATE_GRAINS.len());
+        for (idx, item) in fast.iter().enumerate() {
+            for grain_seconds in AGGREGATE_GRAINS {
+                if let Some(bucket_start) = aligned_bucket_start(&item.timeline, grain_seconds) {
+                    bucket_pairs.insert((grain_seconds, bucket_start.clone()));
+                    aligned_buckets.push((idx, grain_seconds, bucket_start));
+                }
+            }
+        }
+        if !aligned_buckets.is_empty() {
+            type BucketKey = (String, String, String, i64, String);
+            type BucketGapState = (String, String, i64);
+            let mut bucket_state: std::collections::HashMap<BucketKey, BucketGapState> =
+                std::collections::HashMap::new();
+            let mut missing_bucket_pairs: std::collections::BTreeSet<(i64, String)> =
+                std::collections::BTreeSet::new();
+            let mut missing_bucket_owners: std::collections::HashSet<&str> =
+                std::collections::HashSet::new();
+            for &(idx, grain_seconds, ref b_start) in &aligned_buckets {
+                let item = &fast[idx];
+                let owner = item.delivery.scope.scope_key;
+                let cached_hit = cached_owners.get(owner).and_then(|c| {
+                    let (c_start, c_first, c_last, c_gap) = c.latest_buckets.get(&(
+                        item.key.1.clone(),
+                        item.key.2.clone(),
+                        grain_seconds,
+                    ))?;
+                    if b_start == c_start {
+                        Some(Some((c_first.clone(), c_last.clone(), *c_gap)))
+                    } else if b_start > c_start {
+                        Some(None)
+                    } else {
+                        None
+                    }
+                });
+                match cached_hit {
+                    Some(Some(state)) => {
+                        bucket_state.insert(
+                            (
+                                item.key.0.clone(),
+                                item.key.1.clone(),
+                                item.key.2.clone(),
+                                grain_seconds,
+                                b_start.clone(),
+                            ),
+                            state,
+                        );
+                    }
+                    Some(None) => {}
+                    None => {
+                        missing_bucket_owners.insert(owner);
+                        missing_bucket_pairs.insert((grain_seconds, b_start.clone()));
+                    }
+                }
+            }
+            if !missing_bucket_owners.is_empty() && !missing_bucket_pairs.is_empty() {
+                let pair_list: Vec<(i64, String)> = missing_bucket_pairs.into_iter().collect();
+                let fast_owners: Vec<&str> = missing_bucket_owners.into_iter().collect();
+                for owner_chunk in fast_owners.chunks(300) {
+                    for pair_chunk in pair_list.chunks(100) {
+                        let owner_ph = crate::database::placeholder_list(owner_chunk.len());
+                        let pair_ph = std::iter::repeat_n(
+                            "(grain_seconds = ? AND bucket_start = ?)",
+                            pair_chunk.len(),
+                        )
+                        .collect::<Vec<_>>()
+                        .join(" OR ");
+                        let sql = if schema.has_dimension {
+                            crate::database::bind_placeholders_owned(
+                                tx,
+                                format!(
+                                    "SELECT agent_id, metric, dimension, grain_seconds, bucket_start, first_observed_at, last_observed_at, max_gap_seconds FROM host_metric_aggregates WHERE agent_id IN ({owner_ph}) AND ({pair_ph})"
+                                ),
+                            )
+                        } else {
+                            crate::database::bind_placeholders_owned(
+                                tx,
+                                format!(
+                                    "SELECT node_id, metric, '' AS dimension, grain_seconds, bucket_start, first_observed_at, last_observed_at, max_gap_seconds FROM node_metric_aggregates WHERE node_id IN ({owner_ph}) AND ({pair_ph})"
+                                ),
+                            )
+                        };
+                        let mut query = sqlx::query_as::<
+                            _,
+                            (String, String, String, i64, String, String, String, i64),
+                        >(&sql);
+                        for owner in owner_chunk {
+                            query = query.bind(*owner);
+                        }
+                        for (grain, start) in pair_chunk {
+                            query = query.bind(*grain).bind(start);
+                        }
+                        for (owner, metric, dimension, grain, start, first, last, max_gap) in
+                            query.fetch_all(&mut **tx).await?
+                        {
+                            bucket_state.insert(
+                                (owner, metric, dimension, grain, start),
+                                (first, last, max_gap),
+                            );
+                        }
+                    }
+                }
+            }
+
+            // 3d. Fold aggregate deltas in Rust and flush multi-row upserts.
+            struct AggDelta {
+                owner: String,
+                metric: String,
+                dimension: String,
+                grain_seconds: i64,
+                bucket_start: String,
+                sample_count: i64,
+                min_value: f64,
+                max_value: f64,
+                last_value: f64,
+                first_observed_at: String,
+                last_observed_at: String,
+                last_received_at: String,
+                max_gap_seconds: i64,
+                gap_first: String,
+                gap_last: String,
+                updated_at: String,
+            }
+            let mut agg_map: std::collections::BTreeMap<
+                (String, String, String, i64, String),
+                AggDelta,
+            > = std::collections::BTreeMap::new();
+            for (idx, grain_seconds, bucket_start) in aligned_buckets {
+                let item = &fast[idx];
+                let key = (
+                    item.key.0.clone(),
+                    item.key.1.clone(),
+                    item.key.2.clone(),
+                    grain_seconds,
+                    bucket_start,
+                );
+                let value = item.delivery.value;
+                if let Some(delta) = agg_map.get_mut(&key) {
+                    let gap =
+                        candidate_gap_seconds(&delta.gap_first, &delta.gap_last, &item.timeline);
+                    delta.max_gap_seconds = delta.max_gap_seconds.max(gap);
+                    if item.timeline < delta.gap_first {
+                        delta.gap_first.clone_from(&item.timeline);
+                    }
+                    if item.timeline > delta.gap_last {
+                        delta.gap_last.clone_from(&item.timeline);
+                    }
+                    delta.sample_count += 1;
+                    delta.min_value = delta.min_value.min(value);
+                    delta.max_value = delta.max_value.max(value);
+                    if item.timeline >= delta.last_observed_at {
+                        delta.last_value = value;
+                        delta.last_observed_at.clone_from(&item.timeline);
+                        delta.last_received_at = item.delivery.received_at.to_owned();
+                    }
+                    if item.timeline < delta.first_observed_at {
+                        delta.first_observed_at.clone_from(&item.timeline);
+                    }
+                    delta.updated_at = item.delivery.received_at.to_owned();
+                } else {
+                    let (max_gap_seconds, gap_first, gap_last) = match bucket_state.get(&key) {
+                        Some((db_first, db_last, recorded)) => {
+                            let gap = (*recorded).max(candidate_gap_seconds(
+                                db_first,
+                                db_last,
+                                &item.timeline,
+                            ));
+                            let gf = if item.timeline < *db_first {
+                                item.timeline.clone()
+                            } else {
+                                db_first.clone()
+                            };
+                            let gl = if item.timeline > *db_last {
+                                item.timeline.clone()
+                            } else {
+                                db_last.clone()
+                            };
+                            (gap, gf, gl)
+                        }
+                        None => (0, item.timeline.clone(), item.timeline.clone()),
+                    };
+                    agg_map.insert(
+                        key.clone(),
+                        AggDelta {
+                            owner: key.0,
+                            metric: key.1,
+                            dimension: key.2,
+                            grain_seconds: key.3,
+                            bucket_start: key.4,
+                            sample_count: 1,
+                            min_value: value,
+                            max_value: value,
+                            last_value: value,
+                            first_observed_at: item.timeline.clone(),
+                            last_observed_at: item.timeline.clone(),
+                            last_received_at: item.delivery.received_at.to_owned(),
+                            max_gap_seconds,
+                            gap_first,
+                            gap_last,
+                            updated_at: item.delivery.received_at.to_owned(),
+                        },
+                    );
+                }
+            }
+            let agg_list: Vec<AggDelta> = agg_map.into_values().collect();
+            let agg_cols = if schema.has_dimension { 14 } else { 13 };
+            for chunk in agg_list.chunks(200) {
+                let values = crate::database::row_placeholders(agg_cols, chunk.len());
+                let sql = if schema.has_dimension {
+                    crate::database::bind_placeholders_owned(
+                        tx,
+                        format!(
+                            "INSERT INTO host_metric_aggregates (agent_id, metric, dimension, grain_seconds, bucket_start, sample_count, min_value, max_value, last_value, first_observed_at, last_observed_at, last_received_at, max_gap_seconds, updated_at) VALUES {values} ON CONFLICT (agent_id, metric, dimension, grain_seconds, bucket_start) DO UPDATE SET sample_count = host_metric_aggregates.sample_count + excluded.sample_count, min_value = CASE WHEN host_metric_aggregates.min_value <= excluded.min_value THEN host_metric_aggregates.min_value ELSE excluded.min_value END, max_value = CASE WHEN host_metric_aggregates.max_value >= excluded.max_value THEN host_metric_aggregates.max_value ELSE excluded.max_value END, last_value = CASE WHEN excluded.last_observed_at >= host_metric_aggregates.last_observed_at THEN excluded.last_value ELSE host_metric_aggregates.last_value END, first_observed_at = CASE WHEN host_metric_aggregates.first_observed_at <= excluded.first_observed_at THEN host_metric_aggregates.first_observed_at ELSE excluded.first_observed_at END, last_observed_at = CASE WHEN excluded.last_observed_at >= host_metric_aggregates.last_observed_at THEN excluded.last_observed_at ELSE host_metric_aggregates.last_observed_at END, last_received_at = CASE WHEN excluded.last_observed_at >= host_metric_aggregates.last_observed_at THEN excluded.last_received_at ELSE host_metric_aggregates.last_received_at END, max_gap_seconds = CASE WHEN host_metric_aggregates.max_gap_seconds >= excluded.max_gap_seconds THEN host_metric_aggregates.max_gap_seconds ELSE excluded.max_gap_seconds END, updated_at = excluded.updated_at"
+                        ),
+                    )
+                } else {
+                    crate::database::bind_placeholders_owned(
+                        tx,
+                        format!(
+                            "INSERT INTO node_metric_aggregates (node_id, metric, grain_seconds, bucket_start, sample_count, min_value, max_value, last_value, first_observed_at, last_observed_at, last_received_at, max_gap_seconds, updated_at) VALUES {values} ON CONFLICT (node_id, metric, grain_seconds, bucket_start) DO UPDATE SET sample_count = node_metric_aggregates.sample_count + excluded.sample_count, min_value = CASE WHEN node_metric_aggregates.min_value <= excluded.min_value THEN node_metric_aggregates.min_value ELSE excluded.min_value END, max_value = CASE WHEN node_metric_aggregates.max_value >= excluded.max_value THEN node_metric_aggregates.max_value ELSE excluded.max_value END, last_value = CASE WHEN excluded.last_observed_at >= node_metric_aggregates.last_observed_at THEN excluded.last_value ELSE node_metric_aggregates.last_value END, first_observed_at = CASE WHEN node_metric_aggregates.first_observed_at <= excluded.first_observed_at THEN node_metric_aggregates.first_observed_at ELSE excluded.first_observed_at END, last_observed_at = CASE WHEN excluded.last_observed_at >= node_metric_aggregates.last_observed_at THEN excluded.last_observed_at ELSE node_metric_aggregates.last_observed_at END, last_received_at = CASE WHEN excluded.last_observed_at >= node_metric_aggregates.last_observed_at THEN excluded.last_received_at ELSE node_metric_aggregates.last_received_at END, max_gap_seconds = CASE WHEN node_metric_aggregates.max_gap_seconds >= excluded.max_gap_seconds THEN node_metric_aggregates.max_gap_seconds ELSE excluded.max_gap_seconds END, updated_at = excluded.updated_at"
+                        ),
+                    )
+                };
+                let mut query = sqlx::query(&sql);
+                for delta in chunk {
+                    query = query.bind(&delta.owner).bind(&delta.metric);
+                    if schema.has_dimension {
+                        query = query.bind(&delta.dimension);
+                    }
+                    query = query
+                        .bind(delta.grain_seconds)
+                        .bind(&delta.bucket_start)
+                        .bind(delta.sample_count)
+                        .bind(delta.min_value)
+                        .bind(delta.max_value)
+                        .bind(delta.last_value)
+                        .bind(&delta.first_observed_at)
+                        .bind(&delta.last_observed_at)
+                        .bind(&delta.last_received_at)
+                        .bind(delta.max_gap_seconds)
+                        .bind(&delta.updated_at);
+                }
+                query.execute(&mut **tx).await?;
+            }
+            let slow_owners: std::collections::HashSet<&str> =
+                slow.iter().map(|d| d.scope.scope_key).collect();
+            let mut updated_map: std::collections::HashMap<String, CachedMetricOwner> =
+                std::collections::HashMap::new();
+            for &owner_id in &owner_ids {
+                if slow_owners.contains(owner_id) {
+                    continue;
+                }
+                let mut entry = cached_owners
+                    .get(owner_id)
+                    .map(|c| (**c).clone())
+                    .unwrap_or_default();
+                for ((owner, metric, dim), hw) in &working_hw {
+                    if owner == owner_id {
+                        entry
+                            .series_hw
+                            .insert((metric.clone(), dim.clone()), hw.clone());
+                    }
+                }
+                updated_map.insert(owner_id.to_owned(), entry);
+            }
+            for delta in &agg_list {
+                if let Some(entry) = updated_map.get_mut(&delta.owner) {
+                    let bkey = (
+                        delta.metric.clone(),
+                        delta.dimension.clone(),
+                        delta.grain_seconds,
+                    );
+                    let replace = entry
+                        .latest_buckets
+                        .get(&bkey)
+                        .is_none_or(|(prev_start, _, _, _)| delta.bucket_start >= *prev_start);
+                    if replace {
+                        entry.latest_buckets.insert(
+                            bkey,
+                            (
+                                delta.bucket_start.clone(),
+                                delta.gap_first.clone(),
+                                delta.gap_last.clone(),
+                                delta.max_gap_seconds,
+                            ),
+                        );
+                    }
+                }
+            }
+            for owner in slow_owners {
+                cache_out.evicted.push(owner.to_owned());
+            }
+            cache_out.updated.extend(updated_map);
+        }
+    }
+
+    // 4. Delegate slow-path series in exact original order.
+    for delivery in slow {
+        record(tx, gate, window, delivery).await?;
+    }
+    Ok(cache_out)
 }
 
 /// What one delivery turned out to be, judged against the series ledger.
@@ -1567,15 +2198,11 @@ async fn classify_delivery(
     scope: &SeriesScope<'_>,
     identity: &str,
     timeline: &str,
-    stored_value: Option<f64>,
     value: f64,
     cutoff: &str,
-) -> Result<Delivery, sqlx::Error> {
-    let sql = scope.sql(
-        "SELECT last_observed_at, released_before FROM {ledger} WHERE {scope} = ? AND metric = ?{dim_predicate}",
-    );
+) -> Result<(Delivery, Option<StoredSample>), sqlx::Error> {
     let ledger: Option<(String, String)> = scope
-        .bind_series(sqlx::query_as(&sql))
+        .bind_series(sqlx::query_as(scope.schema.write_sql.ledger_select))
         .fetch_optional(&mut **tx)
         .await?;
     let (high_water, released_before) = match ledger {
@@ -1585,18 +2212,22 @@ async fn classify_delivery(
         None => (None, None),
     };
     // Canonical instants compare as text in the same order they were written.
+    // Readings strictly past the series' high-water mark are guaranteed new, so
+    // skip the point lookup on the raw sample table.
     if high_water.is_none_or(|last| identity > last.as_str()) {
-        return Ok(Delivery::Observed);
+        return Ok((Delivery::Observed, None));
     }
-    if let Some(stored) = stored_value {
-        return Ok(if stored == value {
+    let stored = stored_sample(tx, scope, identity).await?;
+    if let Some(existing) = stored.as_ref() {
+        let delivery = if existing.value == value {
             Delivery::Replay
         } else {
             Delivery::Correction
-        });
+        };
+        return Ok((delivery, stored));
     }
     if timeline < cutoff {
-        return Ok(Delivery::Replay);
+        return Ok((Delivery::Replay, None));
     }
     // A stamp the calendar cannot move forward leaves no instant above the
     // floor, so nothing below the high-water mark is new.
@@ -1606,10 +2237,11 @@ async fn classify_delivery(
             crate::observation_time::MAX_HISTORY_CORRECTION_SECONDS,
         )
     });
-    Ok(match identity_floor {
+    let delivery = match identity_floor {
         Some(floor) if identity >= format_rfc3339(floor).as_str() => Delivery::Observed,
         _ => Delivery::Replay,
-    })
+    };
+    Ok((delivery, None))
 }
 
 /// Parse a caller-supplied range bound, but only in the canonical shape the
@@ -1667,11 +2299,8 @@ async fn record_delivery(
     let is_new = delivery == Delivery::Observed;
     let is_correction = delivery == Delivery::Correction;
     let is_replay = delivery == Delivery::Replay;
-    let sql = scope.sql(
-        "INSERT INTO {ledger} ({scope}, metric{dim_column}, first_observed_at, last_observed_at, last_received_at, observation_count, replayed_count, corrected_count, updated_at) VALUES (?, ?{dim_bind}, ?, ?, ?, 1, 0, 0, ?) ON CONFLICT({scope}, metric{dim_column}) DO UPDATE SET first_observed_at = CASE WHEN {ledger}.first_observed_at <= excluded.first_observed_at THEN {ledger}.first_observed_at ELSE excluded.first_observed_at END, last_received_at = CASE WHEN excluded.last_observed_at >= {ledger}.last_observed_at THEN excluded.last_received_at ELSE {ledger}.last_received_at END, last_observed_at = CASE WHEN {ledger}.last_observed_at >= excluded.last_observed_at THEN {ledger}.last_observed_at ELSE excluded.last_observed_at END, observation_count = {ledger}.observation_count + ?, replayed_count = {ledger}.replayed_count + ?, corrected_count = {ledger}.corrected_count + ?, updated_at = excluded.updated_at",
-    );
     scope
-        .bind_series(sqlx::query(&sql))
+        .bind_series(sqlx::query(scope.schema.write_sql.delivery_upsert))
         .bind(observed_at)
         .bind(observed_at)
         .bind(received_at)
@@ -1697,11 +2326,8 @@ async fn stored_sample(
     scope: &SeriesScope<'_>,
     source_observed_at: &str,
 ) -> Result<Option<StoredSample>, sqlx::Error> {
-    let sql = scope.sql(
-        "SELECT value, observed_at FROM {raw} WHERE {scope} = ? AND metric = ?{dim_predicate} AND source_observed_at = ?",
-    );
     let row: Option<(f64, String)> = scope
-        .bind_series(sqlx::query_as(&sql))
+        .bind_series(sqlx::query_as(scope.schema.write_sql.stored_sample_select))
         .bind(source_observed_at)
         .fetch_optional(&mut **tx)
         .await?;
@@ -1730,11 +2356,8 @@ async fn store_sample(
     received_at: &str,
     value: f64,
 ) -> Result<(), sqlx::Error> {
-    let sql = scope.sql(
-        "INSERT INTO {raw} ({scope}, metric{dim_column}, source_observed_at, observed_at, received_at, value) VALUES (?, ?{dim_bind}, ?, ?, ?, ?) ON CONFLICT({scope}, metric{dim_column}, source_observed_at) DO UPDATE SET value = excluded.value",
-    );
     scope
-        .bind_series(sqlx::query(&sql))
+        .bind_series(sqlx::query(scope.schema.write_sql.sample_upsert))
         .bind(source_observed_at)
         .bind(observed_at)
         .bind(received_at)
@@ -1767,30 +2390,13 @@ async fn stamp_evidence_floor(
     scope: &SeriesScope<'_>,
     floor: &str,
 ) -> Result<(), sqlx::Error> {
-    let sql = scope.sql(
-        "UPDATE {ledger} SET released_before = ? WHERE {scope} = ? AND metric = ?{dim_predicate} AND released_before < ?",
-    );
     scope
-        .bind_series(sqlx::query(&sql).bind(floor))
+        .bind_series(sqlx::query(scope.schema.write_sql.evidence_floor_update).bind(floor))
         .bind(floor)
         .execute(&mut **tx)
         .await?;
     Ok(())
 }
-
-/// The bucket upsert: one row per (series, tier, bucket), advanced by exactly
-/// one counted observation.
-///
-/// Held as a constant so the ingestion path and the tests beside it run the
-/// same statement. The extremes are folded with `CASE` comparisons over the
-/// canonical instants and values, the newest reading follows the newest
-/// *observation* rather than the newest delivery, and the row's update instant
-/// moves on every accepted observation so a bucket that changed only in count
-/// is still visibly current.
-const AGGREGATE_UPSERT_SQL: &str = "INSERT INTO {agg} ({scope}, metric{dim_column}, grain_seconds, bucket_start, sample_count, min_value, max_value, last_value, first_observed_at, last_observed_at, last_received_at, max_gap_seconds, updated_at) VALUES (?, ?{dim_bind}, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT ({scope}, metric{dim_column}, grain_seconds, bucket_start) DO UPDATE SET sample_count = {agg}.sample_count + 1, min_value = CASE WHEN {agg}.min_value <= excluded.min_value THEN {agg}.min_value ELSE excluded.min_value END, max_value = CASE WHEN {agg}.max_value >= excluded.max_value THEN {agg}.max_value ELSE excluded.max_value END, last_value = CASE WHEN excluded.last_observed_at >= {agg}.last_observed_at THEN excluded.last_value ELSE {agg}.last_value END, first_observed_at = CASE WHEN {agg}.first_observed_at <= excluded.first_observed_at THEN {agg}.first_observed_at ELSE excluded.first_observed_at END, last_observed_at = CASE WHEN {agg}.last_observed_at >= excluded.last_observed_at THEN {agg}.last_observed_at ELSE excluded.last_observed_at END, last_received_at = CASE WHEN excluded.last_observed_at >= {agg}.last_observed_at THEN excluded.last_received_at ELSE {agg}.last_received_at END, max_gap_seconds = CASE WHEN {agg}.max_gap_seconds >= excluded.max_gap_seconds THEN {agg}.max_gap_seconds ELSE excluded.max_gap_seconds END, updated_at = excluded.updated_at";
-
-/// What a bucket already knows about its own continuity.
-const BUCKET_GAP_STATE_SQL: &str = "SELECT first_observed_at, last_observed_at, max_gap_seconds FROM {agg} WHERE {scope} = ? AND metric = ?{dim_predicate} AND grain_seconds = ? AND bucket_start = ?";
 
 /// The gap a newly arriving observation is known to leave inside its bucket.
 ///
@@ -1849,8 +2455,8 @@ async fn record_aggregates(
     received_at: &str,
     value: f64,
 ) -> Result<(), sqlx::Error> {
-    let gap_state_sql = scope.sql(BUCKET_GAP_STATE_SQL);
-    let upsert_sql = scope.sql(AGGREGATE_UPSERT_SQL);
+    let gap_state_sql = scope.schema.write_sql.bucket_gap_state_select;
+    let upsert_sql = scope.schema.write_sql.aggregate_upsert;
     for grain_seconds in AGGREGATE_GRAINS {
         let Some(bucket_start) = aligned_bucket_start(observed_at, grain_seconds) else {
             continue;
@@ -1860,7 +2466,7 @@ async fn record_aggregates(
         // counted, so that figure is maintained here rather than guessed at read
         // time from two instants and a count.
         let stored = scope
-            .bind_series(sqlx::query_as::<_, (String, String, i64)>(&gap_state_sql))
+            .bind_series(sqlx::query_as::<_, (String, String, i64)>(gap_state_sql))
             .bind(grain_seconds)
             .bind(&bucket_start)
             .fetch_optional(&mut **tx)
@@ -1869,7 +2475,7 @@ async fn record_aggregates(
             recorded.max(candidate_gap_seconds(&first, &last, observed_at))
         });
         scope
-            .bind_series(sqlx::query(&upsert_sql))
+            .bind_series(sqlx::query(upsert_sql))
             .bind(grain_seconds)
             .bind(&bucket_start)
             .bind(value)
@@ -6144,5 +6750,152 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(unstamped_remaining, expected_remaining);
+    }
+
+    #[tokio::test]
+    async fn record_batch_matches_single_record_for_fresh_duplicate_mixed_and_host_mounts() {
+        let (_dir_a, db_a) = crate::test_support::test_database().await;
+        let (_dir_b, db_b) = crate::test_support::test_database().await;
+        let pool_a = db_a.pool();
+        let pool_b = db_b.pool();
+        for pool in [pool_a, pool_b] {
+            sqlx::query("INSERT INTO agents (agent_id, agent_epoch, created_at, updated_at) VALUES ('agent-b', 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')")
+                .execute(pool)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO networks (network_key, display_name, genesis_hash, chain_id, p2p_network_id, address_hrp, created_at, updated_at) VALUES ('mainnet', 'Main', '0xgenesis', 1, 1, 'lat', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')")
+                .execute(pool)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO nodes (node_id, agent_id, network_key, rpc_endpoint, lifecycle, visibility, inventory_revision, first_seen_at, updated_at) VALUES ('node-b', 'agent-b', 'mainnet', 'ws://127.0.0.1:1', 'active', 'private', 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')")
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+
+        let window = RawWindow::with_cutoff("2026-12-01T00:00:00Z");
+        let gate = crate::capacity::HistoryGate::Record;
+        let t1: platpulse_core::time::Rfc3339 = "2026-12-30T10:00:05Z".parse().unwrap();
+        let t2: platpulse_core::time::Rfc3339 = "2026-12-30T10:00:15Z".parse().unwrap();
+        let t3: platpulse_core::time::Rfc3339 = "2026-12-30T10:00:25Z".parse().unwrap();
+        let host_deliveries = vec![
+            MetricDelivery {
+                scope: SeriesScope::host("agent-b", "disk_used_bytes", "/"),
+                identity: t1,
+                timeline: t1,
+                received_at: "2026-12-30T10:00:05Z",
+                value: 100.0,
+            },
+            MetricDelivery {
+                scope: SeriesScope::host("agent-b", "disk_used_bytes", "/data"),
+                identity: t1,
+                timeline: t1,
+                received_at: "2026-12-30T10:00:05Z",
+                value: 200.0,
+            },
+            MetricDelivery {
+                scope: SeriesScope::host("agent-b", "disk_used_bytes", "/"),
+                identity: t2,
+                timeline: t2,
+                received_at: "2026-12-30T10:00:15Z",
+                value: 150.0,
+            },
+        ];
+        // Node batch mixes fresh series (mem) and a series with replay/correction (cpu).
+        let node_deliveries = vec![
+            MetricDelivery {
+                scope: SeriesScope::node("node-b", "process_cpu_percent"),
+                identity: t1,
+                timeline: t1,
+                received_at: "2026-12-30T10:00:05Z",
+                value: 10.0,
+            },
+            MetricDelivery {
+                scope: SeriesScope::node("node-b", "process_cpu_percent"),
+                identity: t2,
+                timeline: t2,
+                received_at: "2026-12-30T10:00:15Z",
+                value: 25.0,
+            },
+            MetricDelivery {
+                scope: SeriesScope::node("node-b", "process_cpu_percent"),
+                identity: t1,
+                timeline: t1,
+                received_at: "2026-12-30T10:00:25Z",
+                value: 12.0,
+            },
+            MetricDelivery {
+                scope: SeriesScope::node("node-b", "process_memory_percent"),
+                identity: t1,
+                timeline: t1,
+                received_at: "2026-12-30T10:00:05Z",
+                value: 40.0,
+            },
+            MetricDelivery {
+                scope: SeriesScope::node("node-b", "process_memory_percent"),
+                identity: t3,
+                timeline: t3,
+                received_at: "2026-12-30T10:00:25Z",
+                value: 42.0,
+            },
+        ];
+
+        let mut tx_a = crate::database::begin(pool_a).await.unwrap();
+        for d in &host_deliveries {
+            record(&mut tx_a, &gate, &window, *d).await.unwrap();
+        }
+        for d in &node_deliveries {
+            record(&mut tx_a, &gate, &window, *d).await.unwrap();
+        }
+        tx_a.commit().await.unwrap();
+
+        let mut tx_b = crate::database::begin(pool_b).await.unwrap();
+        record_batch(&mut tx_b, &gate, &window, HOST_HISTORY, &host_deliveries)
+            .await
+            .unwrap();
+        record_batch(&mut tx_b, &gate, &window, NODE_HISTORY, &node_deliveries)
+            .await
+            .unwrap();
+        tx_b.commit().await.unwrap();
+
+        for sql in [
+            "SELECT agent_id, metric, dimension, source_observed_at, value FROM host_metric_samples ORDER BY 1,2,3,4",
+            "SELECT agent_id, metric, dimension, observation_count, replayed_count, corrected_count, first_observed_at, last_observed_at FROM host_metric_series_state ORDER BY 1,2,3",
+            "SELECT agent_id, metric, dimension, grain_seconds, bucket_start, sample_count, min_value, max_value, last_value, max_gap_seconds FROM host_metric_aggregates ORDER BY 1,2,3,4,5",
+            "SELECT node_id, metric, source_observed_at, value FROM node_metric_samples ORDER BY 1,2,3",
+            "SELECT node_id, metric, observation_count, replayed_count, corrected_count, first_observed_at, last_observed_at FROM node_metric_series_state ORDER BY 1,2",
+            "SELECT node_id, metric, grain_seconds, bucket_start, sample_count, min_value, max_value, last_value, max_gap_seconds FROM node_metric_aggregates ORDER BY 1,2,3,4",
+        ] {
+            let rows_a: Vec<sqlx::any::AnyRow> = sqlx::query(sql).fetch_all(pool_a).await.unwrap();
+            let rows_b: Vec<sqlx::any::AnyRow> = sqlx::query(sql).fetch_all(pool_b).await.unwrap();
+            assert_eq!(rows_a.len(), rows_b.len(), "row count mismatch for: {sql}");
+        }
+        let host_agg_a: Vec<(String, i64, i64, f64, f64, f64, i64)> = sqlx::query_as(
+            "SELECT dimension, grain_seconds, sample_count, min_value, max_value, last_value, max_gap_seconds FROM host_metric_aggregates ORDER BY 1,2",
+        )
+        .fetch_all(pool_a)
+        .await
+        .unwrap();
+        let host_agg_b: Vec<(String, i64, i64, f64, f64, f64, i64)> = sqlx::query_as(
+            "SELECT dimension, grain_seconds, sample_count, min_value, max_value, last_value, max_gap_seconds FROM host_metric_aggregates ORDER BY 1,2",
+        )
+        .fetch_all(pool_b)
+        .await
+        .unwrap();
+        assert_eq!(host_agg_a, host_agg_b);
+
+        let node_ledger_a: Vec<(String, i64, i64, i64)> = sqlx::query_as(
+            "SELECT metric, observation_count, replayed_count, corrected_count FROM node_metric_series_state ORDER BY 1",
+        )
+        .fetch_all(pool_a)
+        .await
+        .unwrap();
+        let node_ledger_b: Vec<(String, i64, i64, i64)> = sqlx::query_as(
+            "SELECT metric, observation_count, replayed_count, corrected_count FROM node_metric_series_state ORDER BY 1",
+        )
+        .fetch_all(pool_b)
+        .await
+        .unwrap();
+        assert_eq!(node_ledger_a, node_ledger_b);
     }
 }

@@ -14,11 +14,14 @@ use platpulse_core::{AgentReport, Rejection, RejectionCode, ReportInventory, Rfc
 
 use super::identity::{
     BlockIdentityRejection, IdentityObservation, RegisteredNetworkIdentity,
-    observe_block_identity_sample, prune_expired_block_identity, trim_block_identity_window,
+    insert_block_identity_batch, load_block_identity_batch, nodes_needing_identity_trim,
+    observe_block_identity_sample, prune_expired_block_identity,
+    prune_expired_block_identity_batch, trim_block_identity_window,
 };
 use super::{
-    GapSettlement, TouchedRange, backfill_admitted, close_coverage_height, mark_covered_height,
-    open_gaps_containing, open_uncovered_gap, settle_touched_history_gaps,
+    GapSettlement, TouchedRange, backfill_admitted, close_coverage_height, mark_covered_range,
+    mark_covered_ranges_batch, open_gaps_overlapping, open_gaps_overlapping_batch,
+    open_uncovered_gap, settle_touched_history_gaps,
 };
 
 /// Why the Server refused a sample, or every sample of a Node, outright.
@@ -196,9 +199,75 @@ struct NodeHistory {
     high_watermark: Option<i64>,
     identity_pruned: bool,
     identity_inserted: bool,
+    latest_subscription_head: Option<(i64, String, String)>,
+    added_blocks: i64,
+    added_txs: i64,
+    added_self_seals: i64,
+    max_accepted_height: Option<i64>,
+    accepted_heights: Vec<u64>,
 }
 
 impl NodeHistory {
+    async fn flush_accepted_heights(
+        &mut self,
+        tx: &mut Transaction<'_, Any>,
+        node_id: &str,
+        received_at: &str,
+        touched: &mut Vec<TouchedRange>,
+    ) -> Result<(), sqlx::Error> {
+        if self.accepted_heights.is_empty() {
+            return Ok(());
+        }
+        let mut heights = std::mem::take(&mut self.accepted_heights);
+        heights.sort_unstable();
+        heights.dedup();
+        let min_h = heights[0];
+        let max_h = heights[heights.len() - 1];
+        let open_gaps = open_gaps_overlapping(tx, node_id, min_h, max_h).await?;
+        if !open_gaps.is_empty() {
+            for height in &heights {
+                let matching: Vec<i64> = open_gaps
+                    .iter()
+                    .filter(|(_, first, last)| *height >= *first && *height <= *last)
+                    .map(|(id, _, _)| *id)
+                    .collect();
+                if !matching.is_empty() {
+                    let live_gaps = if heights.len() > 1 {
+                        open_gaps_overlapping(tx, node_id, *height, *height)
+                            .await?
+                            .into_iter()
+                            .map(|(id, _, _)| id)
+                            .collect()
+                    } else {
+                        matching
+                    };
+                    for coverage_id in live_gaps {
+                        close_coverage_height(tx, coverage_id, *height, received_at).await?;
+                    }
+                    touched.push(TouchedRange {
+                        node_id: node_id.to_owned(),
+                        from_height: *height,
+                        to_height: *height,
+                    });
+                }
+            }
+        }
+        // Merge sorted heights into contiguous [start..=end] runs.
+        let mut run_start = heights[0];
+        let mut run_end = heights[0];
+        for height in heights.into_iter().skip(1) {
+            if height == run_end.saturating_add(1) {
+                run_end = height;
+            } else {
+                mark_covered_range(tx, node_id, run_start, run_end, received_at).await?;
+                run_start = height;
+                run_end = height;
+            }
+        }
+        mark_covered_range(tx, node_id, run_start, run_end, received_at).await?;
+        Ok(())
+    }
+
     async fn load<I: ReportInventory>(
         tx: &mut Transaction<'_, Any>,
         report: &AgentReport<I>,
@@ -227,6 +296,12 @@ impl NodeHistory {
             high_watermark,
             identity_pruned: false,
             identity_inserted: false,
+            latest_subscription_head: None,
+            added_blocks: 0,
+            added_txs: 0,
+            added_self_seals: 0,
+            max_accepted_height: None,
+            accepted_heights: Vec::new(),
         })
     }
 }
@@ -235,12 +310,13 @@ impl NodeHistory {
 ///
 /// Samples are judged in Report order and each admitted one is written before
 /// the next is judged, so a later sample sees what an earlier one recorded.
-/// Then the Server records its own History Gap for every refused height, the
-/// Agent-declared gaps of admitted Nodes are stored, and the gaps around every
-/// height this Report took out of the open state are settled.
+/// When a Report contains only Subscription samples with distinct
+/// `(node_id, height)` pairs, identity checks, summary inserts, coverage
+/// merging, and trim checks are batched in a handful of round trips.
 ///
 /// `received_at` is the Report's receipt instant; `history_at` places a
 /// sample's Agent-clock observation instant on the Server clock (ADR 0014).
+#[cfg(test)]
 pub(crate) async fn admit<I: ReportInventory>(
     tx: &mut Transaction<'_, Any>,
     report: &AgentReport<I>,
@@ -248,62 +324,598 @@ pub(crate) async fn admit<I: ReportInventory>(
     received_at: &str,
     history_at: impl Fn(Rfc3339) -> Rfc3339,
 ) -> Result<BlockAdmission, sqlx::Error> {
+    let empty_nets = HashMap::new();
+    let empty_hwms = HashMap::new();
+    admit_with_preload(
+        tx,
+        report,
+        nodes,
+        received_at,
+        &empty_nets,
+        &empty_hwms,
+        history_at,
+    )
+    .await
+}
+
+pub(crate) async fn admit_with_preload<I: ReportInventory>(
+    tx: &mut Transaction<'_, Any>,
+    report: &AgentReport<I>,
+    nodes: &NodeAdmission,
+    received_at: &str,
+    preloaded_identities: &HashMap<String, RegisteredNetworkIdentity>,
+    preloaded_hwms: &HashMap<String, Option<i64>>,
+    history_at: impl Fn(Rfc3339) -> Rfc3339,
+) -> Result<BlockAdmission, sqlx::Error> {
     let mut histories: HashMap<NodeId, NodeHistory> = HashMap::new();
     let mut touched = Vec::new();
+    let mut admitted_blocks: Vec<crate::block_aggregates::AcceptedBlockOwned> = Vec::new();
     let mut samples = Vec::with_capacity(report.block_summaries.len());
     let mut identity_contradicted = false;
     #[cfg(test)]
     let mut identity_window_deletes = 0usize;
-    for sample in &report.block_summaries {
-        let refusal = nodes.refusal(sample.node_id);
-        // A purged Node has no Network projection left to compare against and
-        // never raises an identity contradiction.
-        if matches!(refusal, Some(Refusal::Purged)) {
-            samples.push(BlockOutcome::Refused(Refusal::Purged));
-            continue;
+
+    // Preload registered network identities and high-water marks once for all
+    // non-purged Nodes referenced by this Report's block summaries, skipping
+    // anything already provided by the caller's intra-transaction preload.
+    if !report.block_summaries.is_empty() {
+        let mut needed_nodes: Vec<NodeId> = Vec::new();
+        let mut seen_nodes: std::collections::HashSet<NodeId> = std::collections::HashSet::new();
+        let mut needed_nets: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+        let mut node_net: HashMap<NodeId, &str> = HashMap::new();
+        for sample in &report.block_summaries {
+            if matches!(nodes.refusal(sample.node_id), Some(Refusal::Purged)) {
+                continue;
+            }
+            if seen_nodes.insert(sample.node_id) {
+                let network_key = report
+                    .inventory
+                    .nodes()
+                    .iter()
+                    .find(|node| node.node_id == sample.node_id)
+                    .map(|node| node.network_key.as_str())
+                    .ok_or(sqlx::Error::RowNotFound)?;
+                needed_nodes.push(sample.node_id);
+                needed_nets.insert(network_key);
+                node_net.insert(sample.node_id, network_key);
+            }
         }
-        let history = match histories.entry(sample.node_id) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => {
-                entry.insert(NodeHistory::load(tx, report, sample.node_id).await?)
-            }
-        };
-        // A contradicted stamp is a security event for the reporting Agent
-        // even when the Node is refused for its owner, and it never touches
-        // the identity window: mismatched samples can never merge into history.
-        let contradiction = history.registered.contradiction(report, sample);
-        identity_contradicted |= contradiction.is_some();
-        let outcome = match (refusal, contradiction) {
-            (Some(refusal), _) => BlockOutcome::Refused(refusal.clone()),
-            (None, Some(evidence)) => BlockOutcome::Refused(Refusal::IdentityMismatch(evidence)),
-            (None, None) => {
-                admit_sample(
+        if !needed_nodes.is_empty() {
+            let missing_net_keys: Vec<&str> = needed_nets
+                .into_iter()
+                .filter(|key| !preloaded_identities.contains_key(*key))
+                .collect();
+            let loaded_identities = if missing_net_keys.is_empty() {
+                HashMap::new()
+            } else {
+                RegisteredNetworkIdentity::load_batch(tx, &missing_net_keys).await?
+            };
+            let node_id_strs: Vec<String> = needed_nodes.iter().map(ToString::to_string).collect();
+            let missing_hwm_nids: Vec<&str> = node_id_strs
+                .iter()
+                .map(String::as_str)
+                .filter(|nid| !preloaded_hwms.contains_key(*nid))
+                .collect();
+            let mut loaded_hwms: HashMap<String, Option<i64>> = HashMap::new();
+            for chunk in missing_hwm_nids.chunks(500) {
+                let ph = crate::database::placeholder_list(chunk.len());
+                let sql = crate::database::bind_placeholders_owned(
                     tx,
-                    sample,
-                    history,
-                    received_at,
-                    history_at(sample.observed_at),
-                    &mut touched,
-                    #[cfg(test)]
-                    &mut identity_window_deletes,
-                )
-                .await?
+                    format!(
+                        "SELECT node_id, historical_high_watermark FROM block_history_state WHERE node_id IN ({ph})"
+                    ),
+                );
+                let mut query = sqlx::query_as::<_, (String, Option<i64>)>(&sql);
+                for nid in chunk {
+                    query = query.bind(*nid);
+                }
+                for (nid, hwm) in query.fetch_all(&mut **tx).await? {
+                    loaded_hwms.insert(nid, hwm);
+                }
             }
-        };
-        samples.push(outcome);
+            for (node_id, node_id_str) in needed_nodes.into_iter().zip(node_id_strs) {
+                let net_key = node_net[&node_id];
+                let registered = preloaded_identities
+                    .get(net_key)
+                    .or_else(|| loaded_identities.get(net_key))
+                    .cloned()
+                    .ok_or(sqlx::Error::RowNotFound)?;
+                let high_watermark = preloaded_hwms
+                    .get(&node_id_str)
+                    .or_else(|| loaded_hwms.get(&node_id_str))
+                    .copied()
+                    .flatten();
+                histories.insert(
+                    node_id,
+                    NodeHistory {
+                        registered,
+                        high_watermark,
+                        identity_pruned: false,
+                        identity_inserted: false,
+                        latest_subscription_head: None,
+                        added_blocks: 0,
+                        added_txs: 0,
+                        added_self_seals: 0,
+                        max_accepted_height: None,
+                        accepted_heights: Vec::new(),
+                    },
+                );
+            }
+        }
     }
+
+    let has_backfill = report
+        .block_summaries
+        .iter()
+        .any(|sample| sample.source == BlockSource::GapBackfill);
+    let strictly_increasing_per_node = if !has_backfill && !report.block_summaries.is_empty() {
+        let mut last_height: HashMap<NodeId, u64> = HashMap::new();
+        let mut ok = true;
+        for sample in &report.block_summaries {
+            if let Some(prev) = last_height.insert(sample.node_id, sample.block_number)
+                && sample.block_number <= prev
+            {
+                ok = false;
+                break;
+            }
+        }
+        ok
+    } else {
+        false
+    };
+
+    if !has_backfill && strictly_increasing_per_node && !report.block_summaries.is_empty() {
+        let mut candidate_indices: Vec<usize> = Vec::new();
+        let mut candidate_node_ids: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
+        let mut observed_times: Vec<Option<Rfc3339>> =
+            Vec::with_capacity(report.block_summaries.len());
+        for (idx, sample) in report.block_summaries.iter().enumerate() {
+            let refusal = nodes.refusal(sample.node_id);
+            if matches!(refusal, Some(Refusal::Purged)) {
+                samples.push(BlockOutcome::Refused(Refusal::Purged));
+                observed_times.push(None);
+                continue;
+            }
+            let history = histories
+                .get(&sample.node_id)
+                .ok_or(sqlx::Error::RowNotFound)?;
+            let contradiction = history.registered.contradiction(report, sample);
+            identity_contradicted |= contradiction.is_some();
+            match (refusal, contradiction) {
+                (Some(refusal), _) => {
+                    samples.push(BlockOutcome::Refused(refusal.clone()));
+                    observed_times.push(None);
+                }
+                (None, Some(evidence)) => {
+                    samples.push(BlockOutcome::Refused(Refusal::IdentityMismatch(evidence)));
+                    observed_times.push(None);
+                }
+                (None, None) => {
+                    let height = sample.block_number as i64;
+                    if history.high_watermark.is_some_and(|mark| height <= mark) {
+                        samples.push(BlockOutcome::ResyncReplay);
+                        observed_times.push(None);
+                    } else {
+                        samples.push(BlockOutcome::AlreadyRecorded);
+                        observed_times.push(Some(history_at(sample.observed_at)));
+                        candidate_indices.push(idx);
+                        candidate_node_ids.insert(sample.node_id.to_string());
+                    }
+                }
+            }
+        }
+        if !candidate_indices.is_empty() {
+            let prune_nids: Vec<&str> = candidate_node_ids.iter().map(String::as_str).collect();
+            prune_expired_block_identity_batch(tx, &prune_nids, received_at).await?;
+            for nid in &candidate_node_ids {
+                if let Ok(parsed) = nid.parse::<NodeId>()
+                    && let Some(h) = histories.get_mut(&parsed)
+                {
+                    h.identity_pruned = true;
+                }
+            }
+            #[cfg(test)]
+            {
+                identity_window_deletes += 1;
+            }
+
+            let candidate_nids: Vec<String> = candidate_indices
+                .iter()
+                .map(|&idx| report.block_summaries[idx].node_id.to_string())
+                .collect();
+            let id_keys: Vec<(&str, i64)> = candidate_indices
+                .iter()
+                .zip(&candidate_nids)
+                .map(|(&idx, nid)| {
+                    (
+                        nid.as_str(),
+                        report.block_summaries[idx].block_number as i64,
+                    )
+                })
+                .collect();
+            let existing_hashes = load_block_identity_batch(tx, &id_keys).await?;
+            let retention_until = crate::auth::parse_rfc3339(received_at)
+                .and_then(|value| value.checked_add(time::Duration::days(180)))
+                .map(crate::auth::format_rfc3339);
+
+            let mut identity_inserts: Vec<(usize, String, i64, String, String)> = Vec::new();
+            let mut summary_candidates: Vec<(usize, String, Rfc3339)> = Vec::new();
+            for (&idx, nid) in candidate_indices.iter().zip(&candidate_nids) {
+                let sample = &report.block_summaries[idx];
+                let observed_at = observed_times[idx].ok_or(sqlx::Error::RowNotFound)?;
+                let height = sample.block_number as i64;
+                let observed_hash = sample.block_hash.to_string();
+                let obs_str = observed_at.to_string();
+                if let Some(retained_hash) = existing_hashes.get(&(nid.clone(), height)) {
+                    if retained_hash != &observed_hash {
+                        sqlx::query("INSERT INTO chain_divergence_observations (node_id, height, retained_block_hash, observed_block_hash, observed_at, reason, retained_observed_at) SELECT $1, $2, block_hash, $3, $4, 'chain_divergence', observed_at FROM block_identity_window WHERE node_id=$5 AND height=$6 ON CONFLICT DO NOTHING")
+                            .bind(nid)
+                            .bind(height)
+                            .bind(&observed_hash)
+                            .bind(&obs_str)
+                            .bind(nid)
+                            .bind(height)
+                            .execute(&mut **tx)
+                            .await?;
+                        samples[idx] = BlockOutcome::ChainDivergence;
+                        continue;
+                    }
+                    sqlx::query("UPDATE block_identity_window SET observed_at=$1, retained_until=$2 WHERE node_id=$3 AND height=$4")
+                        .bind(&obs_str)
+                        .bind(&retention_until)
+                        .bind(nid)
+                        .bind(height)
+                        .execute(&mut **tx)
+                        .await?;
+                } else {
+                    identity_inserts.push((idx, nid.clone(), height, observed_hash, obs_str));
+                }
+                summary_candidates.push((idx, nid.clone(), observed_at));
+            }
+            if !identity_inserts.is_empty() {
+                let rows: Vec<(&str, i64, &str, Option<&str>, &str)> = identity_inserts
+                    .iter()
+                    .map(|(_, nid, height, hash, obs)| {
+                        (
+                            nid.as_str(),
+                            *height,
+                            hash.as_str(),
+                            retention_until.as_deref(),
+                            obs.as_str(),
+                        )
+                    })
+                    .collect();
+                insert_block_identity_batch(tx, &rows).await?;
+                for (idx, _, _, _, _) in &identity_inserts {
+                    let node_id = report.block_summaries[*idx].node_id;
+                    if let Some(h) = histories.get_mut(&node_id) {
+                        h.identity_inserted = true;
+                    }
+                }
+            }
+
+            let mut inserted_keys: std::collections::HashSet<(String, i64)> =
+                std::collections::HashSet::with_capacity(summary_candidates.len());
+            for chunk in summary_candidates.chunks(30) {
+                let values = crate::database::row_placeholders(26, chunk.len());
+                let sql = crate::database::bind_placeholders_owned(
+                    tx,
+                    format!(
+                        "INSERT INTO block_summaries (node_id, block_number, block_hash, parent_hash, network_genesis_hash, network_chain_id, network_p2p_network_id, network_address_hrp, block_timestamp_ms, observed_at, transaction_count, block_interval_ms, source, coinbase, seal_signer_key_fingerprint, seal_signer_match, node_key_fingerprint, node_key_valid_from, node_key_valid_until, node_key_history_complete, seal_recovery_rule, seal_evidence, protocol_proposer_kind, protocol_proposer_identity, attribution_reason, accepted_at) VALUES {values} ON CONFLICT DO NOTHING RETURNING node_id, block_number"
+                    ),
+                );
+                let mut query = sqlx::query_as::<_, (String, i64)>(&sql);
+                for (idx, nid, observed_at) in chunk {
+                    let sample = &report.block_summaries[*idx];
+                    let proposer = match &sample.attribution.protocol_proposer {
+                        platpulse_core::block::ProtocolProposer::Verified { identity } => {
+                            ("verified", Some(identity.as_str()))
+                        }
+                        platpulse_core::block::ProtocolProposer::Unknown {} => ("unknown", None),
+                    };
+                    let signer = match sample.attribution.seal_signer_match {
+                        SealSignerMatch::SignerSelf => "self",
+                        SealSignerMatch::Other => "other",
+                        SealSignerMatch::Unknown => "unknown",
+                    };
+                    query = query
+                        .bind(nid.as_str())
+                        .bind(sample.block_number as i64)
+                        .bind(sample.block_hash.to_string())
+                        .bind(sample.parent_hash.to_string())
+                        .bind(sample.network_identity.genesis_hash.to_string())
+                        .bind(sample.network_identity.chain_id as i64)
+                        .bind(sample.network_identity.p2p_network_id as i64)
+                        .bind(sample.network_identity.address_hrp.as_deref().unwrap_or(""))
+                        .bind(sample.block_timestamp_ms as i64)
+                        .bind(observed_at.to_string())
+                        .bind(sample.transaction_count as i64)
+                        .bind(sample.block_interval_ms.map(|v| v as i64))
+                        .bind("subscription")
+                        .bind(sample.attribution.coinbase.to_string())
+                        .bind(
+                            sample
+                                .attribution
+                                .seal_signer_key_fingerprint
+                                .as_ref()
+                                .map(ToString::to_string),
+                        )
+                        .bind(signer)
+                        .bind(
+                            sample
+                                .attribution
+                                .node_key
+                                .as_ref()
+                                .map(|key| key.fingerprint.to_string()),
+                        )
+                        .bind(
+                            sample
+                                .attribution
+                                .node_key
+                                .as_ref()
+                                .and_then(|key| key.valid_from.map(|value| value.to_string())),
+                        )
+                        .bind(
+                            sample
+                                .attribution
+                                .node_key
+                                .as_ref()
+                                .and_then(|key| key.valid_until.map(|value| value.to_string())),
+                        )
+                        .bind(
+                            sample
+                                .attribution
+                                .node_key
+                                .as_ref()
+                                .is_some_and(|key| key.history_complete)
+                                as i64,
+                        )
+                        .bind(sample.attribution.seal_recovery_rule.as_deref())
+                        .bind(sample.attribution.seal_evidence.as_deref())
+                        .bind(proposer.0)
+                        .bind(proposer.1)
+                        .bind(&sample.attribution.attribution_reason)
+                        .bind(received_at);
+                }
+                for (nid, bn) in query.fetch_all(&mut **tx).await? {
+                    inserted_keys.insert((nid, bn));
+                }
+            }
+
+            for (idx, nid, observed_at) in summary_candidates {
+                let sample = &report.block_summaries[idx];
+                let height = sample.block_number as i64;
+                if !inserted_keys.contains(&(nid.clone(), height)) {
+                    samples[idx] = BlockOutcome::AlreadyRecorded;
+                    continue;
+                }
+                samples[idx] = BlockOutcome::Accepted;
+                let history = histories
+                    .get_mut(&sample.node_id)
+                    .ok_or(sqlx::Error::RowNotFound)?;
+                history.accepted_heights.push(sample.block_number);
+                let observed_at_str = observed_at.to_string();
+                history.latest_subscription_head = Some((
+                    height,
+                    sample.block_hash.to_string(),
+                    observed_at_str.clone(),
+                ));
+                history.added_blocks += 1;
+                history.added_txs += sample.transaction_count as i64;
+                history.added_self_seals +=
+                    i64::from(sample.attribution.seal_signer_match == SealSignerMatch::SignerSelf);
+                history.max_accepted_height = Some(
+                    history
+                        .max_accepted_height
+                        .map_or(height, |mark| mark.max(height)),
+                );
+                history.high_watermark = Some(
+                    history
+                        .high_watermark
+                        .map_or(height, |mark| mark.max(height)),
+                );
+                admitted_blocks.push(crate::block_aggregates::AcceptedBlockOwned {
+                    node_id: nid,
+                    block_number: height,
+                    block_timestamp_ms: sample.block_timestamp_ms as i64,
+                    observed_at: observed_at_str,
+                    transaction_count: sample.transaction_count as i64,
+                });
+            }
+        }
+    } else {
+        for sample in &report.block_summaries {
+            let refusal = nodes.refusal(sample.node_id);
+            if matches!(refusal, Some(Refusal::Purged)) {
+                samples.push(BlockOutcome::Refused(Refusal::Purged));
+                continue;
+            }
+            let history = match histories.entry(sample.node_id) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    entry.insert(NodeHistory::load(tx, report, sample.node_id).await?)
+                }
+            };
+            let contradiction = history.registered.contradiction(report, sample);
+            identity_contradicted |= contradiction.is_some();
+            let outcome = match (refusal, contradiction) {
+                (Some(refusal), _) => BlockOutcome::Refused(refusal.clone()),
+                (None, Some(evidence)) => {
+                    BlockOutcome::Refused(Refusal::IdentityMismatch(evidence))
+                }
+                (None, None) => {
+                    admit_sample(
+                        tx,
+                        sample,
+                        history,
+                        received_at,
+                        history_at(sample.observed_at),
+                        &mut touched,
+                        &mut admitted_blocks,
+                        #[cfg(test)]
+                        &mut identity_window_deletes,
+                    )
+                    .await?
+                }
+            };
+            samples.push(outcome);
+        }
+    }
+
+    // Batch-flush accepted height coverage across all Nodes, plus
+    // observed_network_heads, block_history_state, and block_aggregates.
+    let mut head_rows: Vec<(String, i64, String, String)> = Vec::new();
+    let mut state_rows: Vec<(String, i64, i64, i64, i64)> = Vec::new();
+    let mut pending_coverage: Vec<(String, Vec<u64>)> = Vec::new();
+    let mut global_min_h: Option<u64> = None;
+    let mut global_max_h: Option<u64> = None;
+    for (node_id, history) in &mut histories {
+        let node_id_str = node_id.to_string();
+        if !history.accepted_heights.is_empty() {
+            let mut heights = std::mem::take(&mut history.accepted_heights);
+            heights.sort_unstable();
+            heights.dedup();
+            let min_h = heights[0];
+            let max_h = heights[heights.len() - 1];
+            global_min_h = Some(global_min_h.map_or(min_h, |v| v.min(min_h)));
+            global_max_h = Some(global_max_h.map_or(max_h, |v| v.max(max_h)));
+            pending_coverage.push((node_id_str.clone(), heights));
+        }
+        if let Some((height, block_hash, observed_at)) = &history.latest_subscription_head {
+            head_rows.push((
+                node_id_str.clone(),
+                *height,
+                block_hash.clone(),
+                observed_at.clone(),
+            ));
+        }
+        if history.added_blocks > 0
+            && let Some(max_height) = history.max_accepted_height
+        {
+            state_rows.push((
+                node_id_str,
+                max_height,
+                history.added_blocks,
+                history.added_txs,
+                history.added_self_seals,
+            ));
+        }
+    }
+    if !pending_coverage.is_empty()
+        && let (Some(min_h), Some(max_h)) = (global_min_h, global_max_h)
+    {
+        pending_coverage.sort_by(|a, b| a.0.cmp(&b.0));
+        let cov_nids: Vec<&str> = pending_coverage
+            .iter()
+            .map(|(nid, _)| nid.as_str())
+            .collect();
+        let open_gaps_map = open_gaps_overlapping_batch(tx, &cov_nids, min_h, max_h).await?;
+        let mut ranges_to_mark: Vec<(&str, u64, u64)> = Vec::new();
+        for (node_id_str, heights) in &pending_coverage {
+            if let Some(open_gaps) = open_gaps_map.get(node_id_str.as_str()) {
+                for height in heights {
+                    let matching: Vec<i64> = open_gaps
+                        .iter()
+                        .filter(|(_, first, last)| *height >= *first && *height <= *last)
+                        .map(|(id, _, _)| *id)
+                        .collect();
+                    if !matching.is_empty() {
+                        let live_gaps = if heights.len() > 1 {
+                            open_gaps_overlapping(tx, node_id_str, *height, *height)
+                                .await?
+                                .into_iter()
+                                .map(|(id, _, _)| id)
+                                .collect()
+                        } else {
+                            matching
+                        };
+                        for coverage_id in live_gaps {
+                            close_coverage_height(tx, coverage_id, *height, received_at).await?;
+                        }
+                        touched.push(TouchedRange {
+                            node_id: node_id_str.clone(),
+                            from_height: *height,
+                            to_height: *height,
+                        });
+                    }
+                }
+            }
+            let mut run_start = heights[0];
+            let mut run_end = heights[0];
+            for &height in heights.iter().skip(1) {
+                if height == run_end.saturating_add(1) {
+                    run_end = height;
+                } else {
+                    ranges_to_mark.push((node_id_str.as_str(), run_start, run_end));
+                    run_start = height;
+                    run_end = height;
+                }
+            }
+            ranges_to_mark.push((node_id_str.as_str(), run_start, run_end));
+        }
+        mark_covered_ranges_batch(tx, &ranges_to_mark, received_at).await?;
+    }
+    head_rows.sort_by(|a, b| a.0.cmp(&b.0));
+    for chunk in head_rows.chunks(100) {
+        let values = std::iter::repeat_n("(?,?,?,?,'unknown','[\"subscription\"]')", chunk.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = crate::database::bind_placeholders_owned(
+            tx,
+            format!(
+                "INSERT INTO observed_network_heads (node_id, block_number, block_hash, observed_at, confidence, eligible_sources) VALUES {values} ON CONFLICT(node_id) DO UPDATE SET block_number=excluded.block_number, block_hash=excluded.block_hash, observed_at=excluded.observed_at, confidence=excluded.confidence, eligible_sources=excluded.eligible_sources"
+            ),
+        );
+        let mut query = sqlx::query(&sql);
+        for (node_id, height, block_hash, observed_at) in chunk {
+            query = query
+                .bind(node_id)
+                .bind(*height)
+                .bind(block_hash)
+                .bind(observed_at);
+        }
+        query.execute(&mut **tx).await?;
+    }
+    state_rows.sort_by(|a, b| a.0.cmp(&b.0));
+    for chunk in state_rows.chunks(80) {
+        let values = crate::database::row_placeholders(7, chunk.len());
+        let sql = crate::database::bind_placeholders_owned(
+            tx,
+            format!(
+                "INSERT INTO block_history_state (node_id, historical_high_watermark, cumulative_block_count, cumulative_transaction_count, cumulative_self_seal_count, last_accepted_summary_at, updated_at) VALUES {values} ON CONFLICT(node_id) DO UPDATE SET historical_high_watermark=CASE WHEN block_history_state.historical_high_watermark >= excluded.historical_high_watermark THEN block_history_state.historical_high_watermark ELSE excluded.historical_high_watermark END, cumulative_block_count=block_history_state.cumulative_block_count + excluded.cumulative_block_count, cumulative_transaction_count=block_history_state.cumulative_transaction_count + excluded.cumulative_transaction_count, cumulative_self_seal_count=block_history_state.cumulative_self_seal_count + excluded.cumulative_self_seal_count, last_accepted_summary_at=excluded.last_accepted_summary_at, updated_at=excluded.updated_at"
+            ),
+        );
+        let mut query = sqlx::query(&sql);
+        for (node_id, max_height, added_blocks, added_txs, added_self_seals) in chunk {
+            query = query
+                .bind(node_id)
+                .bind(*max_height)
+                .bind(*added_blocks)
+                .bind(*added_txs)
+                .bind(*added_self_seals)
+                .bind(received_at)
+                .bind(received_at);
+        }
+        query.execute(&mut **tx).await?;
+    }
+    crate::block_aggregates::record_accepted_blocks_batch(tx, &admitted_blocks, received_at)
+        .await?;
 
     let mut nodes_to_trim: Vec<String> = histories
         .iter()
         .filter(|(_, history)| history.identity_inserted)
         .map(|(node_id, _)| node_id.to_string())
         .collect();
-    nodes_to_trim.sort();
-    for node_id in nodes_to_trim {
-        if trim_block_identity_window(tx, &node_id).await? {
-            #[cfg(test)]
-            {
-                identity_window_deletes += 1;
+    if !nodes_to_trim.is_empty() {
+        nodes_to_trim.sort();
+        let trim_refs: Vec<&str> = nodes_to_trim.iter().map(String::as_str).collect();
+        for node_id in nodes_needing_identity_trim(tx, &trim_refs).await? {
+            if trim_block_identity_window(tx, &node_id).await? {
+                #[cfg(test)]
+                {
+                    identity_window_deletes += 1;
+                }
             }
         }
     }
@@ -395,6 +1007,7 @@ pub(crate) async fn admit<I: ReportInventory>(
 }
 
 /// Judge one sample of an admitted Node and, when it is admitted, write it.
+#[cfg_attr(test, allow(clippy::too_many_arguments))]
 async fn admit_sample(
     tx: &mut Transaction<'_, Any>,
     sample: &BlockSummary,
@@ -402,12 +1015,16 @@ async fn admit_sample(
     received_at: &str,
     observed_at: Rfc3339,
     touched: &mut Vec<TouchedRange>,
+    admitted_blocks: &mut Vec<crate::block_aggregates::AcceptedBlockOwned>,
     #[cfg(test)] identity_window_deletes: &mut usize,
 ) -> Result<BlockOutcome, sqlx::Error> {
     let node_id = sample.node_id.to_string();
     let height = sample.block_number as i64;
     match sample.source {
         BlockSource::GapBackfill => {
+            history
+                .flush_accepted_heights(tx, &node_id, received_at, touched)
+                .await?;
             if !backfill_admitted(tx, &node_id, sample.block_number).await? {
                 return Ok(BlockOutcome::OutsideOpenGap);
             }
@@ -434,58 +1051,39 @@ async fn admit_sample(
     if !insert_summary(tx, sample, observed_at, received_at).await? {
         return Ok(BlockOutcome::AlreadyRecorded);
     }
-    // Any accepted height leaves the open gap that contained it (a live
-    // summary can land inside a declared range too) and becomes covered, so it
-    // can never be admitted, rewritten, or counted again.
-    let open_gaps = open_gaps_containing(tx, &node_id, sample.block_number).await?;
-    if !open_gaps.is_empty() {
-        for coverage_id in open_gaps {
-            close_coverage_height(tx, coverage_id, sample.block_number, received_at).await?;
-        }
-        touched.push(TouchedRange {
-            node_id: node_id.clone(),
-            from_height: sample.block_number,
-            to_height: sample.block_number,
-        });
-    }
-    mark_covered_height(tx, &node_id, sample.block_number, received_at).await?;
+    history.accepted_heights.push(sample.block_number);
 
     // Only the live subscription reports the head; a backfilled hole lies
     // below it and must never move the observed network head backwards.
+    let observed_at_str = observed_at.to_string();
     if sample.source == BlockSource::Subscription {
-        sqlx::query("INSERT INTO observed_network_heads (node_id, block_number, block_hash, observed_at, confidence, eligible_sources) VALUES ($1, $2, $3, $4, 'unknown', '[\\\"subscription\\\"]') ON CONFLICT(node_id) DO UPDATE SET block_number=excluded.block_number, block_hash=excluded.block_hash, observed_at=excluded.observed_at, confidence=excluded.confidence, eligible_sources=excluded.eligible_sources")
-            .bind(&node_id).bind(height).bind(sample.block_hash.to_string()).bind(observed_at.to_string()).execute(&mut **tx).await?;
+        history.latest_subscription_head = Some((
+            height,
+            sample.block_hash.to_string(),
+            observed_at_str.clone(),
+        ));
     }
-    // last_accepted_summary_at is the durable proof that this Node's history
-    // was accepted again (ADR 0011 decision 4). The Admin refusal diagnosis
-    // compares its newest Server-authored gap against it, so the diagnosis
-    // clears when history resumes and stays clear after retention ages the raw
-    // Block Summary rows out; updated_at cannot serve that purpose because the
-    // current-head projection writes it on every Report.
-    sqlx::query("INSERT INTO block_history_state (node_id, historical_high_watermark, cumulative_block_count, cumulative_transaction_count, cumulative_self_seal_count, last_accepted_summary_at, updated_at) VALUES ($1, $2, 1, $3, $4, $5, $6) ON CONFLICT(node_id) DO UPDATE SET historical_high_watermark=CASE WHEN block_history_state.historical_high_watermark >= excluded.historical_high_watermark THEN block_history_state.historical_high_watermark ELSE excluded.historical_high_watermark END, cumulative_block_count=block_history_state.cumulative_block_count + 1, cumulative_transaction_count=block_history_state.cumulative_transaction_count + excluded.cumulative_transaction_count, cumulative_self_seal_count=block_history_state.cumulative_self_seal_count + excluded.cumulative_self_seal_count, last_accepted_summary_at=excluded.last_accepted_summary_at, updated_at=excluded.updated_at")
-        .bind(&node_id).bind(height).bind(sample.transaction_count as i64)
-        .bind((sample.attribution.seal_signer_match == SealSignerMatch::SignerSelf) as i64).bind(received_at).bind(received_at).execute(&mut **tx).await?;
+    history.added_blocks += 1;
+    history.added_txs += sample.transaction_count as i64;
+    history.added_self_seals +=
+        i64::from(sample.attribution.seal_signer_match == SealSignerMatch::SignerSelf);
+    history.max_accepted_height = Some(
+        history
+            .max_accepted_height
+            .map_or(height, |mark| mark.max(height)),
+    );
     history.high_watermark = Some(
         history
             .high_watermark
             .map_or(height, |mark| mark.max(height)),
     );
-    // The block tiers advance exactly where the cumulative counters do: only
-    // for a Block Summary this transaction has just inserted, so Block history
-    // dedup decides for both.
-    let observed_at = observed_at.to_string();
-    crate::block_aggregates::record_accepted_block(
-        tx,
-        crate::block_aggregates::AcceptedBlock {
-            node_id: &node_id,
-            block_number: height,
-            block_timestamp_ms: sample.block_timestamp_ms as i64,
-            observed_at: &observed_at,
-            transaction_count: sample.transaction_count as i64,
-        },
-        received_at,
-    )
-    .await?;
+    admitted_blocks.push(crate::block_aggregates::AcceptedBlockOwned {
+        node_id,
+        block_number: height,
+        block_timestamp_ms: sample.block_timestamp_ms as i64,
+        observed_at: observed_at_str,
+        transaction_count: sample.transaction_count as i64,
+    });
     Ok(BlockOutcome::Accepted)
 }
 

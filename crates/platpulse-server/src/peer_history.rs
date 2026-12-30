@@ -53,6 +53,7 @@ pub(crate) struct DbAggregateRow {
     pub cbft_lag_sum: i64,
     pub cbft_lag_min: Option<i64>,
     pub cbft_lag_max: Option<i64>,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub first_observed_at: String,
     pub last_observed_at: String,
 }
@@ -129,6 +130,7 @@ impl AggregateFamily {
         }
     }
 
+    #[cfg(test)]
     fn select_sql(self) -> &'static str {
         match self {
             Self::FiveMinute => {
@@ -140,6 +142,7 @@ impl AggregateFamily {
         }
     }
 
+    #[cfg(test)]
     fn update_sql(self) -> &'static str {
         match self {
             Self::FiveMinute => {
@@ -151,6 +154,7 @@ impl AggregateFamily {
         }
     }
 
+    #[cfg(test)]
     fn insert_sql(self) -> &'static str {
         match self {
             Self::FiveMinute => {
@@ -237,6 +241,7 @@ fn add_max(current: Option<i64>, incoming: Option<i64>) -> Option<i64> {
     }
 }
 
+#[cfg(test)]
 fn merge_rows(existing: &DbAggregateRow, incoming: &AggregateValues) -> AggregateValues {
     AggregateValues {
         sample_count: existing.sample_count.saturating_add(incoming.sample_count),
@@ -287,6 +292,7 @@ fn merge_rows(existing: &DbAggregateRow, incoming: &AggregateValues) -> Aggregat
 /// not only for its seven-day TTL: that is the same retained last-good rule the
 /// Public Geo Insight applies, so both Public projections of one cache agree.
 /// Beyond the boundary the result is no longer retained and counts as unknown.
+#[cfg(test)]
 async fn snapshot_countries(
     tx: &mut Transaction<'_, Any>,
     snapshot: &PeerSnapshot,
@@ -329,10 +335,13 @@ async fn countries_for_ips(
     for chunk in canonical_ips.chunks(COUNTRY_LOOKUP_IPS) {
         // Only the selected provider's retained results are usable; a result
         // left over from another provider never resolves a country.
-        let sql = crate::database::number_placeholders(&format!(
-            "SELECT canonical_ip, country_code FROM geo_location_cache WHERE provider = ? AND canonical_ip IN ({}) AND created_at IS NOT NULL AND created_at > ?",
-            crate::database::placeholder_list(chunk.len())
-        ));
+        let sql = crate::database::bind_placeholders_owned(
+            tx,
+            format!(
+                "SELECT canonical_ip, country_code FROM geo_location_cache WHERE provider = ? AND canonical_ip IN ({}) AND created_at IS NOT NULL AND created_at > ?",
+                crate::database::placeholder_list(chunk.len())
+            ),
+        );
         let mut query = sqlx::query_as::<_, (String, Option<String>)>(&sql).bind(provider.as_str());
         for canonical_ip in chunk {
             query = query.bind(canonical_ip.as_str());
@@ -353,6 +362,7 @@ async fn countries_for_ips(
 /// snapshot; it keys the bucket and stamps the bucket's observed bounds.
 /// `received_at` is the Server receipt instant, used only where Server time is
 /// the subject: the retained-geo-cache rebuild cutoff.
+#[cfg(test)]
 #[derive(Clone, Copy)]
 pub(crate) struct SnapshotInstants<'a> {
     pub(crate) observed_at: &'a str,
@@ -361,6 +371,7 @@ pub(crate) struct SnapshotInstants<'a> {
 
 /// Aggregate one snapshot's Peer facts, stamping observation bounds with
 /// `instants.observed_at`.
+#[cfg(test)]
 async fn aggregate_values(
     tx: &mut Transaction<'_, Any>,
     snapshot: &PeerSnapshot,
@@ -392,11 +403,12 @@ async fn aggregate_values(
         static_count += i64::from(peer.static_peer);
         consensus_count += i64::from(peer.consensus_peer);
 
-        if let Some(country_code) = peer
-            .remote_ip
-            .as_deref()
-            .and_then(crate::geo::GeoLoader::canonical_public_ip)
-            .and_then(|canonical_ip| countries_by_ip.get(&canonical_ip).cloned())
+        if !countries_by_ip.is_empty()
+            && let Some(country_code) = peer
+                .remote_ip
+                .as_deref()
+                .and_then(crate::geo::GeoLoader::canonical_public_ip)
+                .and_then(|canonical_ip| countries_by_ip.get(&canonical_ip).cloned())
         {
             *countries.entry(country_code).or_insert(0) += 1;
         }
@@ -441,6 +453,7 @@ async fn aggregate_values(
     })
 }
 
+#[cfg(test)]
 async fn upsert_family(
     tx: &mut Transaction<'_, Any>,
     family: AggregateFamily,
@@ -513,10 +526,13 @@ async fn upsert_family(
         .collect();
     for chunk in country_rows.chunks(COUNTRY_UPSERT_ROWS) {
         let table = family.country_table();
-        let sql = crate::database::number_placeholders(&format!(
-            "INSERT INTO {table} (node_id, bucket_start, country_code, peer_count) VALUES {} ON CONFLICT(node_id, bucket_start, country_code) DO UPDATE SET peer_count={table}.peer_count + excluded.peer_count",
-            crate::database::row_placeholders(4, chunk.len())
-        ));
+        let sql = crate::database::bind_placeholders_owned(
+            tx,
+            format!(
+                "INSERT INTO {table} (node_id, bucket_start, country_code, peer_count) VALUES {} ON CONFLICT(node_id, bucket_start, country_code) DO UPDATE SET peer_count={table}.peer_count + excluded.peer_count",
+                crate::database::row_placeholders(4, chunk.len())
+            ),
+        );
         let mut statement = sqlx::query(&sql);
         for (country_code, count) in chunk {
             statement = statement
@@ -530,27 +546,278 @@ async fn upsert_family(
     Ok(())
 }
 
-/// Record one successful Node-scoped Peer observation in both aggregate
-/// families. The caller must invoke this inside the report receipt
-/// transaction, after current Peer/Geo projections have been updated.
-///
-/// See [`SnapshotInstants`] for why the two instants travel together: a
-/// replayed Report must land its samples in the observed buckets, not in the
-/// catch-up window (ADR 0014, issue #274).
-pub(crate) async fn record_successful_snapshot(
-    tx: &mut Transaction<'_, Any>,
-    node_id: &str,
+fn merge_aggregate_values(existing: &mut AggregateValues, incoming: &AggregateValues) {
+    existing.sample_count = existing.sample_count.saturating_add(incoming.sample_count);
+    existing.total_peers = existing.total_peers.saturating_add(incoming.total_peers);
+    existing.inbound_count = existing
+        .inbound_count
+        .saturating_add(incoming.inbound_count);
+    existing.outbound_count = existing
+        .outbound_count
+        .saturating_add(incoming.outbound_count);
+    existing.trusted_count = existing
+        .trusted_count
+        .saturating_add(incoming.trusted_count);
+    existing.static_count = existing.static_count.saturating_add(incoming.static_count);
+    existing.consensus_count = existing
+        .consensus_count
+        .saturating_add(incoming.consensus_count);
+    existing.known_country_count = existing
+        .known_country_count
+        .saturating_add(incoming.known_country_count);
+    existing.unknown_country_count = existing
+        .unknown_country_count
+        .saturating_add(incoming.unknown_country_count);
+    existing.arrivals = existing.arrivals.saturating_add(incoming.arrivals);
+    existing.departures = existing.departures.saturating_add(incoming.departures);
+    existing.cbft_lag_count = existing
+        .cbft_lag_count
+        .saturating_add(incoming.cbft_lag_count);
+    existing.cbft_lag_sum = existing.cbft_lag_sum.saturating_add(incoming.cbft_lag_sum);
+    existing.cbft_lag_min = add_min(existing.cbft_lag_min, incoming.cbft_lag_min);
+    existing.cbft_lag_max = add_max(existing.cbft_lag_max, incoming.cbft_lag_max);
+    if incoming.first_observed_at < existing.first_observed_at {
+        existing.first_observed_at = incoming.first_observed_at.clone();
+    }
+    if incoming.last_observed_at > existing.last_observed_at {
+        existing.last_observed_at = incoming.last_observed_at.clone();
+    }
+    for (country_code, count) in &incoming.countries {
+        *existing.countries.entry(country_code.clone()).or_insert(0) += *count;
+    }
+}
+
+/// One Node's successful Peer snapshot queued for batched history aggregation.
+pub(crate) struct PeerHistorySnapshot<'a> {
+    pub(crate) node_id: &'a str,
+    pub(crate) snapshot: &'a PeerSnapshot,
+    pub(crate) observed_at: String,
+    pub(crate) local_head: Option<u64>,
+    pub(crate) delta: PeerPresenceDelta,
+}
+
+fn aggregate_values_with_countries(
     snapshot: &PeerSnapshot,
-    instants: SnapshotInstants<'_>,
+    observed_at: &str,
     local_head: Option<u64>,
     delta: PeerPresenceDelta,
+    countries_by_ip: &HashMap<String, String>,
+) -> AggregateValues {
+    let mut countries = BTreeMap::new();
+    let mut inbound_count = 0_i64;
+    let mut outbound_count = 0_i64;
+    let mut trusted_count = 0_i64;
+    let mut static_count = 0_i64;
+    let mut consensus_count = 0_i64;
+    let mut cbft_lag_count = 0_i64;
+    let mut cbft_lag_sum = 0_i64;
+    let mut cbft_lag_min = None;
+    let mut cbft_lag_max = None;
+
+    for peer in &snapshot.peers {
+        match peer.direction {
+            platpulse_core::observation::PeerDirection::Inbound => inbound_count += 1,
+            platpulse_core::observation::PeerDirection::Outbound => outbound_count += 1,
+        }
+        trusted_count += i64::from(peer.trusted);
+        static_count += i64::from(peer.static_peer);
+        consensus_count += i64::from(peer.consensus_peer);
+
+        if !countries_by_ip.is_empty()
+            && let Some(country_code) = peer
+                .remote_ip
+                .as_deref()
+                .and_then(crate::geo::GeoLoader::canonical_public_ip)
+                .and_then(|canonical_ip| countries_by_ip.get(&canonical_ip).cloned())
+        {
+            *countries.entry(country_code).or_insert(0) += 1;
+        }
+
+        if let (Some(head), Some(peer_block)) = (
+            local_head,
+            peer.cbft_commit_block
+                .or(peer.cbft_highest_qc_block)
+                .or(peer.cbft_locked_block),
+        ) {
+            let lag = head.saturating_sub(peer_block).min(i64::MAX as u64) as i64;
+            cbft_lag_count += 1;
+            cbft_lag_sum = cbft_lag_sum.saturating_add(lag);
+            cbft_lag_min = add_min(cbft_lag_min, Some(lag));
+            cbft_lag_max = add_max(cbft_lag_max, Some(lag));
+        }
+    }
+
+    let known_country_count = countries.values().copied().sum();
+    let total_peers = snapshot.peers.len() as i64;
+    AggregateValues {
+        sample_count: 1,
+        total_peers,
+        inbound_count,
+        outbound_count,
+        trusted_count,
+        static_count,
+        consensus_count,
+        known_country_count,
+        unknown_country_count: total_peers.saturating_sub(known_country_count),
+        arrivals: delta.arrivals,
+        departures: delta.departures,
+        cbft_lag_count,
+        cbft_lag_sum,
+        cbft_lag_min,
+        cbft_lag_max,
+        first_observed_at: observed_at.to_owned(),
+        last_observed_at: observed_at.to_owned(),
+        countries,
+    }
+}
+
+async fn flush_family_batch(
+    tx: &mut Transaction<'_, Any>,
+    family: AggregateFamily,
+    buckets: BTreeMap<(String, String), AggregateValues>,
+) -> Result<(), sqlx::Error> {
+    if buckets.is_empty() {
+        return Ok(());
+    }
+    let table = family.table();
+    let rows: Vec<(&str, &str, &AggregateValues)> = buckets
+        .iter()
+        .map(|((node_id, bucket), values)| (node_id.as_str(), bucket.as_str(), values))
+        .collect();
+    for chunk in rows.chunks(100) {
+        let values_sql = crate::database::row_placeholders(19, chunk.len());
+        let sql = crate::database::bind_placeholders_owned(
+            tx,
+            format!(
+                "INSERT INTO {table} (node_id, bucket_start, sample_count, total_peers, inbound_count, outbound_count, trusted_count, static_count, consensus_count, known_country_count, unknown_country_count, arrivals, departures, cbft_lag_count, cbft_lag_sum, cbft_lag_min, cbft_lag_max, first_observed_at, last_observed_at) VALUES {values_sql} \
+             ON CONFLICT(node_id, bucket_start) DO UPDATE SET \
+             sample_count = {table}.sample_count + excluded.sample_count, \
+             total_peers = {table}.total_peers + excluded.total_peers, \
+             inbound_count = {table}.inbound_count + excluded.inbound_count, \
+             outbound_count = {table}.outbound_count + excluded.outbound_count, \
+             trusted_count = {table}.trusted_count + excluded.trusted_count, \
+             static_count = {table}.static_count + excluded.static_count, \
+             consensus_count = {table}.consensus_count + excluded.consensus_count, \
+             known_country_count = {table}.known_country_count + excluded.known_country_count, \
+             unknown_country_count = {table}.unknown_country_count + excluded.unknown_country_count, \
+             arrivals = {table}.arrivals + excluded.arrivals, \
+             departures = {table}.departures + excluded.departures, \
+             cbft_lag_count = {table}.cbft_lag_count + excluded.cbft_lag_count, \
+             cbft_lag_sum = {table}.cbft_lag_sum + excluded.cbft_lag_sum, \
+             cbft_lag_min = CASE WHEN {table}.cbft_lag_min IS NULL THEN excluded.cbft_lag_min WHEN excluded.cbft_lag_min IS NULL THEN {table}.cbft_lag_min WHEN {table}.cbft_lag_min <= excluded.cbft_lag_min THEN {table}.cbft_lag_min ELSE excluded.cbft_lag_min END, \
+             cbft_lag_max = CASE WHEN {table}.cbft_lag_max IS NULL THEN excluded.cbft_lag_max WHEN excluded.cbft_lag_max IS NULL THEN {table}.cbft_lag_max WHEN {table}.cbft_lag_max >= excluded.cbft_lag_max THEN {table}.cbft_lag_max ELSE excluded.cbft_lag_max END, \
+             first_observed_at = CASE WHEN {table}.first_observed_at <= excluded.first_observed_at THEN {table}.first_observed_at ELSE excluded.first_observed_at END, \
+             last_observed_at = CASE WHEN {table}.last_observed_at >= excluded.last_observed_at THEN {table}.last_observed_at ELSE excluded.last_observed_at END"
+            ),
+        );
+        let mut statement = sqlx::query(&sql);
+        for (node_id, bucket, merged) in chunk {
+            statement = statement
+                .bind(*node_id)
+                .bind(*bucket)
+                .bind(merged.sample_count)
+                .bind(merged.total_peers)
+                .bind(merged.inbound_count)
+                .bind(merged.outbound_count)
+                .bind(merged.trusted_count)
+                .bind(merged.static_count)
+                .bind(merged.consensus_count)
+                .bind(merged.known_country_count)
+                .bind(merged.unknown_country_count)
+                .bind(merged.arrivals)
+                .bind(merged.departures)
+                .bind(merged.cbft_lag_count)
+                .bind(merged.cbft_lag_sum)
+                .bind(merged.cbft_lag_min)
+                .bind(merged.cbft_lag_max)
+                .bind(&merged.first_observed_at)
+                .bind(&merged.last_observed_at);
+        }
+        statement.execute(&mut **tx).await?;
+    }
+
+    let country_table = family.country_table();
+    let mut country_rows: Vec<(&str, &str, &str, i64)> = Vec::new();
+    for ((node_id, bucket), values) in &buckets {
+        for (country_code, count) in &values.countries {
+            country_rows.push((
+                node_id.as_str(),
+                bucket.as_str(),
+                country_code.as_str(),
+                *count,
+            ));
+        }
+    }
+    for chunk in country_rows.chunks(COUNTRY_UPSERT_ROWS) {
+        let sql = crate::database::bind_placeholders_owned(
+            tx,
+            format!(
+                "INSERT INTO {country_table} (node_id, bucket_start, country_code, peer_count) VALUES {} ON CONFLICT(node_id, bucket_start, country_code) DO UPDATE SET peer_count={country_table}.peer_count + excluded.peer_count",
+                crate::database::row_placeholders(4, chunk.len())
+            ),
+        );
+        let mut statement = sqlx::query(&sql);
+        for (node_id, bucket, country_code, count) in chunk {
+            statement = statement
+                .bind(*node_id)
+                .bind(*bucket)
+                .bind(*country_code)
+                .bind(*count);
+        }
+        statement.execute(&mut **tx).await?;
+    }
+    Ok(())
+}
+
+/// Record multiple successful Node-scoped Peer observations in both aggregate
+/// families using a single Geo cache lookup and batched UPSERTs (zero
+/// per-Node bucket SELECTs).
+pub(crate) async fn record_successful_snapshots_batch(
+    tx: &mut Transaction<'_, Any>,
+    snapshots: &[PeerHistorySnapshot<'_>],
+    received_at: &str,
     provider: crate::geo::GeoProvider,
 ) -> Result<(), sqlx::Error> {
-    let values = aggregate_values(tx, snapshot, instants, local_head, delta, provider).await?;
-    for family in [AggregateFamily::FiveMinute, AggregateFamily::Hourly] {
-        let bucket = bucket_start(instants.observed_at, family.seconds())?;
-        upsert_family(tx, family, node_id, &bucket, &values).await?;
+    if snapshots.is_empty() {
+        return Ok(());
     }
+    let countries_by_ip = if provider == crate::geo::GeoProvider::Disabled {
+        HashMap::new()
+    } else {
+        let remote_ips: Vec<Option<&str>> = snapshots
+            .iter()
+            .flat_map(|item| {
+                item.snapshot
+                    .peers
+                    .iter()
+                    .map(|peer| peer.remote_ip.as_deref())
+            })
+            .collect();
+        countries_for_ips(tx, &remote_ips, received_at, provider).await?
+    };
+    let mut five_min: BTreeMap<(String, String), AggregateValues> = BTreeMap::new();
+    let mut hourly: BTreeMap<(String, String), AggregateValues> = BTreeMap::new();
+    for item in snapshots {
+        let values = aggregate_values_with_countries(
+            item.snapshot,
+            &item.observed_at,
+            item.local_head,
+            item.delta,
+            &countries_by_ip,
+        );
+        let b5 = bucket_start(&item.observed_at, AggregateFamily::FiveMinute.seconds())?;
+        five_min
+            .entry((item.node_id.to_owned(), b5))
+            .and_modify(|existing| merge_aggregate_values(existing, &values))
+            .or_insert_with(|| values.clone());
+        let b1h = bucket_start(&item.observed_at, AggregateFamily::Hourly.seconds())?;
+        hourly
+            .entry((item.node_id.to_owned(), b1h))
+            .and_modify(|existing| merge_aggregate_values(existing, &values))
+            .or_insert(values);
+    }
+    flush_family_batch(tx, AggregateFamily::FiveMinute, five_min).await?;
+    flush_family_batch(tx, AggregateFamily::Hourly, hourly).await?;
     Ok(())
 }
 
@@ -1090,5 +1357,178 @@ mod tests {
         assert_eq!(add_min(None, Some(4)), Some(4));
         assert_eq!(add_min(Some(8), Some(4)), Some(4));
         assert_eq!(add_max(Some(8), Some(4)), Some(8));
+    }
+
+    #[tokio::test]
+    async fn record_successful_snapshots_batch_matches_single_snapshot_and_merges_buckets() {
+        let (_dir_a, db_a) = crate::test_support::test_database().await;
+        let (_dir_b, db_b) = crate::test_support::test_database().await;
+        for pool in [db_a.pool(), db_b.pool()] {
+            sqlx::query("INSERT INTO agents (agent_id, agent_epoch, created_at, updated_at) VALUES ('a1', 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')")
+                .execute(pool).await.unwrap();
+            sqlx::query("INSERT INTO networks (network_key, display_name, genesis_hash, chain_id, p2p_network_id, address_hrp, created_at, updated_at) VALUES ('net', 'Net', '0xg', 1, 1, 'lat', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')")
+                .execute(pool).await.unwrap();
+            for nid in ["n1", "n2"] {
+                sqlx::query("INSERT INTO nodes (node_id, agent_id, network_key, rpc_endpoint, lifecycle, visibility, inventory_revision, first_seen_at, updated_at) VALUES ($1, 'a1', 'net', 'ws://127.0.0.1:1', 'active', 'public', 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')")
+                    .bind(nid).execute(pool).await.unwrap();
+            }
+            sqlx::query("INSERT INTO geo_location_cache (provider, canonical_ip, country_code, state, created_at, last_attempt_at, last_success_at, last_referenced_at, expires_at) VALUES ('local_mmdb', '8.8.4.4', 'US', 'current', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-02-01T00:00:00Z')")
+                .execute(pool).await.unwrap();
+        }
+        let make_peer =
+            |id: &str, commit: u64, ip: &str| platpulse_core::observation::PeerCurrent {
+                peer_id: id.to_owned(),
+                remote_ip: Some(ip.to_owned()),
+                direction: platpulse_core::observation::PeerDirection::Inbound,
+                trusted: true,
+                static_peer: false,
+                consensus_peer: true,
+                client_name: Some("PlatON".to_owned()),
+                caps: vec!["cbft/1".to_owned()],
+                cbft_protocol_version: Some(1),
+                cbft_highest_qc_block: Some(commit + 1),
+                cbft_locked_block: Some(commit),
+                cbft_commit_block: Some(commit),
+            };
+        let snap1 = PeerSnapshot {
+            peers: vec![make_peer("p1", 95, "8.8.4.4")],
+        };
+        let snap2 = PeerSnapshot {
+            peers: vec![
+                make_peer("p2", 90, "8.8.4.4"),
+                make_peer("p3", 99, "10.0.0.1"),
+            ],
+        };
+        let received = "2026-01-05T00:02:00Z";
+
+        // Path A: legacy sequential upsert_family.
+        let mut tx_a = crate::database::begin(db_a.pool()).await.unwrap();
+        for (nid, snap, obs, delta) in [
+            (
+                "n1",
+                &snap1,
+                "2026-01-05T00:01:00Z",
+                PeerPresenceDelta {
+                    arrivals: 1,
+                    departures: 0,
+                },
+            ),
+            (
+                "n1",
+                &snap2,
+                "2026-01-05T00:02:00Z",
+                PeerPresenceDelta {
+                    arrivals: 2,
+                    departures: 1,
+                },
+            ),
+            (
+                "n2",
+                &snap1,
+                "2026-01-05T00:01:30Z",
+                PeerPresenceDelta {
+                    arrivals: 0,
+                    departures: 0,
+                },
+            ),
+        ] {
+            let instants = SnapshotInstants {
+                observed_at: obs,
+                received_at: received,
+            };
+            let vals = aggregate_values(
+                &mut tx_a,
+                snap,
+                instants,
+                Some(100),
+                delta,
+                crate::geo::GeoProvider::LocalMmdb,
+            )
+            .await
+            .unwrap();
+            for fam in [AggregateFamily::FiveMinute, AggregateFamily::Hourly] {
+                let b = bucket_start(obs, fam.seconds()).unwrap();
+                upsert_family(&mut tx_a, fam, nid, &b, &vals).await.unwrap();
+            }
+        }
+        tx_a.commit().await.unwrap();
+
+        // Path B: batched upsert (merges both n1 snapshots in the same bucket).
+        let mut tx_b = crate::database::begin(db_b.pool()).await.unwrap();
+        record_successful_snapshots_batch(
+            &mut tx_b,
+            &[
+                PeerHistorySnapshot {
+                    node_id: "n1",
+                    snapshot: &snap1,
+                    observed_at: "2026-01-05T00:01:00Z".to_owned(),
+                    local_head: Some(100),
+                    delta: PeerPresenceDelta {
+                        arrivals: 1,
+                        departures: 0,
+                    },
+                },
+                PeerHistorySnapshot {
+                    node_id: "n1",
+                    snapshot: &snap2,
+                    observed_at: "2026-01-05T00:02:00Z".to_owned(),
+                    local_head: Some(100),
+                    delta: PeerPresenceDelta {
+                        arrivals: 2,
+                        departures: 1,
+                    },
+                },
+                PeerHistorySnapshot {
+                    node_id: "n2",
+                    snapshot: &snap1,
+                    observed_at: "2026-01-05T00:01:30Z".to_owned(),
+                    local_head: Some(100),
+                    delta: PeerPresenceDelta {
+                        arrivals: 0,
+                        departures: 0,
+                    },
+                },
+            ],
+            received,
+            crate::geo::GeoProvider::LocalMmdb,
+        )
+        .await
+        .unwrap();
+        tx_b.commit().await.unwrap();
+
+        type PeerAggSummary = (
+            String,
+            String,
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+            Option<i64>,
+            Option<i64>,
+            String,
+            String,
+        );
+        for table in ["peer_aggregate_5m", "peer_aggregate_1h"] {
+            let q = format!(
+                "SELECT node_id, bucket_start, sample_count, total_peers, known_country_count, unknown_country_count, arrivals, departures, cbft_lag_min, cbft_lag_max, first_observed_at, last_observed_at FROM {table} ORDER BY 1,2"
+            );
+            let rows_a: Vec<PeerAggSummary> =
+                sqlx::query_as(&q).fetch_all(db_a.pool()).await.unwrap();
+            let rows_b: Vec<PeerAggSummary> =
+                sqlx::query_as(&q).fetch_all(db_b.pool()).await.unwrap();
+            assert_eq!(rows_a, rows_b, "mismatch in {table}");
+        }
+        for table in ["peer_aggregate_5m_countries", "peer_aggregate_1h_countries"] {
+            let q = format!(
+                "SELECT node_id, bucket_start, country_code, peer_count FROM {table} ORDER BY 1,2,3"
+            );
+            let rows_a: Vec<(String, String, String, i64)> =
+                sqlx::query_as(&q).fetch_all(db_a.pool()).await.unwrap();
+            let rows_b: Vec<(String, String, String, i64)> =
+                sqlx::query_as(&q).fetch_all(db_b.pool()).await.unwrap();
+            assert_eq!(rows_a, rows_b, "mismatch in {table}");
+        }
     }
 }

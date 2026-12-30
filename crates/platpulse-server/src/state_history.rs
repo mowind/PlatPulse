@@ -395,6 +395,313 @@ pub async fn record_state(
     Ok(())
 }
 
+/// Record a batch of component state deliveries inside the caller's
+/// transaction. Pure steady-state unchanged observations (past high-water mark,
+/// inside cutoff, within the anchor interval) collapse into one batched ledger
+/// upsert; every other delivery delegates to [`record_state`].
+/// Output of [`record_state_batch_with_cache`] for transactional post-commit apply.
+/// Cached per-component ledger and retained state for one Node.
+pub(crate) type CachedNodeStateMap =
+    std::collections::HashMap<String, (StateLedger, RetainedState)>;
+
+#[derive(Debug, Default)]
+pub(crate) struct StateBatchCacheOutput {
+    pub(crate) updated: Vec<(String, CachedNodeStateMap)>,
+    pub(crate) evicted: Vec<String>,
+}
+
+#[cfg(test)]
+pub async fn record_state_batch(
+    tx: &mut Transaction<'_, Any>,
+    history: &HistoryGate,
+    items: &[(&str, &str, StateObservation)],
+    cutoff: &str,
+) -> Result<(), sqlx::Error> {
+    let empty = std::collections::HashMap::new();
+    let _ = record_state_batch_with_cache(tx, history, items, cutoff, &empty).await?;
+    Ok(())
+}
+
+pub(crate) async fn record_state_batch_with_cache(
+    tx: &mut Transaction<'_, Any>,
+    history: &HistoryGate,
+    items: &[(&str, &str, StateObservation)],
+    cutoff: &str,
+    cached_by_node: &std::collections::HashMap<String, std::sync::Arc<CachedNodeStateMap>>,
+) -> Result<StateBatchCacheOutput, sqlx::Error> {
+    let mut cache_out = StateBatchCacheOutput::default();
+    if items.is_empty() {
+        return Ok(cache_out);
+    }
+    if matches!(history, HistoryGate::Paused { .. }) {
+        for (node_id, component, observation) in items {
+            record_state(tx, history, node_id, component, observation, cutoff).await?;
+        }
+        let mut evicted_seen = std::collections::HashSet::new();
+        for (node_id, _, _) in items {
+            if evicted_seen.insert(*node_id) {
+                cache_out.evicted.push((*node_id).to_owned());
+            }
+        }
+        return Ok(cache_out);
+    }
+
+    let mut node_ids: Vec<&str> = Vec::new();
+    let mut seen_nodes: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut key_counts: std::collections::HashMap<(&str, &str), usize> =
+        std::collections::HashMap::new();
+    for (node_id, component, _) in items {
+        if seen_nodes.insert(*node_id) {
+            node_ids.push(*node_id);
+        }
+        *key_counts.entry((*node_id, *component)).or_insert(0) += 1;
+    }
+
+    // 1. Reuse cached (StateLedger, RetainedState); query DB only for cache misses.
+    #[derive(sqlx::FromRow)]
+    struct StateLedgerRow {
+        node_id: String,
+        component: String,
+        #[sqlx(flatten)]
+        ledger: StateLedger,
+    }
+    let mut ledgers: std::collections::HashMap<(String, String), StateLedger> =
+        std::collections::HashMap::new();
+    let mut latest_obs: std::collections::HashMap<(String, String), RetainedState> =
+        std::collections::HashMap::new();
+    let mut missing_node_ids: Vec<&str> = Vec::new();
+    for &node_id in &node_ids {
+        if let Some(cached) = cached_by_node.get(node_id) {
+            for (component, (ledger, retained)) in cached.iter() {
+                ledgers.insert((node_id.to_owned(), component.clone()), ledger.clone());
+                latest_obs.insert((node_id.to_owned(), component.clone()), retained.clone());
+            }
+        } else {
+            missing_node_ids.push(node_id);
+        }
+    }
+    for chunk in missing_node_ids.chunks(500) {
+        let ph = crate::database::placeholder_list(chunk.len());
+        let sql = crate::database::bind_placeholders_owned(
+            tx,
+            format!(
+                "SELECT node_id, component, first_observed_at, last_observed_at, last_received_at, \
+             last_collection_state, last_value_source, last_value_observed_at, last_error_code, \
+             last_syncing, last_entry_at, last_delivery_at, entry_count, change_count, \
+             anchor_count, replayed_count, corrected_count, released_before \
+             FROM node_state_series_state WHERE node_id IN ({ph})"
+            ),
+        );
+        let mut query = sqlx::query_as::<_, StateLedgerRow>(&sql);
+        for node_id in chunk {
+            query = query.bind(*node_id);
+        }
+        for row in query.fetch_all(&mut **tx).await? {
+            ledgers.insert((row.node_id, row.component), row.ledger);
+        }
+    }
+
+    // 2. Batch-load the latest observation row per (node_id, component) for misses.
+    for chunk in missing_node_ids.chunks(500) {
+        let ph = crate::database::placeholder_list(chunk.len());
+        let sql = crate::database::bind_placeholders_owned(
+            tx,
+            format!(
+                "SELECT o.node_id, o.component, o.observed_at, o.collection_state, o.value_source, o.error_code, o.syncing \
+             FROM node_state_observations o \
+             JOIN ( \
+                 SELECT node_id, component, MAX(observed_at) AS max_observed_at \
+                 FROM node_state_observations \
+                 WHERE node_id IN ({ph}) \
+                 GROUP BY node_id, component \
+             ) m ON o.node_id = m.node_id AND o.component = m.component AND o.observed_at = m.max_observed_at"
+            ),
+        );
+        let mut query = sqlx::query_as::<
+            _,
+            (
+                String,
+                String,
+                String,
+                String,
+                String,
+                Option<String>,
+                Option<i64>,
+            ),
+        >(&sql);
+        for node_id in chunk {
+            query = query.bind(*node_id);
+        }
+        for (
+            node_id,
+            component,
+            observed_at,
+            collection_state,
+            value_source,
+            error_code,
+            syncing,
+        ) in query.fetch_all(&mut **tx).await?
+        {
+            latest_obs.insert(
+                (node_id, component),
+                RetainedState {
+                    observed_at,
+                    vector: StateVector {
+                        collection_state,
+                        value_source,
+                        error_code,
+                        syncing: syncing.map(|f| f != 0),
+                    },
+                },
+            );
+        }
+    }
+
+    // 3. Partition pure unchanged steady-state updates vs slow path.
+    let mut fast_updates: Vec<(&str, &str, &StateObservation, String, String)> = Vec::new();
+    let mut slow_items: Vec<(&str, &str, &StateObservation)> = Vec::new();
+    for (node_id, component, observation) in items {
+        let observed_at = observation.observed_at.to_string();
+        let unique = key_counts
+            .get(&(*node_id, *component))
+            .copied()
+            .unwrap_or(0)
+            == 1;
+        let key = ((*node_id).to_owned(), (*component).to_owned());
+        let is_fast = unique
+            && observed_at.as_str() >= cutoff
+            && ledgers.get(&key).is_some_and(|ledger| {
+                let latest_row = latest_obs.get(&key);
+                if observed_at <= ledger.last_observed_at
+                    || observed_at <= ledger.last_delivery_at
+                    || latest_row.is_some_and(|row| observed_at <= row.observed_at)
+                {
+                    return false;
+                }
+                let latest_vec = ledger.latest();
+                let previous = latest_row.map(|row| &row.vector).or(Some(&latest_vec));
+                let previous_at = latest_row
+                    .map(|row| row.observed_at.as_str())
+                    .or(ledger.last_entry_at.as_deref());
+                entry_kind(
+                    Delivery::Observed,
+                    previous,
+                    &observation.vector,
+                    previous_at,
+                    &observed_at,
+                )
+                .is_none()
+            });
+        if is_fast {
+            let received_at = observation.received_at.to_string();
+            fast_updates.push((*node_id, *component, observation, observed_at, received_at));
+        } else {
+            slow_items.push((*node_id, *component, observation));
+        }
+    }
+
+    // 4. Flush fast unchanged ledger updates in one chunked multi-row upsert.
+    for chunk in fast_updates.chunks(40) {
+        let values = std::iter::repeat_n("(?,?,?,?,?,?,?,?,?,?,NULL,?,1,1,0,0,0,?)", chunk.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = crate::database::bind_placeholders_owned(tx, format!(
+            "INSERT INTO node_state_series_state (
+                node_id, component, first_observed_at, last_observed_at, last_received_at,
+                last_collection_state, last_value_source, last_value_observed_at, last_error_code,
+                last_syncing, last_entry_at, last_delivery_at, entry_count, change_count, anchor_count,
+                replayed_count, corrected_count, updated_at
+            ) VALUES {values}
+            ON CONFLICT(node_id, component) DO UPDATE SET
+                first_observed_at = CASE WHEN node_state_series_state.first_observed_at <= excluded.first_observed_at THEN node_state_series_state.first_observed_at ELSE excluded.first_observed_at END,
+                last_received_at = CASE WHEN excluded.last_observed_at >= node_state_series_state.last_observed_at THEN excluded.last_received_at ELSE node_state_series_state.last_received_at END,
+                last_collection_state = CASE WHEN excluded.last_observed_at >= node_state_series_state.last_observed_at THEN excluded.last_collection_state ELSE node_state_series_state.last_collection_state END,
+                last_value_source = CASE WHEN excluded.last_observed_at >= node_state_series_state.last_observed_at THEN excluded.last_value_source ELSE node_state_series_state.last_value_source END,
+                last_value_observed_at = CASE WHEN excluded.last_observed_at >= node_state_series_state.last_observed_at THEN excluded.last_value_observed_at ELSE node_state_series_state.last_value_observed_at END,
+                last_error_code = CASE WHEN excluded.last_observed_at >= node_state_series_state.last_observed_at THEN excluded.last_error_code ELSE node_state_series_state.last_error_code END,
+                last_syncing = CASE WHEN excluded.last_observed_at >= node_state_series_state.last_observed_at THEN excluded.last_syncing ELSE node_state_series_state.last_syncing END,
+                last_observed_at = CASE WHEN node_state_series_state.last_observed_at >= excluded.last_observed_at THEN node_state_series_state.last_observed_at ELSE excluded.last_observed_at END,
+                last_delivery_at = CASE WHEN node_state_series_state.last_delivery_at >= excluded.last_delivery_at THEN node_state_series_state.last_delivery_at ELSE excluded.last_delivery_at END,
+                entry_count = node_state_series_state.entry_count + 1,
+                updated_at = excluded.updated_at"
+        ));
+        let mut query = sqlx::query(&sql);
+        for (node_id, component, observation, observed_at, received_at) in chunk {
+            query = query
+                .bind(*node_id)
+                .bind(*component)
+                .bind(observed_at)
+                .bind(observed_at)
+                .bind(received_at)
+                .bind(&observation.vector.collection_state)
+                .bind(&observation.vector.value_source)
+                .bind(observation.value_observed_at.as_deref())
+                .bind(observation.vector.error_code.as_deref())
+                .bind(observation.vector.syncing.map(i64::from))
+                .bind(observed_at)
+                .bind(received_at);
+        }
+        query.execute(&mut **tx).await?;
+    }
+
+    // 5. Delegate slow items (first row, change, anchor, replay, correction).
+    let slow_nodes: std::collections::HashSet<&str> =
+        slow_items.iter().map(|(nid, _, _)| *nid).collect();
+    for (node_id, component, observation) in slow_items {
+        record_state(tx, history, node_id, component, observation, cutoff).await?;
+    }
+
+    // 6. Build post-commit cache entries for pure fast-path Nodes.
+    for &node_id in &node_ids {
+        if slow_nodes.contains(node_id) {
+            cache_out.evicted.push(node_id.to_owned());
+            continue;
+        }
+        let mut node_map = std::collections::HashMap::new();
+        let mut complete = true;
+        for (nid, component, observation, observed_at, received_at) in &fast_updates {
+            if *nid != node_id {
+                continue;
+            }
+            let key = ((*nid).to_owned(), (*component).to_owned());
+            let (Some(mut ledger), Some(retained)) =
+                (ledgers.remove(&key), latest_obs.remove(&key))
+            else {
+                complete = false;
+                break;
+            };
+            if *observed_at < ledger.first_observed_at {
+                ledger.first_observed_at = observed_at.clone();
+            }
+            if *observed_at >= ledger.last_observed_at {
+                ledger.last_observed_at = observed_at.clone();
+                ledger.last_received_at = received_at.clone();
+                ledger.last_collection_state = observation.vector.collection_state.clone();
+                ledger.last_value_source = observation.vector.value_source.clone();
+                ledger.last_value_observed_at = observation.value_observed_at.clone();
+                ledger.last_error_code = observation.vector.error_code.clone();
+                ledger.last_syncing = observation.vector.syncing;
+            }
+            if *observed_at >= ledger.last_delivery_at {
+                ledger.last_delivery_at = observed_at.clone();
+            }
+            ledger.entry_count += 1;
+            node_map.insert((*component).to_owned(), (ledger, retained));
+        }
+        if complete && !node_map.is_empty() {
+            if let Some(prev) = cached_by_node.get(node_id) {
+                for (comp, pair) in prev.iter() {
+                    node_map.entry(comp.clone()).or_insert_with(|| pair.clone());
+                }
+            }
+            cache_out.updated.push((node_id.to_owned(), node_map));
+        } else {
+            cache_out.evicted.push(node_id.to_owned());
+        }
+    }
+    Ok(cache_out)
+}
+
 /// Entries one recorded-state release batch may remove.
 ///
 /// A Report can state at most one sync and one consensus state per Node, so the
@@ -599,7 +906,8 @@ async fn fetch_entry(
 }
 
 /// One retained row read as the state immediately before an instant.
-struct RetainedState {
+#[derive(Debug, Clone)]
+pub(crate) struct RetainedState {
     /// The instant that row recorded.
     observed_at: String,
     /// The state that row recorded.
@@ -1456,5 +1764,119 @@ mod tests {
             ),
             Delivery::Observed
         );
+    }
+
+    #[tokio::test]
+    async fn record_state_batch_matches_record_state_for_unchanged_changes_and_anchors() {
+        let (_dir_a, db_a) = crate::test_support::test_database().await;
+        let (_dir_b, db_b) = crate::test_support::test_database().await;
+        for pool in [db_a.pool(), db_b.pool()] {
+            sqlx::query("INSERT INTO agents (agent_id, agent_epoch, created_at, updated_at) VALUES ('a1', 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')")
+                .execute(pool)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO networks (network_key, display_name, genesis_hash, chain_id, p2p_network_id, address_hrp, created_at, updated_at) VALUES ('mainnet', 'Main', '0xgenesis', 1, 1, 'lat', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')")
+                .execute(pool)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO nodes (node_id, agent_id, network_key, rpc_endpoint, lifecycle, visibility, inventory_revision, first_seen_at, updated_at) VALUES ('n1', 'a1', 'mainnet', 'ws://127.0.0.1:1', 'active', 'private', 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')")
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+        let obs = |ts: &str, state: &str, syncing: Option<bool>| StateObservation {
+            observed_at: ts.parse().unwrap(),
+            received_at: ts.parse().unwrap(),
+            vector: StateVector {
+                collection_state: state.to_owned(),
+                value_source: if state == COLLECTION_STATE_OK {
+                    VALUE_SOURCE_CURRENT.to_owned()
+                } else {
+                    VALUE_SOURCE_NONE.to_owned()
+                },
+                error_code: None,
+                syncing,
+            },
+            value_observed_at: (state == COLLECTION_STATE_OK).then(|| ts.to_owned()),
+        };
+        let gate = HistoryGate::Record;
+        let cutoff = "2025-01-01T00:00:00Z";
+        let steps = vec![
+            // First observation (slow: creates row & ledger)
+            vec![
+                (
+                    "n1",
+                    COMPONENT_SYNC,
+                    obs("2026-01-01T00:00:00Z", COLLECTION_STATE_OK, Some(false)),
+                ),
+                (
+                    "n1",
+                    COMPONENT_CONSENSUS,
+                    obs("2026-01-01T00:00:00Z", COLLECTION_STATE_OK, None),
+                ),
+            ],
+            // Unchanged within anchor window (fast ledger-only path)
+            vec![
+                (
+                    "n1",
+                    COMPONENT_SYNC,
+                    obs("2026-01-01T00:05:00Z", COLLECTION_STATE_OK, Some(false)),
+                ),
+                (
+                    "n1",
+                    COMPONENT_CONSENSUS,
+                    obs("2026-01-01T00:05:00Z", COLLECTION_STATE_OK, None),
+                ),
+            ],
+            // Mixed: sync changes, consensus hits hourly anchor
+            vec![
+                (
+                    "n1",
+                    COMPONENT_SYNC,
+                    obs("2026-01-01T01:00:01Z", COLLECTION_STATE_OK, Some(true)),
+                ),
+                (
+                    "n1",
+                    COMPONENT_CONSENSUS,
+                    obs("2026-01-01T01:00:01Z", COLLECTION_STATE_OK, None),
+                ),
+            ],
+        ];
+        for batch in &steps {
+            let mut tx_a = crate::database::begin(db_a.pool()).await.unwrap();
+            for (nid, comp, ob) in batch {
+                record_state(&mut tx_a, &gate, nid, comp, ob, cutoff)
+                    .await
+                    .unwrap();
+            }
+            tx_a.commit().await.unwrap();
+
+            let mut tx_b = crate::database::begin(db_b.pool()).await.unwrap();
+            record_state_batch(&mut tx_b, &gate, batch, cutoff)
+                .await
+                .unwrap();
+            tx_b.commit().await.unwrap();
+        }
+        let obs_q = "SELECT node_id, component, observed_at, entry_kind, collection_state, syncing FROM node_state_observations ORDER BY 1,2,3";
+        let led_q = "SELECT node_id, component, entry_count, change_count, anchor_count, replayed_count, corrected_count, last_entry_at, last_delivery_at FROM node_state_series_state ORDER BY 1,2";
+        let obs_a: Vec<(String, String, String, String, String, Option<i64>)> =
+            sqlx::query_as(obs_q).fetch_all(db_a.pool()).await.unwrap();
+        let obs_b: Vec<(String, String, String, String, String, Option<i64>)> =
+            sqlx::query_as(obs_q).fetch_all(db_b.pool()).await.unwrap();
+        assert_eq!(obs_a, obs_b);
+        type LedgerSummary = (
+            String,
+            String,
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+            Option<String>,
+            String,
+        );
+        let led_a: Vec<LedgerSummary> = sqlx::query_as(led_q).fetch_all(db_a.pool()).await.unwrap();
+        let led_b: Vec<LedgerSummary> = sqlx::query_as(led_q).fetch_all(db_b.pool()).await.unwrap();
+        assert_eq!(led_a, led_b);
     }
 }

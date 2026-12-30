@@ -14,27 +14,25 @@ pub(super) async fn update_network_references(
     tx: &mut Transaction<'_, Any>,
     network_keys: &[String],
     now: &str,
-) -> Result<(), sqlx::Error> {
-    // The head is recomputed from every Node of the Network, so it is a
-    // read-then-write over rows other Agents' Reports write concurrently on
-    // the PostgreSQL work connections (issue #280). Locking the Network's head
-    // row before the read serializes the recomputations: a receipt waiting
-    // here reads the Nodes the previous one committed (each statement of a
-    // READ COMMITTED transaction takes a fresh snapshot), so the last head
-    // written counts every source. The rows are locked in ascending key order
-    // so two Reports touching the same Networks never wait on each other in
-    // a cycle. On SQLite the single writer serializes this already, and the
-    // no-op update costs nothing.
+) -> Result<std::collections::HashMap<String, Option<i64>>, sqlx::Error> {
     let mut locked_keys = network_keys.iter().collect::<Vec<_>>();
     locked_keys.sort();
     locked_keys.dedup();
-    for network_key in &locked_keys {
-        sqlx::query("INSERT INTO network_reference_heads (network_key, block_number, observed_at, confidence, eligible_source_count, contributing_node_id) VALUES ($1, NULL, $2, 'unknown', 0, NULL) ON CONFLICT(network_key) DO UPDATE SET confidence=network_reference_heads.confidence")
-            .bind(*network_key)
-            .bind(now)
-            .execute(&mut **tx)
-            .await?;
+    let is_sqlite = tx.backend_name() == "SQLite";
+    if !is_sqlite {
+        // On PostgreSQL work connections, lock the Network's head row before
+        // reading so concurrent Reports serialize their recomputations. SQLite
+        // serializes writes at the transaction layer already.
+        for network_key in &locked_keys {
+            sqlx::query("INSERT INTO network_reference_heads (network_key, block_number, observed_at, confidence, eligible_source_count, contributing_node_id) VALUES ($1, NULL, $2, 'unknown', 0, NULL) ON CONFLICT(network_key) DO UPDATE SET confidence=network_reference_heads.confidence")
+                .bind(*network_key)
+                .bind(now)
+                .execute(&mut **tx)
+                .await?;
+        }
     }
+    let mut ref_heads: std::collections::HashMap<String, Option<i64>> =
+        std::collections::HashMap::with_capacity(locked_keys.len());
     let now_instant = crate::auth::parse_rfc3339(now);
     for network_key in &locked_keys {
         // A Node whose head was never observed is not a source: its NULL head
@@ -84,6 +82,7 @@ pub(super) async fn update_network_references(
             // none, which is why the reference is Unknown rather than stale.
             sqlx::query("INSERT INTO network_reference_heads (network_key, block_number, observed_at, confidence, eligible_source_count, contributing_node_id) VALUES ($1, NULL, $2, 'unknown', 0, NULL) ON CONFLICT(network_key) DO UPDATE SET block_number=NULL, observed_at=excluded.observed_at, confidence='unknown', eligible_source_count=0, contributing_node_id=NULL")
                 .bind(network_key).bind(now).execute(&mut **tx).await?;
+            ref_heads.insert((*network_key).clone(), None);
             continue;
         };
         let confidence = if candidates.len() >= 2 { "high" } else { "low" };
@@ -92,8 +91,9 @@ pub(super) async fn update_network_references(
         sqlx::query("INSERT INTO network_reference_heads (network_key, block_number, observed_at, confidence, eligible_source_count, contributing_node_id) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT(network_key) DO UPDATE SET block_number=excluded.block_number, observed_at=excluded.observed_at, confidence=excluded.confidence, eligible_source_count=excluded.eligible_source_count, contributing_node_id=excluded.contributing_node_id")
             .bind(network_key).bind(*head).bind(sync_at.as_deref().unwrap_or(now)).bind(confidence).bind(candidates.len() as i64).bind(node_id.as_str())
             .execute(&mut **tx).await?;
+        ref_heads.insert((*network_key).clone(), Some(*head));
     }
-    Ok(())
+    Ok(ref_heads)
 }
 
 #[cfg(test)]
@@ -892,6 +892,8 @@ mod tests {
             .fetch_one(state.db().pool())
             .await
             .unwrap();
-        assert_eq!(updates, 2);
+        // PostgreSQL runs a lock upsert before recomputation; SQLite serializes
+        // writes at BEGIN IMMEDIATE so only the recomputation update runs.
+        assert_eq!(updates, if cfg!(storage_postgres) { 2 } else { 1 });
     }
 }

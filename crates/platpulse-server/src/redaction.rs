@@ -3,6 +3,8 @@
 //! This helper is intentionally conservative: it removes values following
 //! common credential/secret keys and masks cookie/authorization-like tokens.
 
+use std::borrow::Cow;
+
 use sha2::{Digest, Sha256};
 
 pub fn redact_json_value(value: &serde_json::Value) -> serde_json::Value {
@@ -34,14 +36,9 @@ pub fn is_sensitive_field(name: &str) -> bool {
     sensitive_json_key(name)
 }
 
-fn sensitive_json_key(key: &str) -> bool {
-    let normalized = key
-        .chars()
-        .filter(|character| character.is_ascii_alphanumeric())
-        .map(|character| character.to_ascii_lowercase())
-        .collect::<String>();
+fn sensitive_normalized_key(normalized: &str) -> bool {
     matches!(
-        normalized.as_str(),
+        normalized,
         "cookie" | "setcookie" | "csrf" | "authorization" | "rpcurl" | "rpcendpoint" | "key"
     ) || normalized.ends_with("token")
         || normalized.ends_with("secret")
@@ -59,6 +56,29 @@ fn sensitive_json_key(key: &str) -> bool {
         || normalized.ends_with("encryptionkey")
         || normalized.ends_with("masterkey")
         || normalized.ends_with("pepper")
+}
+
+fn sensitive_json_key(key: &str) -> bool {
+    if key.len() <= 64 {
+        let mut buf = [0u8; 64];
+        let mut len = 0usize;
+        for byte in key.bytes() {
+            if byte.is_ascii_alphanumeric() {
+                buf[len] = byte.to_ascii_lowercase();
+                len += 1;
+            }
+        }
+        // Every byte in `buf[..len]` is ASCII alphanumeric.
+        if let Ok(normalized) = std::str::from_utf8(&buf[..len]) {
+            return sensitive_normalized_key(normalized);
+        }
+    }
+    let normalized = key
+        .chars()
+        .filter(|character| character.is_ascii_alphanumeric())
+        .map(|character| character.to_ascii_lowercase())
+        .collect::<String>();
+    sensitive_normalized_key(&normalized)
 }
 
 const REDACTED_PEER_PREFIX: &str = "[REDACTED_PEER_";
@@ -91,43 +111,89 @@ pub fn redact_sensitive_bounded(input: &str, max_bytes: usize) -> String {
 /// sensitive material or share the redacted prefix receive a deterministic,
 /// non-reversible fingerprint so current-state primary keys and presence
 /// comparisons cannot collide.
-pub fn redact_peer_identity(input: &str) -> String {
-    let redacted = redact_sensitive(input);
-    if redacted == input && !input.starts_with(REDACTED_PEER_PREFIX) {
-        return input.to_owned();
+pub fn redact_peer_identity_cow(input: &str) -> Cow<'_, str> {
+    if !input.is_empty() && input.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Cow::Borrowed(input);
+    }
+    let redacted = redact_sensitive_cow(input);
+    if redacted.as_ref() == input && !input.starts_with(REDACTED_PEER_PREFIX) {
+        return Cow::Borrowed(input);
     }
     let digest = format!("{:x}", Sha256::digest(input.as_bytes()));
-    format!("{REDACTED_PEER_PREFIX}{}]", &digest[..32])
+    Cow::Owned(format!("{REDACTED_PEER_PREFIX}{}]", &digest[..32]))
+}
+
+pub fn redact_peer_identity(input: &str) -> String {
+    redact_peer_identity_cow(input).into_owned()
+}
+
+fn redact_sensitive_cow(input: &str) -> Cow<'_, str> {
+    let creds = redact_credentials_cow(input);
+    match creds {
+        Cow::Borrowed(text) => redact_ip_literals(text),
+        Cow::Owned(text) => match redact_ip_literals(&text) {
+            Cow::Borrowed(_) => Cow::Owned(text),
+            Cow::Owned(redacted) => Cow::Owned(redacted),
+        },
+    }
+}
+
+fn redact_credentials_cow(input: &str) -> Cow<'_, str> {
+    let auth_masked = redact_auth_scheme_tokens(input);
+    let keyed_masked = match auth_masked {
+        Cow::Borrowed(text) => redact_sensitive_key_values(text),
+        Cow::Owned(text) => match redact_sensitive_key_values(&text) {
+            Cow::Borrowed(_) => Cow::Owned(text),
+            Cow::Owned(out) => Cow::Owned(out),
+        },
+    };
+    match keyed_masked {
+        Cow::Borrowed(text) => redact_url_credentials(text),
+        Cow::Owned(text) => match redact_url_credentials(&text) {
+            Cow::Borrowed(_) => Cow::Owned(text),
+            Cow::Owned(out) => Cow::Owned(out),
+        },
+    }
 }
 
 pub fn redact_sensitive(input: &str) -> String {
-    redact_ip_literals(&redact_credentials(input))
+    redact_sensitive_cow(input).into_owned()
 }
 
 /// Remove keyed secrets and URL userinfo but keep IP literals. Only for
 /// operator-supplied configuration such as the listen address.
 pub fn redact_credentials(input: &str) -> String {
-    let auth_masked = redact_auth_scheme_tokens(input);
-    let keyed_masked = redact_sensitive_key_values(&auth_masked);
-    redact_url_credentials(&keyed_masked)
+    redact_credentials_cow(input).into_owned()
+}
+
+fn find_ascii_case_insensitive(haystack: &[u8], needle: &[u8], start: usize) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < start + needle.len() {
+        return None;
+    }
+    let last = haystack.len() - needle.len();
+    for pos in start..=last {
+        if haystack[pos].eq_ignore_ascii_case(&needle[0])
+            && haystack[pos..pos + needle.len()].eq_ignore_ascii_case(needle)
+        {
+            return Some(pos);
+        }
+    }
+    None
 }
 
 /// Mask the credential that follows an HTTP auth scheme word
 /// (`Bearer <token>`, `Basic <b64>`). Keyed redaction stops at the first space,
 /// so `authorization=Bearer abc` would otherwise keep `abc`.
-fn redact_auth_scheme_tokens(input: &str) -> String {
-    let lower = input.to_ascii_lowercase();
+fn redact_auth_scheme_tokens(input: &str) -> Cow<'_, str> {
     let bytes = input.as_bytes();
-    let mut output = String::with_capacity(input.len());
+    let mut output: Option<String> = None;
     let mut cursor = 0;
     let mut search = 0;
     loop {
-        let next = ["bearer ", "basic "]
+        let next = [b"bearer ".as_slice(), b"basic ".as_slice()]
             .iter()
             .filter_map(|scheme| {
-                lower[search..]
-                    .find(scheme)
-                    .map(|at| (search + at, scheme.len()))
+                find_ascii_case_insensitive(bytes, scheme, search).map(|at| (at, scheme.len()))
             })
             .min_by_key(|(at, _)| *at);
         let Some((start, scheme_len)) = next else {
@@ -166,18 +232,27 @@ fn redact_auth_scheme_tokens(input: &str) -> String {
                     byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'=')
                 }));
         if !token.is_empty() && token != "[REDACTED]" && credential_shaped {
-            output.push_str(&input[cursor..token_start]);
-            output.push_str("[REDACTED]");
+            let buf = output.get_or_insert_with(|| String::with_capacity(input.len()));
+            buf.push_str(&input[cursor..token_start]);
+            buf.push_str("[REDACTED]");
             cursor = token_end;
         }
         search = token_end.max(start + scheme_len);
     }
-    output.push_str(&input[cursor..]);
-    output
+    match output {
+        Some(mut buf) => {
+            buf.push_str(&input[cursor..]);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(input),
+    }
 }
 
-fn redact_url_credentials(input: &str) -> String {
-    let mut output = String::with_capacity(input.len());
+fn redact_url_credentials(input: &str) -> Cow<'_, str> {
+    if !input.contains("://") {
+        return Cow::Borrowed(input);
+    }
+    let mut output: Option<String> = None;
     let mut cursor = 0;
     let mut search = 0;
     while let Some(relative) = input[search..].find("://") {
@@ -190,14 +265,20 @@ fn redact_url_credentials(input: &str) -> String {
         // The last '@' ends the userinfo: a password may itself contain '@'.
         if let Some(at_relative) = input[authority_start..authority_end].rfind('@') {
             let at = authority_start + at_relative;
-            output.push_str(&input[cursor..authority_start]);
-            output.push_str("[REDACTED]@");
+            let buf = output.get_or_insert_with(|| String::with_capacity(input.len()));
+            buf.push_str(&input[cursor..authority_start]);
+            buf.push_str("[REDACTED]@");
             cursor = at + 1;
         }
         search = authority_end;
     }
-    output.push_str(&input[cursor..]);
-    output
+    match output {
+        Some(mut buf) => {
+            buf.push_str(&input[cursor..]);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(input),
+    }
 }
 
 fn is_ip_candidate(byte: u8) -> bool {
@@ -209,9 +290,9 @@ fn is_ip_candidate(byte: u8) -> bool {
 /// parse as an address, so the prefix search never needs to look further.
 const MAX_IP_LITERAL_LEN: usize = 45;
 
-fn redact_ip_literals(input: &str) -> String {
+fn redact_ip_literals(input: &str) -> Cow<'_, str> {
     let bytes = input.as_bytes();
-    let mut output = String::with_capacity(input.len());
+    let mut output: Option<String> = None;
     let mut cursor = 0;
     let mut index = 0;
     while index < bytes.len() {
@@ -220,17 +301,21 @@ fn redact_ip_literals(input: &str) -> String {
             continue;
         }
         let start = index;
-        // A valid IPv4 literal contains '.', a valid IPv6 literal contains
-        // ':'. A run of hex digits and '%' alone (Block/transaction hashes,
-        // key fingerprints) can never hold one, so it is skipped without any
-        // parse attempt. This is what keeps snapshot redaction from parsing a
-        // prefix at every offset of every 66-byte hash.
-        let mut can_contain_ip = false;
+        // A valid IPv4 literal has at least 3 dots and a valid IPv6 literal
+        // has at least 2 colons. Runs without either (hex hashes, version
+        // strings like "1.4.0") cannot contain an IP literal and are skipped
+        // without calling IpAddr::parse.
+        let mut dot_count = 0usize;
+        let mut colon_count = 0usize;
         while index < bytes.len() && is_ip_candidate(bytes[index]) {
-            can_contain_ip |= matches!(bytes[index], b'.' | b':');
+            match bytes[index] {
+                b'.' => dot_count += 1,
+                b':' => colon_count += 1,
+                _ => {}
+            }
             index += 1;
         }
-        if !can_contain_ip {
+        if dot_count < 3 && colon_count < 2 {
             continue;
         }
         let run_end = index;
@@ -240,8 +325,9 @@ fn redact_ip_literals(input: &str) -> String {
         let mut scan = start;
         while scan < run_end {
             if let Some(ip_len) = parse_ip_prefix(&input[scan..run_end]) {
-                output.push_str(&input[cursor..scan]);
-                output.push_str("[REDACTED_IP]");
+                let buf = output.get_or_insert_with(|| String::with_capacity(input.len()));
+                buf.push_str(&input[cursor..scan]);
+                buf.push_str("[REDACTED_IP]");
                 cursor = scan + ip_len;
                 scan = cursor;
             } else {
@@ -249,8 +335,13 @@ fn redact_ip_literals(input: &str) -> String {
             }
         }
     }
-    output.push_str(&input[cursor..]);
-    output
+    match output {
+        Some(mut buf) => {
+            buf.push_str(&input[cursor..]);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(input),
+    }
 }
 
 // Test-only count of IP prefix parse attempts. The redaction path runs over
@@ -279,9 +370,9 @@ fn is_word_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_'
 }
 
-fn redact_sensitive_key_values(input: &str) -> String {
+fn redact_sensitive_key_values(input: &str) -> Cow<'_, str> {
     let bytes = input.as_bytes();
-    let mut output = String::with_capacity(input.len());
+    let mut output: Option<String> = None;
     let mut cursor = 0;
     let mut index = 0;
     while index < bytes.len() {
@@ -345,24 +436,32 @@ fn redact_sensitive_key_values(input: &str) -> String {
         if value_end <= value_start {
             continue;
         }
-        output.push_str(&input[cursor..value_start]);
+        let buf = output.get_or_insert_with(|| String::with_capacity(input.len()));
+        buf.push_str(&input[cursor..value_start]);
         if quoted {
-            output.push_str("\"[REDACTED]\"");
+            buf.push_str("\"[REDACTED]\"");
         } else {
-            output.push_str("[REDACTED]");
+            buf.push_str("[REDACTED]");
         }
         cursor = value_end;
         index = value_end;
     }
-    output.push_str(&input[cursor..]);
-    output
+    match output {
+        Some(mut buf) => {
+            buf.push_str(&input[cursor..]);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(input),
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::borrow::Cow;
+
     use super::{
-        redact_json_value, redact_peer_identity, redact_sensitive, redact_sensitive_bounded,
-        truncate_utf8_bytes,
+        REDACTED_PEER_PREFIX, redact_json_value, redact_peer_identity, redact_peer_identity_cow,
+        redact_sensitive, redact_sensitive_bounded, truncate_utf8_bytes,
     };
 
     #[test]
@@ -570,5 +669,45 @@ mod tests {
         assert_eq!(redacted_json["enrollment_token"], "[REDACTED]");
         assert_eq!(redacted_json["token_id"], "tid-1");
         assert_eq!(redacted_json["network_key"], "platon-mainnet");
+    }
+
+    #[test]
+    fn skips_ip_parsing_for_version_strings_and_hex_peer_ids() {
+        super::IP_PARSE_ATTEMPTS.with(|c| c.set(0));
+        let version = "PlatON/v1.4.0/linux-amd64";
+        let peer_id = "0".repeat(128);
+        assert_eq!(redact_sensitive(version), version);
+        assert_eq!(redact_peer_identity(&peer_id), peer_id);
+        let attempts = super::IP_PARSE_ATTEMPTS.with(std::cell::Cell::get);
+        assert_eq!(
+            attempts, 0,
+            "version strings and hex IDs must not invoke IpAddr::parse"
+        );
+        assert_eq!(
+            redact_sensitive("peer at 203.0.113.5"),
+            "peer at [REDACTED_IP]"
+        );
+        assert_eq!(redact_sensitive("peer at ::1"), "peer at [REDACTED_IP]");
+        assert_eq!(
+            redact_sensitive("Authorization: Bearer secret-tok"),
+            "Authorization: [REDACTED] [REDACTED]"
+        );
+        assert_eq!(
+            redact_sensitive("https://user:pass@example.com/path"),
+            "https://[REDACTED]@example.com/path"
+        );
+    }
+
+    #[test]
+    fn redact_peer_identity_cow_borrows_hex_ids_without_allocation() {
+        let hex_id = "abcdef0123456789".repeat(8);
+        assert!(matches!(
+            redact_peer_identity_cow(&hex_id),
+            Cow::Borrowed(borrowed) if borrowed == hex_id
+        ));
+        let sensitive = "Bearer super-secret-token";
+        let redacted = redact_peer_identity_cow(sensitive);
+        assert!(matches!(redacted, Cow::Owned(_)));
+        assert!(redacted.starts_with(REDACTED_PEER_PREFIX));
     }
 }

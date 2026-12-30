@@ -7,6 +7,7 @@
 //! `http::public`.
 
 mod block_history;
+mod cache;
 mod geo;
 mod metrics;
 mod peer_history;
@@ -26,6 +27,9 @@ use crate::node_currency;
 use crate::validator;
 
 pub(crate) use block_history::BlockHistoryRange;
+pub(crate) use cache::{
+    NetworksSnapshotKey, PublicMetricsCache, PublicNetworksCache, respond_with_cached_json,
+};
 #[cfg(test)]
 pub(crate) use geo::PUBLIC_GEO_ERROR;
 pub(crate) use geo::{GeoScope, PublicGeoReadings};

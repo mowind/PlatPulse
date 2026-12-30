@@ -30,7 +30,9 @@ use crate::http::{
     AppState, AuthenticatedSession, ClientIp, ROUTE_GROUP_HEADER, RequestId, api_not_found,
 };
 use crate::node_currency;
-use crate::public_projection::{BlockHistoryRange, PublicProjection, Unavailable};
+use crate::public_projection::{
+    BlockHistoryRange, NetworksSnapshotKey, PublicProjection, Unavailable, respond_with_cached_json,
+};
 
 #[utoipa::path(
     get,
@@ -376,6 +378,7 @@ pub(crate) async fn logout_handler(
             "could not revoke the session; try again",
         );
     }
+    state.db().notify_auth_changed();
 
     let cookie = clear_cookie_header(&state.auth().cookie_name, state.auth().cookie_secure);
     (
@@ -810,7 +813,7 @@ pub(crate) const PUBLIC_NODE_METRIC_WINDOW_SECONDS: i64 = 60;
 /// The Node Detail Metric Window (ADR 0012): the fixed presets the Public
 /// metrics route answers. Never an arbitrary range: the enum is what bounds
 /// the cost of an anonymous request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
 pub(crate) enum PublicMetricWindow {
     /// The latest 60 seconds, answered exactly as before the Metric Window.
     #[serde(rename = "live")]
@@ -1129,6 +1132,7 @@ pub(crate) async fn public_node_history(
 pub(crate) async fn public_node_metrics(
     State(state): State<AppState>,
     Path(node_id): Path<String>,
+    headers: HeaderMap,
     params: Result<Query<PublicNodeMetricsQuery>, axum::extract::rejection::QueryRejection>,
     Extension(request_id): Extension<RequestId>,
 ) -> Response {
@@ -1147,11 +1151,25 @@ pub(crate) async fn public_node_metrics(
             "metric window must be one of live, 1h, 6h, 24h, 7d",
         );
     };
-    match public_projection(&state)
-        .metrics(&node_id, window, crate::auth::now_utc())
+    let cursor = state.public_realtime().current_id();
+    let at = crate::auth::now_utc();
+    match state
+        .public_metrics_cache()
+        .get_or_build(
+            &node_id,
+            window,
+            cursor,
+            at.unix_timestamp(),
+            || state.public_realtime().current_id(),
+            || async {
+                public_projection(&state)
+                    .metrics(&node_id, window, at)
+                    .await
+            },
+        )
         .await
     {
-        Ok(Some(history)) => Json(history).into_response(),
+        Ok(Some(rendered)) => respond_with_cached_json(&headers, &rendered),
         Ok(None) => resource_not_found(&request_id),
         Err(Unavailable) => database_unavailable(&request_id),
     }
@@ -1332,13 +1350,28 @@ pub struct PublicNodeDetail {
 )]
 pub(crate) async fn public_networks(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Extension(request_id): Extension<RequestId>,
 ) -> Response {
-    match public_projection(&state)
-        .networks(crate::auth::now_utc())
+    let cursor = state.public_realtime().current_id();
+    let at = crate::auth::now_utc();
+    let key = NetworksSnapshotKey {
+        realtime_cursor: cursor,
+        second_bucket: at.unix_timestamp(),
+        geo_provider: state.geo_config().provider,
+        geo_status: state.geo_status(),
+        validator_freshness_seconds: state.validator_freshness_seconds(),
+    };
+    match state
+        .public_networks_cache()
+        .get_or_build(
+            key,
+            || state.public_realtime().current_id(),
+            || async { public_projection(&state).networks(at).await },
+        )
         .await
     {
-        Ok(networks) => Json(networks).into_response(),
+        Ok(rendered) => respond_with_cached_json(&headers, &rendered),
         Err(Unavailable) => database_unavailable(&request_id),
     }
 }
@@ -3088,6 +3121,7 @@ mod tests {
         let response = public_node_metrics(
             State(state.clone()),
             Path("node-public".to_owned()),
+            HeaderMap::new(),
             Ok(Query(PublicNodeMetricsQuery {
                 window: window.map(str::to_owned),
             })),
@@ -3274,6 +3308,7 @@ mod tests {
         let response = public_node_metrics(
             State(state.clone()),
             Path("node-public".to_owned()),
+            HeaderMap::new(),
             repeated,
             Extension(RequestId(std::sync::Arc::from("metric-window-repeated"))),
         )
@@ -3287,6 +3322,7 @@ mod tests {
         let response = public_node_metrics(
             State(state.clone()),
             Path("node-missing".to_owned()),
+            HeaderMap::new(),
             Ok(Query(PublicNodeMetricsQuery {
                 window: Some("bogus".to_owned()),
             })),
@@ -3297,6 +3333,7 @@ mod tests {
         let response = public_node_metrics(
             State(state),
             Path("node-missing".to_owned()),
+            HeaderMap::new(),
             Ok(Query(PublicNodeMetricsQuery {
                 window: Some("6h".to_owned()),
             })),
@@ -3968,6 +4005,7 @@ mod tests {
                 let response = public_node_metrics(
                     State(state),
                     Path("node-public".to_owned()),
+                    HeaderMap::new(),
                     Ok(Query(PublicNodeMetricsQuery::default())),
                     Extension(RequestId(std::sync::Arc::from("metric-block-expired-test"))),
                 )
@@ -4004,6 +4042,7 @@ mod tests {
             .execute(state.db().pool())
             .await
             .unwrap();
+        state.public_metrics_cache().clear();
         let expired = history().await;
         for metric in ["blockIntervalMs", "transactionCount"] {
             let entry = series(&expired, metric);
@@ -6063,7 +6102,7 @@ mod tests {
             "export" => public_node_history_export(state, path, range(), request_id()).await,
             "metrics" => {
                 let window = Ok(Query(PublicNodeMetricsQuery::default()));
-                public_node_metrics(state, path, window, request_id()).await
+                public_node_metrics(state, path, HeaderMap::new(), window, request_id()).await
             }
             "peer-history" => public_node_peer_history(state, path, request_id()).await,
             other => unreachable!("no Public Node route {other}"),
@@ -6087,6 +6126,7 @@ mod tests {
         let list = || {
             public_networks(
                 State(state.clone()),
+                HeaderMap::new(),
                 Extension(RequestId(std::sync::Arc::from("route-status"))),
             )
         };
@@ -6112,6 +6152,8 @@ mod tests {
             .execute(state.db().pool())
             .await
             .unwrap();
+        state.public_networks_cache().clear();
+        state.public_metrics_cache().clear();
         let unavailable = list().await;
         assert_eq!(unavailable.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(error_request_id(unavailable).await, "route-status");
@@ -6264,5 +6306,211 @@ mod tests {
             StatusCode::SERVICE_UNAVAILABLE,
             "GET /api/public/v1/nodes/{{node_id}} must return 503 when geo query fails"
         );
+    }
+
+    #[tokio::test]
+    async fn public_networks_cache_serves_precompressed_gzip_and_304_and_invalidates_on_publish() {
+        use std::io::Read;
+        use tower::ServiceExt;
+
+        let (_dir, state) = test_state().await;
+        sqlx::query(
+            "UPDATE server_settings SET setting_value = 'public' WHERE setting_key = 'site_access_mode'",
+        )
+        .execute(state.db().pool())
+        .await
+        .unwrap();
+        state.db().notify_auth_changed();
+        seed_public_data(&state).await;
+        let app = crate::http::build_app(state.clone());
+
+        let first = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/public/v1/networks")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(first.status(), StatusCode::OK);
+        let etag = first.headers()[header::ETAG].clone();
+        assert_eq!(first.headers()[header::VARY], "accept-encoding");
+        let raw_bytes = to_bytes(first.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(state.public_networks_cache().rebuilds(), 1);
+
+        let second = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/public/v1/networks")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(second.status(), StatusCode::OK);
+        let second_bytes = to_bytes(second.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(second_bytes, raw_bytes);
+        assert_eq!(state.public_networks_cache().rebuilds(), 1);
+
+        let gzipped = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/public/v1/networks")
+                    .header(header::ACCEPT_ENCODING, "gzip")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(gzipped.status(), StatusCode::OK);
+        assert_eq!(gzipped.headers()[header::CONTENT_ENCODING], "gzip");
+        assert_eq!(gzipped.headers()[header::ETAG], etag);
+        let gz_bytes = to_bytes(gzipped.into_body(), usize::MAX).await.unwrap();
+        let mut decoder = flate2::read::GzDecoder::new(&gz_bytes[..]);
+        let mut decoded = Vec::new();
+        decoder.read_to_end(&mut decoded).unwrap();
+        assert_eq!(&decoded[..], &raw_bytes[..]);
+        assert_eq!(state.public_networks_cache().rebuilds(), 1);
+
+        let not_modified = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/public/v1/networks")
+                    .header(header::IF_NONE_MATCH, etag.clone())
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(not_modified.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(not_modified.headers()[header::ETAG], etag);
+        assert!(
+            not_modified
+                .headers()
+                .contains_key(&crate::http::PUBLIC_REALTIME_CURSOR_HEADER)
+        );
+        let empty = to_bytes(not_modified.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(empty.is_empty());
+        assert_eq!(state.public_networks_cache().rebuilds(), 1);
+
+        state.public_realtime().publish(
+            crate::http::realtime::PublicResource::Network,
+            None::<String>,
+        );
+        let rebuilt = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/public/v1/networks")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rebuilt.status(), StatusCode::OK);
+        assert_eq!(state.public_networks_cache().rebuilds(), 2);
+    }
+
+    #[tokio::test]
+    async fn public_node_metrics_cache_hits_within_second_and_never_caches_404() {
+        use std::io::Read;
+        use tower::ServiceExt;
+
+        let (_dir, state) = test_state().await;
+        sqlx::query(
+            "UPDATE server_settings SET setting_value = 'public' WHERE setting_key = 'site_access_mode'",
+        )
+        .execute(state.db().pool())
+        .await
+        .unwrap();
+        state.db().notify_auth_changed();
+        seed_public_data(&state).await;
+        let app = crate::http::build_app(state.clone());
+
+        let missing = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/public/v1/nodes/no-such-node/metrics?window=live")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        assert_eq!(state.public_metrics_cache().len(), 0);
+        assert_eq!(state.public_metrics_cache().rebuilds(), 0);
+
+        let first = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/public/v1/nodes/node-public/metrics?window=live")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(first.status(), StatusCode::OK);
+        let etag = first.headers()[header::ETAG].clone();
+        let raw_bytes = to_bytes(first.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(state.public_metrics_cache().rebuilds(), 1);
+        assert_eq!(state.public_metrics_cache().len(), 1);
+
+        let gzipped = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/public/v1/nodes/node-public/metrics?window=live")
+                    .header(header::ACCEPT_ENCODING, "gzip")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(gzipped.status(), StatusCode::OK);
+        assert_eq!(gzipped.headers()[header::CONTENT_ENCODING], "gzip");
+        let gz_bytes = to_bytes(gzipped.into_body(), usize::MAX).await.unwrap();
+        let mut decoder = flate2::read::GzDecoder::new(&gz_bytes[..]);
+        let mut decoded = Vec::new();
+        decoder.read_to_end(&mut decoded).unwrap();
+        assert_eq!(&decoded[..], &raw_bytes[..]);
+        assert_eq!(state.public_metrics_cache().rebuilds(), 1);
+
+        let not_modified = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/public/v1/nodes/node-public/metrics?window=live")
+                    .header(header::IF_NONE_MATCH, etag)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(not_modified.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(state.public_metrics_cache().rebuilds(), 1);
+
+        state.public_realtime().publish(
+            crate::http::realtime::PublicResource::Node,
+            Some("node-public"),
+        );
+        let rebuilt = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/public/v1/nodes/node-public/metrics?window=live")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rebuilt.status(), StatusCode::OK);
+        assert_eq!(state.public_metrics_cache().rebuilds(), 2);
     }
 }
