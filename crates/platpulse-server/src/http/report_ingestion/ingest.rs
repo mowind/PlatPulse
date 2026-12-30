@@ -790,11 +790,6 @@ async fn ingest_report<I: ReportInventory>(
         state
             .admin_realtime()
             .publish(AdminResource::Geo, None::<String>);
-        for network_key in &public_network_keys {
-            state
-                .public_realtime()
-                .publish(PublicResource::Network, Some(network_key.clone()));
-        }
     }
     if alert_changes > 0 {
         state
@@ -2435,6 +2430,34 @@ mod tests {
         assert_eq!(
             submit_status(&state, &agent_id, serde_json::to_vec(&max_block).unwrap()).await,
             StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[tokio::test]
+    async fn report_with_peers_publishes_network_invalidation_once() {
+        let (_dir, state, agent_id) = state_with_agent().await;
+        let mut raw: serde_json::Value = serde_json::from_slice(include_bytes!(
+            "../../../../platpulse-core/tests/fixtures/report_v1_minimal.json"
+        ))
+        .unwrap();
+        restamp_fixture(&mut raw, crate::auth::now_utc());
+        let observed = raw["generated_at"].clone();
+        raw["nodes"][0]["chain"]["peers"] = serde_json::json!({
+            "status": "ok",
+            "attempted_at": observed,
+            "latest_observed_at": observed,
+            "state_revision": 1,
+            "value_revision": 1,
+            "latest": { "peers": [] }
+        });
+        let before = state.public_realtime().current_id();
+        let receipt = submit(&state, &agent_id, serde_json::to_vec(&raw).unwrap()).await;
+        assert_eq!(receipt.disposition, ReceiptDisposition::Accepted);
+        let after = state.public_realtime().current_id();
+        assert_eq!(
+            after - before,
+            2,
+            "a single-network report with peers must publish Node and Network once each, not duplicate Network"
         );
     }
 }

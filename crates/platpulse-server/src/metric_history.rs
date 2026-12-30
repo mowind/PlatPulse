@@ -177,7 +177,42 @@ pub struct HistorySchema {
     /// How a write of this scope that protection refused is spelled in the
     /// capacity ledger.
     pub skipped_scope: SkippedScope,
+    /// Pre-rendered SQL statements for this scope's hot ingestion path,
+    /// avoiding repeated template expansion and placeholder numbering.
+    write_sql: &'static WriteSql,
 }
+
+/// Pre-rendered SQL strings for one [`HistorySchema`]'s hot write path.
+#[derive(Debug, PartialEq, Eq)]
+struct WriteSql {
+    ledger_select: &'static str,
+    stored_sample_select: &'static str,
+    sample_upsert: &'static str,
+    delivery_upsert: &'static str,
+    evidence_floor_update: &'static str,
+    bucket_gap_state_select: &'static str,
+    aggregate_upsert: &'static str,
+}
+
+const NODE_WRITE_SQL: WriteSql = WriteSql {
+    ledger_select: "SELECT last_observed_at, released_before FROM node_metric_series_state WHERE node_id = $1 AND metric = $2",
+    stored_sample_select: "SELECT value, observed_at FROM node_metric_samples WHERE node_id = $1 AND metric = $2 AND source_observed_at = $3",
+    sample_upsert: "INSERT INTO node_metric_samples (node_id, metric, source_observed_at, observed_at, received_at, value) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT(node_id, metric, source_observed_at) DO UPDATE SET value = excluded.value",
+    delivery_upsert: "INSERT INTO node_metric_series_state (node_id, metric, first_observed_at, last_observed_at, last_received_at, observation_count, replayed_count, corrected_count, updated_at) VALUES ($1, $2, $3, $4, $5, 1, 0, 0, $6) ON CONFLICT(node_id, metric) DO UPDATE SET first_observed_at = CASE WHEN node_metric_series_state.first_observed_at <= excluded.first_observed_at THEN node_metric_series_state.first_observed_at ELSE excluded.first_observed_at END, last_received_at = CASE WHEN excluded.last_observed_at >= node_metric_series_state.last_observed_at THEN excluded.last_received_at ELSE node_metric_series_state.last_received_at END, last_observed_at = CASE WHEN node_metric_series_state.last_observed_at >= excluded.last_observed_at THEN node_metric_series_state.last_observed_at ELSE excluded.last_observed_at END, observation_count = node_metric_series_state.observation_count + $7, replayed_count = node_metric_series_state.replayed_count + $8, corrected_count = node_metric_series_state.corrected_count + $9, updated_at = excluded.updated_at",
+    evidence_floor_update: "UPDATE node_metric_series_state SET released_before = $1 WHERE node_id = $2 AND metric = $3 AND released_before < $4",
+    bucket_gap_state_select: "SELECT first_observed_at, last_observed_at, max_gap_seconds FROM node_metric_aggregates WHERE node_id = $1 AND metric = $2 AND grain_seconds = $3 AND bucket_start = $4",
+    aggregate_upsert: "INSERT INTO node_metric_aggregates (node_id, metric, grain_seconds, bucket_start, sample_count, min_value, max_value, last_value, first_observed_at, last_observed_at, last_received_at, max_gap_seconds, updated_at) VALUES ($1, $2, $3, $4, 1, $5, $6, $7, $8, $9, $10, $11, $12) ON CONFLICT (node_id, metric, grain_seconds, bucket_start) DO UPDATE SET sample_count = node_metric_aggregates.sample_count + 1, min_value = CASE WHEN node_metric_aggregates.min_value <= excluded.min_value THEN node_metric_aggregates.min_value ELSE excluded.min_value END, max_value = CASE WHEN node_metric_aggregates.max_value >= excluded.max_value THEN node_metric_aggregates.max_value ELSE excluded.max_value END, last_value = CASE WHEN excluded.last_observed_at >= node_metric_aggregates.last_observed_at THEN excluded.last_value ELSE node_metric_aggregates.last_value END, first_observed_at = CASE WHEN node_metric_aggregates.first_observed_at <= excluded.first_observed_at THEN node_metric_aggregates.first_observed_at ELSE excluded.first_observed_at END, last_observed_at = CASE WHEN node_metric_aggregates.last_observed_at >= excluded.last_observed_at THEN node_metric_aggregates.last_observed_at ELSE excluded.last_observed_at END, last_received_at = CASE WHEN excluded.last_observed_at >= node_metric_aggregates.last_observed_at THEN excluded.last_received_at ELSE node_metric_aggregates.last_received_at END, max_gap_seconds = CASE WHEN node_metric_aggregates.max_gap_seconds >= excluded.max_gap_seconds THEN node_metric_aggregates.max_gap_seconds ELSE excluded.max_gap_seconds END, updated_at = excluded.updated_at",
+};
+
+const HOST_WRITE_SQL: WriteSql = WriteSql {
+    ledger_select: "SELECT last_observed_at, released_before FROM host_metric_series_state WHERE agent_id = $1 AND metric = $2 AND dimension = $3",
+    stored_sample_select: "SELECT value, observed_at FROM host_metric_samples WHERE agent_id = $1 AND metric = $2 AND dimension = $3 AND source_observed_at = $4",
+    sample_upsert: "INSERT INTO host_metric_samples (agent_id, metric, dimension, source_observed_at, observed_at, received_at, value) VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT(agent_id, metric, dimension, source_observed_at) DO UPDATE SET value = excluded.value",
+    delivery_upsert: "INSERT INTO host_metric_series_state (agent_id, metric, dimension, first_observed_at, last_observed_at, last_received_at, observation_count, replayed_count, corrected_count, updated_at) VALUES ($1, $2, $3, $4, $5, $6, 1, 0, 0, $7) ON CONFLICT(agent_id, metric, dimension) DO UPDATE SET first_observed_at = CASE WHEN host_metric_series_state.first_observed_at <= excluded.first_observed_at THEN host_metric_series_state.first_observed_at ELSE excluded.first_observed_at END, last_received_at = CASE WHEN excluded.last_observed_at >= host_metric_series_state.last_observed_at THEN excluded.last_received_at ELSE host_metric_series_state.last_received_at END, last_observed_at = CASE WHEN host_metric_series_state.last_observed_at >= excluded.last_observed_at THEN host_metric_series_state.last_observed_at ELSE excluded.last_observed_at END, observation_count = host_metric_series_state.observation_count + $8, replayed_count = host_metric_series_state.replayed_count + $9, corrected_count = host_metric_series_state.corrected_count + $10, updated_at = excluded.updated_at",
+    evidence_floor_update: "UPDATE host_metric_series_state SET released_before = $1 WHERE agent_id = $2 AND metric = $3 AND dimension = $4 AND released_before < $5",
+    bucket_gap_state_select: "SELECT first_observed_at, last_observed_at, max_gap_seconds FROM host_metric_aggregates WHERE agent_id = $1 AND metric = $2 AND dimension = $3 AND grain_seconds = $4 AND bucket_start = $5",
+    aggregate_upsert: "INSERT INTO host_metric_aggregates (agent_id, metric, dimension, grain_seconds, bucket_start, sample_count, min_value, max_value, last_value, first_observed_at, last_observed_at, last_received_at, max_gap_seconds, updated_at) VALUES ($1, $2, $3, $4, $5, 1, $6, $7, $8, $9, $10, $11, $12, $13) ON CONFLICT (agent_id, metric, dimension, grain_seconds, bucket_start) DO UPDATE SET sample_count = host_metric_aggregates.sample_count + 1, min_value = CASE WHEN host_metric_aggregates.min_value <= excluded.min_value THEN host_metric_aggregates.min_value ELSE excluded.min_value END, max_value = CASE WHEN host_metric_aggregates.max_value >= excluded.max_value THEN host_metric_aggregates.max_value ELSE excluded.max_value END, last_value = CASE WHEN excluded.last_observed_at >= host_metric_aggregates.last_observed_at THEN excluded.last_value ELSE host_metric_aggregates.last_value END, first_observed_at = CASE WHEN host_metric_aggregates.first_observed_at <= excluded.first_observed_at THEN host_metric_aggregates.first_observed_at ELSE excluded.first_observed_at END, last_observed_at = CASE WHEN host_metric_aggregates.last_observed_at >= excluded.last_observed_at THEN host_metric_aggregates.last_observed_at ELSE excluded.last_observed_at END, last_received_at = CASE WHEN excluded.last_observed_at >= host_metric_aggregates.last_observed_at THEN excluded.last_received_at ELSE host_metric_aggregates.last_received_at END, max_gap_seconds = CASE WHEN host_metric_aggregates.max_gap_seconds >= excluded.max_gap_seconds THEN host_metric_aggregates.max_gap_seconds ELSE excluded.max_gap_seconds END, updated_at = excluded.updated_at",
+};
 
 /// The Node scope: one set of series per Node, keyed by Node (issues #213 and
 /// #214).
@@ -190,6 +225,7 @@ pub const NODE_HISTORY: HistorySchema = HistorySchema {
     scope_column: "node_id",
     has_dimension: false,
     skipped_scope: SkippedScope::Node,
+    write_sql: &NODE_WRITE_SQL,
 };
 
 /// The Host scope: one set of series per Agent, shared by every Node of that
@@ -203,6 +239,7 @@ pub const HOST_HISTORY: HistorySchema = HistorySchema {
     scope_column: "agent_id",
     has_dimension: true,
     skipped_scope: SkippedScope::Host,
+    write_sql: &HOST_WRITE_SQL,
 };
 
 impl HistorySchema {
@@ -1418,21 +1455,12 @@ pub(crate) async fn record(
     let timeline = delivery.timeline.to_string();
     let received_at = delivery.received_at;
     let value = delivery.value;
-    // The ledger and the raw window's own cutoff decide novelty, not the sample
-    // row alone: retention releases the row once it leaves the window while the
-    // ledger keeps counting.
-    let stored = stored_sample(tx, scope, &identity).await?;
+    // The ledger decides the fast path first: an observation strictly past the
+    // series' high-water mark cannot already exist in the sample table, so we
+    // avoid querying `stored_sample` on the common steady-state path.
+    let (classified, stored) =
+        classify_delivery(tx, scope, &identity, &timeline, value, &window.cutoff).await?;
     let stored_value = stored.as_ref().map(|s| s.value);
-    let classified = classify_delivery(
-        tx,
-        scope,
-        &identity,
-        &timeline,
-        stored_value,
-        value,
-        &window.cutoff,
-    )
-    .await?;
     if let crate::capacity::HistoryGate::Paused { interval_id } = gate {
         if classified == Delivery::Observed {
             crate::capacity::record_skipped_series(
@@ -1567,15 +1595,11 @@ async fn classify_delivery(
     scope: &SeriesScope<'_>,
     identity: &str,
     timeline: &str,
-    stored_value: Option<f64>,
     value: f64,
     cutoff: &str,
-) -> Result<Delivery, sqlx::Error> {
-    let sql = scope.sql(
-        "SELECT last_observed_at, released_before FROM {ledger} WHERE {scope} = ? AND metric = ?{dim_predicate}",
-    );
+) -> Result<(Delivery, Option<StoredSample>), sqlx::Error> {
     let ledger: Option<(String, String)> = scope
-        .bind_series(sqlx::query_as(&sql))
+        .bind_series(sqlx::query_as(scope.schema.write_sql.ledger_select))
         .fetch_optional(&mut **tx)
         .await?;
     let (high_water, released_before) = match ledger {
@@ -1585,18 +1609,22 @@ async fn classify_delivery(
         None => (None, None),
     };
     // Canonical instants compare as text in the same order they were written.
+    // Readings strictly past the series' high-water mark are guaranteed new, so
+    // skip the point lookup on the raw sample table.
     if high_water.is_none_or(|last| identity > last.as_str()) {
-        return Ok(Delivery::Observed);
+        return Ok((Delivery::Observed, None));
     }
-    if let Some(stored) = stored_value {
-        return Ok(if stored == value {
+    let stored = stored_sample(tx, scope, identity).await?;
+    if let Some(existing) = stored.as_ref() {
+        let delivery = if existing.value == value {
             Delivery::Replay
         } else {
             Delivery::Correction
-        });
+        };
+        return Ok((delivery, stored));
     }
     if timeline < cutoff {
-        return Ok(Delivery::Replay);
+        return Ok((Delivery::Replay, None));
     }
     // A stamp the calendar cannot move forward leaves no instant above the
     // floor, so nothing below the high-water mark is new.
@@ -1606,10 +1634,11 @@ async fn classify_delivery(
             crate::observation_time::MAX_HISTORY_CORRECTION_SECONDS,
         )
     });
-    Ok(match identity_floor {
+    let delivery = match identity_floor {
         Some(floor) if identity >= format_rfc3339(floor).as_str() => Delivery::Observed,
         _ => Delivery::Replay,
-    })
+    };
+    Ok((delivery, None))
 }
 
 /// Parse a caller-supplied range bound, but only in the canonical shape the
@@ -1667,11 +1696,8 @@ async fn record_delivery(
     let is_new = delivery == Delivery::Observed;
     let is_correction = delivery == Delivery::Correction;
     let is_replay = delivery == Delivery::Replay;
-    let sql = scope.sql(
-        "INSERT INTO {ledger} ({scope}, metric{dim_column}, first_observed_at, last_observed_at, last_received_at, observation_count, replayed_count, corrected_count, updated_at) VALUES (?, ?{dim_bind}, ?, ?, ?, 1, 0, 0, ?) ON CONFLICT({scope}, metric{dim_column}) DO UPDATE SET first_observed_at = CASE WHEN {ledger}.first_observed_at <= excluded.first_observed_at THEN {ledger}.first_observed_at ELSE excluded.first_observed_at END, last_received_at = CASE WHEN excluded.last_observed_at >= {ledger}.last_observed_at THEN excluded.last_received_at ELSE {ledger}.last_received_at END, last_observed_at = CASE WHEN {ledger}.last_observed_at >= excluded.last_observed_at THEN {ledger}.last_observed_at ELSE excluded.last_observed_at END, observation_count = {ledger}.observation_count + ?, replayed_count = {ledger}.replayed_count + ?, corrected_count = {ledger}.corrected_count + ?, updated_at = excluded.updated_at",
-    );
     scope
-        .bind_series(sqlx::query(&sql))
+        .bind_series(sqlx::query(scope.schema.write_sql.delivery_upsert))
         .bind(observed_at)
         .bind(observed_at)
         .bind(received_at)
@@ -1697,11 +1723,8 @@ async fn stored_sample(
     scope: &SeriesScope<'_>,
     source_observed_at: &str,
 ) -> Result<Option<StoredSample>, sqlx::Error> {
-    let sql = scope.sql(
-        "SELECT value, observed_at FROM {raw} WHERE {scope} = ? AND metric = ?{dim_predicate} AND source_observed_at = ?",
-    );
     let row: Option<(f64, String)> = scope
-        .bind_series(sqlx::query_as(&sql))
+        .bind_series(sqlx::query_as(scope.schema.write_sql.stored_sample_select))
         .bind(source_observed_at)
         .fetch_optional(&mut **tx)
         .await?;
@@ -1730,11 +1753,8 @@ async fn store_sample(
     received_at: &str,
     value: f64,
 ) -> Result<(), sqlx::Error> {
-    let sql = scope.sql(
-        "INSERT INTO {raw} ({scope}, metric{dim_column}, source_observed_at, observed_at, received_at, value) VALUES (?, ?{dim_bind}, ?, ?, ?, ?) ON CONFLICT({scope}, metric{dim_column}, source_observed_at) DO UPDATE SET value = excluded.value",
-    );
     scope
-        .bind_series(sqlx::query(&sql))
+        .bind_series(sqlx::query(scope.schema.write_sql.sample_upsert))
         .bind(source_observed_at)
         .bind(observed_at)
         .bind(received_at)
@@ -1767,30 +1787,13 @@ async fn stamp_evidence_floor(
     scope: &SeriesScope<'_>,
     floor: &str,
 ) -> Result<(), sqlx::Error> {
-    let sql = scope.sql(
-        "UPDATE {ledger} SET released_before = ? WHERE {scope} = ? AND metric = ?{dim_predicate} AND released_before < ?",
-    );
     scope
-        .bind_series(sqlx::query(&sql).bind(floor))
+        .bind_series(sqlx::query(scope.schema.write_sql.evidence_floor_update).bind(floor))
         .bind(floor)
         .execute(&mut **tx)
         .await?;
     Ok(())
 }
-
-/// The bucket upsert: one row per (series, tier, bucket), advanced by exactly
-/// one counted observation.
-///
-/// Held as a constant so the ingestion path and the tests beside it run the
-/// same statement. The extremes are folded with `CASE` comparisons over the
-/// canonical instants and values, the newest reading follows the newest
-/// *observation* rather than the newest delivery, and the row's update instant
-/// moves on every accepted observation so a bucket that changed only in count
-/// is still visibly current.
-const AGGREGATE_UPSERT_SQL: &str = "INSERT INTO {agg} ({scope}, metric{dim_column}, grain_seconds, bucket_start, sample_count, min_value, max_value, last_value, first_observed_at, last_observed_at, last_received_at, max_gap_seconds, updated_at) VALUES (?, ?{dim_bind}, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT ({scope}, metric{dim_column}, grain_seconds, bucket_start) DO UPDATE SET sample_count = {agg}.sample_count + 1, min_value = CASE WHEN {agg}.min_value <= excluded.min_value THEN {agg}.min_value ELSE excluded.min_value END, max_value = CASE WHEN {agg}.max_value >= excluded.max_value THEN {agg}.max_value ELSE excluded.max_value END, last_value = CASE WHEN excluded.last_observed_at >= {agg}.last_observed_at THEN excluded.last_value ELSE {agg}.last_value END, first_observed_at = CASE WHEN {agg}.first_observed_at <= excluded.first_observed_at THEN {agg}.first_observed_at ELSE excluded.first_observed_at END, last_observed_at = CASE WHEN {agg}.last_observed_at >= excluded.last_observed_at THEN {agg}.last_observed_at ELSE excluded.last_observed_at END, last_received_at = CASE WHEN excluded.last_observed_at >= {agg}.last_observed_at THEN excluded.last_received_at ELSE {agg}.last_received_at END, max_gap_seconds = CASE WHEN {agg}.max_gap_seconds >= excluded.max_gap_seconds THEN {agg}.max_gap_seconds ELSE excluded.max_gap_seconds END, updated_at = excluded.updated_at";
-
-/// What a bucket already knows about its own continuity.
-const BUCKET_GAP_STATE_SQL: &str = "SELECT first_observed_at, last_observed_at, max_gap_seconds FROM {agg} WHERE {scope} = ? AND metric = ?{dim_predicate} AND grain_seconds = ? AND bucket_start = ?";
 
 /// The gap a newly arriving observation is known to leave inside its bucket.
 ///
@@ -1849,8 +1852,8 @@ async fn record_aggregates(
     received_at: &str,
     value: f64,
 ) -> Result<(), sqlx::Error> {
-    let gap_state_sql = scope.sql(BUCKET_GAP_STATE_SQL);
-    let upsert_sql = scope.sql(AGGREGATE_UPSERT_SQL);
+    let gap_state_sql = scope.schema.write_sql.bucket_gap_state_select;
+    let upsert_sql = scope.schema.write_sql.aggregate_upsert;
     for grain_seconds in AGGREGATE_GRAINS {
         let Some(bucket_start) = aligned_bucket_start(observed_at, grain_seconds) else {
             continue;
@@ -1860,7 +1863,7 @@ async fn record_aggregates(
         // counted, so that figure is maintained here rather than guessed at read
         // time from two instants and a count.
         let stored = scope
-            .bind_series(sqlx::query_as::<_, (String, String, i64)>(&gap_state_sql))
+            .bind_series(sqlx::query_as::<_, (String, String, i64)>(gap_state_sql))
             .bind(grain_seconds)
             .bind(&bucket_start)
             .fetch_optional(&mut **tx)
@@ -1869,7 +1872,7 @@ async fn record_aggregates(
             recorded.max(candidate_gap_seconds(&first, &last, observed_at))
         });
         scope
-            .bind_series(sqlx::query(&upsert_sql))
+            .bind_series(sqlx::query(upsert_sql))
             .bind(grain_seconds)
             .bind(&bucket_start)
             .bind(value)

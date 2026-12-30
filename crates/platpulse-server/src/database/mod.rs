@@ -492,6 +492,16 @@ enum Backend {
     Postgres(postgres::PostgresBackend),
 }
 
+/// Cached result of checking whether Guest access (anonymous Home) is open.
+/// Only an authoritative `Public` verdict is cached; `Private` and database
+/// errors never stay cached so outages retry and revocations take effect.
+#[derive(Debug, Clone, Copy)]
+struct CachedGuestAuth {
+    checked_at: tokio::time::Instant,
+    epoch: u64,
+    open: bool,
+}
+
 /// An initialized Server database whose writes are serialized by one pool
 /// connection.
 pub struct ServerDatabase {
@@ -506,6 +516,14 @@ pub struct ServerDatabase {
     /// durable conversion/cutover markers (issue #192). It is fixed for the
     /// process lifetime because resuming the cutover requires a stopped Server.
     inventory_cutover: crate::cutover::InventoryCutover,
+    /// Monotonic in-process signal fired after any auth/session/access-mode
+    /// mutation commits, waking bound SSE streams immediately without polling.
+    auth_epoch: tokio::sync::watch::Sender<u64>,
+    /// Coalesced Guest access verdict shared across concurrent SSE streams so
+    /// a burst of invalidations triggers at most one DB query per TTL window.
+    guest_auth_cache: tokio::sync::Mutex<Option<CachedGuestAuth>>,
+    #[cfg(test)]
+    guest_auth_db_checks: std::sync::atomic::AtomicU64,
 }
 
 impl ServerDatabase {
@@ -585,13 +603,20 @@ impl ServerDatabase {
             }
         };
         match Self::prepare(&pool, &backend, &config, create_if_missing, startup_writes).await {
-            Ok(inventory_cutover) => Ok(Self {
-                pool,
-                backend,
-                path,
-                postgres,
-                inventory_cutover,
-            }),
+            Ok(inventory_cutover) => {
+                let (auth_epoch, _) = tokio::sync::watch::channel(0_u64);
+                Ok(Self {
+                    pool,
+                    backend,
+                    path,
+                    postgres,
+                    inventory_cutover,
+                    auth_epoch,
+                    guest_auth_cache: tokio::sync::Mutex::new(None),
+                    #[cfg(test)]
+                    guest_auth_db_checks: std::sync::atomic::AtomicU64::new(0),
+                })
+            }
             Err(error) => {
                 pool.close().await;
                 if let Backend::Postgres(backend) = &backend {
@@ -798,6 +823,71 @@ impl ServerDatabase {
             Backend::Sqlite(_) => sqlite::storage_pages(&self.pool).await,
             Backend::Postgres(_) => StoragePages::default(),
         }
+    }
+
+    /// Advance the in-process auth epoch after a committed session, user,
+    /// or Site Access Mode mutation so bound SSE streams re-verify immediately.
+    pub(crate) fn notify_auth_changed(&self) {
+        self.auth_epoch.send_modify(|epoch| {
+            *epoch = epoch.wrapping_add(1);
+        });
+    }
+
+    /// Subscribe to in-process auth/access-mode changes.
+    pub(crate) fn subscribe_auth_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.auth_epoch.subscribe()
+    }
+
+    /// Check whether anonymous Home (Guest access) is currently open,
+    /// coalescing concurrent SSE re-checks within `ttl` for the same auth
+    /// epoch. Only `Ok(true)` (`Public`) is cached; errors and `Private`
+    /// always bypass the cache on the next check.
+    pub(crate) async fn check_guest_open_coalesced(
+        &self,
+        ttl: Duration,
+    ) -> Result<bool, sqlx::Error> {
+        let current_epoch = *self.auth_epoch.borrow();
+        let mut cache = self.guest_auth_cache.lock().await;
+        if let Some(entry) = *cache
+            && entry.open
+            && entry.epoch == current_epoch
+            && entry.checked_at.elapsed() < ttl
+        {
+            return Ok(true);
+        }
+        #[cfg(test)]
+        self.guest_auth_db_checks
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        match crate::auth::site_access_mode(self).await {
+            Ok(crate::auth::SiteAccessMode::Public) => {
+                // Capture epoch after the query in case a mutation raced in.
+                let after_epoch = *self.auth_epoch.borrow();
+                if after_epoch == current_epoch {
+                    *cache = Some(CachedGuestAuth {
+                        checked_at: tokio::time::Instant::now(),
+                        epoch: after_epoch,
+                        open: true,
+                    });
+                } else {
+                    *cache = None;
+                }
+                Ok(true)
+            }
+            Ok(crate::auth::SiteAccessMode::Private) => {
+                *cache = None;
+                Ok(false)
+            }
+            Err(error) => {
+                *cache = None;
+                Err(error)
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn guest_auth_db_checks(&self) -> u64 {
+        self.guest_auth_db_checks
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Flush committed writes into the main SQLite file before shutdown. The

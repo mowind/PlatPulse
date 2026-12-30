@@ -481,6 +481,7 @@ pub(crate) async fn set_person_role(
                 return storage_failure(&state, &request_id.0, &error);
             }
             drop(owner_fence);
+            state.db().notify_auth_changed();
             state
                 .admin_realtime()
                 .publish(AdminResource::Access, None::<String>);
@@ -616,6 +617,7 @@ pub(crate) async fn set_person_status(
                 return storage_failure(&state, &request_id.0, &error);
             }
             drop(owner_fence);
+            state.db().notify_auth_changed();
             state
                 .admin_realtime()
                 .publish(AdminResource::Access, None::<String>);
@@ -735,6 +737,7 @@ pub(crate) async fn reset_person_password(
             if let Err(error) = tx.commit().await {
                 return storage_failure(&state, &request_id.0, &error);
             }
+            state.db().notify_auth_changed();
             state
                 .admin_realtime()
                 .publish(AdminResource::Access, None::<String>);
@@ -906,6 +909,7 @@ pub(crate) async fn revoke_session(
             if let Err(error) = tx.commit().await {
                 return storage_failure(&state, &request_id.0, &error);
             }
+            state.db().notify_auth_changed();
             state
                 .admin_realtime()
                 .publish(AdminResource::Access, None::<String>);
@@ -994,6 +998,9 @@ pub(crate) async fn revoke_other_sessions(
         Ok(count) => {
             if let Err(error) = tx.commit().await {
                 return storage_failure(&state, &request_id.0, &error);
+            }
+            if count > 0 {
+                state.db().notify_auth_changed();
             }
             state
                 .admin_realtime()
@@ -1220,6 +1227,7 @@ pub(crate) async fn set_access_settings(
     if let Err(error) = tx.commit().await {
         return storage_failure(&state, &request_id.0, &error);
     }
+    state.db().notify_auth_changed();
     state
         .admin_realtime()
         .publish(AdminResource::Access, None::<String>);

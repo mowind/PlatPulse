@@ -328,11 +328,12 @@ async fn bound_session(
 
 /// Re-check whether anonymous Home remains enabled for a Guest stream. A
 /// database read failure holds the stream open rather than mistaking an outage
-/// for Private mode.
+/// for Private mode. Concurrent checks within `AUTH_CHECK_INTERVAL` share one
+/// database query via [`crate::database::ServerDatabase::check_guest_open_coalesced`].
 async fn bound_guest(db: &crate::database::ServerDatabase) -> StreamAuth {
-    match crate::auth::site_access_mode(db).await {
-        Ok(crate::auth::SiteAccessMode::Public) => StreamAuth::Open,
-        Ok(crate::auth::SiteAccessMode::Private) => StreamAuth::Close,
+    match db.check_guest_open_coalesced(AUTH_CHECK_INTERVAL).await {
+        Ok(true) => StreamAuth::Open,
+        Ok(false) => StreamAuth::Close,
         Err(error) => {
             tracing::warn!(
                 error = %error,
@@ -697,13 +698,19 @@ impl<R: RealtimeResource> RealtimeHub<R> {
         let mut cursor = hub.initial_cursor(last_event_id);
         tokio::spawn(async move {
             let _connection = guard;
+            let mut auth_rx = db.subscribe_auth_changes();
             let mut check = tokio::time::interval_at(
                 tokio::time::Instant::now() + AUTH_CHECK_INTERVAL,
                 AUTH_CHECK_INTERVAL,
             );
             check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut hold_backoff: Option<Duration> = None;
-            let mut auth_verified = false;
+            // The HTTP guard verified auth when accepting this stream; record
+            // the instant and auth epoch so an immediate burst of invalidation
+            // events does not re-query the database before TTL expiry or an
+            // in-process auth mutation.
+            let mut last_verified: Option<(tokio::time::Instant, u64)> =
+                Some((tokio::time::Instant::now(), *auth_rx.borrow()));
             loop {
                 if sender.is_closed() {
                     break;
@@ -740,10 +747,11 @@ impl<R: RealtimeResource> RealtimeHub<R> {
                             _ = tokio::time::sleep(wait) => {}
                         }
                     }
+                    let check_epoch = *auth_rx.borrow_and_update();
                     match check_auth_or_exit(&hub, &sender, &mut cursor, &db, &source).await {
                         AuthStep::Open => {
                             hold_backoff = None;
-                            auth_verified = true;
+                            last_verified = Some((tokio::time::Instant::now(), check_epoch));
                             check.reset();
                         }
                         AuthStep::Hold => {
@@ -767,17 +775,32 @@ impl<R: RealtimeResource> RealtimeHub<R> {
                 }
 
                 if hub.has_pending_after(cursor) {
-                    if !auth_verified {
+                    // Always enforce absolute session expiry locally with zero DB cost.
+                    if source
+                        .expiry()
+                        .is_some_and(|expires_at| crate::auth::now_utc() > expires_at)
+                    {
+                        let _ = sender.send(RealtimeHub::<R>::reset_event()).await;
+                        break;
+                    }
+                    let current_epoch = *auth_rx.borrow_and_update();
+                    let verification_fresh = last_verified.is_some_and(|(verified_at, epoch)| {
+                        epoch == current_epoch && verified_at.elapsed() < AUTH_CHECK_INTERVAL
+                    });
+                    if !verification_fresh {
                         match check_auth_or_exit(&hub, &sender, &mut cursor, &db, &source).await {
-                            AuthStep::Open => check.reset(),
+                            AuthStep::Open => {
+                                last_verified = Some((tokio::time::Instant::now(), current_epoch));
+                                check.reset();
+                            }
                             AuthStep::Hold => {
+                                last_verified = None;
                                 hold_backoff = Some(HOLD_BACKOFF_INITIAL);
                                 continue;
                             }
                             AuthStep::Exit => break,
                         }
                     }
-                    auth_verified = false;
                     if hub.is_closed() {
                         send_shutdown_event(&hub, &sender, &mut cursor).await;
                         break;
@@ -796,7 +819,6 @@ impl<R: RealtimeResource> RealtimeHub<R> {
                     continue;
                 }
 
-                auth_verified = false;
                 tokio::select! {
                     biased;
                     _ = sender.closed() => break,
@@ -804,11 +826,31 @@ impl<R: RealtimeResource> RealtimeHub<R> {
                         send_shutdown_event(&hub, &sender, &mut cursor).await;
                         break;
                     }
+                    Ok(()) = auth_rx.changed() => {
+                        let current_epoch = *auth_rx.borrow_and_update();
+                        match check_auth_or_exit(&hub, &sender, &mut cursor, &db, &source).await {
+                            AuthStep::Open => {
+                                last_verified = Some((tokio::time::Instant::now(), current_epoch));
+                                check.reset();
+                            }
+                            AuthStep::Hold => {
+                                last_verified = None;
+                                hold_backoff = Some(HOLD_BACKOFF_INITIAL);
+                            }
+                            AuthStep::Exit => break,
+                        }
+                    }
                     _ = &mut notified => {}
                     _ = check.tick() => {
+                        let current_epoch = *auth_rx.borrow_and_update();
                         match check_auth_or_exit(&hub, &sender, &mut cursor, &db, &source).await {
-                            AuthStep::Open => {}
-                            AuthStep::Hold => hold_backoff = Some(HOLD_BACKOFF_INITIAL),
+                            AuthStep::Open => {
+                                last_verified = Some((tokio::time::Instant::now(), current_epoch));
+                            }
+                            AuthStep::Hold => {
+                                last_verified = None;
+                                hold_backoff = Some(HOLD_BACKOFF_INITIAL);
+                            }
                             AuthStep::Exit => break,
                         }
                     }
@@ -1636,5 +1678,95 @@ mod tests {
         drop(reopened);
         drop(admin_stream);
         wait_for_connections(&admin_hub, 0).await;
+    }
+
+    #[tokio::test]
+    async fn session_revoke_wakes_bound_stream_immediately_without_waiting_for_poll_tick() {
+        let (_dir, db, config) = stream_db().await;
+        let (session, _) = crate::auth::login(
+            &db,
+            &config,
+            "admin",
+            "correct horse battery",
+            None,
+            "Unknown",
+        )
+        .await
+        .unwrap();
+        let hub = RealtimeHub::<AdminResource>::new(8);
+        let mut stream = Box::pin(
+            hub.stream_with_session(
+                None,
+                Arc::clone(&db),
+                session.session_id.clone(),
+                session.role.clone(),
+                session.expires_at,
+            )
+            .unwrap(),
+        );
+        wait_for_connections(&hub, 1).await;
+        let started = tokio::time::Instant::now();
+        crate::auth::revoke_session(&db, &session.session_id)
+            .await
+            .unwrap();
+        let item = tokio::time::timeout(Duration::from_millis(250), stream.next())
+            .await
+            .expect("auth watch must close stream well before the 1s fallback poll tick")
+            .expect("stream must emit reset event");
+        assert!(item.is_ok());
+        assert!(
+            started.elapsed() < Duration::from_millis(250),
+            "revoke wakeup took {:?}, expected event-driven wakeup",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn guest_streams_coalesce_auth_checks_across_concurrent_burst() {
+        let (_dir, db, _config) = stream_db().await;
+        sqlx::query(
+            "UPDATE server_settings SET setting_value = 'public' WHERE setting_key = 'site_access_mode'",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+        let hub = RealtimeHub::<PublicResource>::new(32);
+        let mut streams = Vec::new();
+        for _ in 0..16 {
+            streams.push(Box::pin(
+                hub.stream_with_guest(None, Arc::clone(&db)).unwrap(),
+            ));
+        }
+        wait_for_connections(&hub, 16).await;
+        // Rapid burst of 5 invalidation events while streams are freshly verified.
+        for round in 0..5 {
+            hub.publish(PublicResource::Node, Some(format!("node-{round}")));
+            for stream in &mut streams {
+                let item = tokio::time::timeout(Duration::from_millis(250), stream.next())
+                    .await
+                    .expect("invalidation must arrive promptly")
+                    .expect("stream must remain open");
+                assert!(item.is_ok());
+            }
+        }
+        assert_eq!(
+            db.guest_auth_db_checks(),
+            0,
+            "freshly accepted guest streams must not query DB for a burst of invalidations within TTL"
+        );
+        // Even after a raw epoch bump, 16 concurrent guest streams share ONE DB check.
+        db.notify_auth_changed();
+        for stream in &mut streams {
+            // Drain happens only if closed; wait briefly for all streams to process auth_rx.
+            let _ = stream;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            db.guest_auth_db_checks() <= 2,
+            "coalesced guest check must avoid 16 per-stream queries, got {}",
+            db.guest_auth_db_checks()
+        );
+        drop(streams);
+        wait_for_connections(&hub, 0).await;
     }
 }

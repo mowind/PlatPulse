@@ -1126,6 +1126,7 @@ pub fn build_app_with_native_tls(state: AppState, native_tls: bool) -> Router {
             state.clone(),
             request_metrics_middleware,
         ))
+        .layer(tower_http::compression::CompressionLayer::new())
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             realtime_cursor_middleware,
@@ -2733,6 +2734,63 @@ mod tests {
         );
         let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         assert_eq!(&body[..], b"// app");
+    }
+
+    #[tokio::test]
+    async fn compression_layer_compresses_json_and_leaves_sse_uncompressed() {
+        let large_js = "// ".to_owned() + &"a".repeat(2048);
+        let (_, _web_dir, state) = test_state_with_files(&[
+            ("index.html", INDEX_HTML.as_bytes()),
+            ("assets/large-abc123.js", large_js.as_bytes()),
+        ])
+        .await;
+        sqlx::query(
+            "UPDATE server_settings SET setting_value = 'public' WHERE setting_key = 'site_access_mode'",
+        )
+        .execute(state.db().pool())
+        .await
+        .unwrap();
+
+        let app = build_app(state);
+        // Large static JS is gzip-compressed when requested.
+        let request = Request::builder()
+            .uri("/assets/large-abc123.js")
+            .header(header::ACCEPT_ENCODING, "gzip")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CONTENT_ENCODING)
+                .and_then(|v| v.to_str().ok()),
+            Some("gzip")
+        );
+        let compressed = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert!(
+            compressed.len() < large_js.len(),
+            "gzip payload ({}) must be smaller than raw ({})",
+            compressed.len(),
+            large_js.len()
+        );
+
+        // SSE event stream must never be compressed or buffered.
+        let sse_request = Request::builder()
+            .uri("/api/public/v1/events")
+            .header(header::ACCEPT, "text/event-stream")
+            .header(header::ACCEPT_ENCODING, "gzip, br")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let sse_response = app.oneshot(sse_request).await.unwrap();
+        assert_eq!(sse_response.status(), StatusCode::OK);
+        assert!(
+            sse_response
+                .headers()
+                .get(header::CONTENT_ENCODING)
+                .is_none(),
+            "SSE responses must not set content-encoding"
+        );
     }
 
     #[tokio::test]

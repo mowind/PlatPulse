@@ -299,6 +299,17 @@ fn public_metric_coverage(
     }
 }
 
+const LIVE_METRICS_SQL: &str = "\
+SELECT metric, observed_at AS sampled_at, value FROM node_metric_samples WHERE node_id=$1 AND received_at>=$2 AND observed_at<=$3 AND metric IN ('process_cpu_percent', 'process_memory_percent', 'data_directory_percent', 'peer_inbound_count', 'peer_outbound_count') \
+UNION ALL SELECT metric, observed_at AS sampled_at, value FROM host_metric_samples WHERE agent_id=$4 AND received_at>=$2 AND observed_at<=$3 AND metric IN ('network_rx_bytes_per_sec', 'network_tx_bytes_per_sec') AND dimension='' \
+UNION ALL SELECT metric, sampled_at, value FROM (SELECT metric, observed_at AS sampled_at, value FROM node_metric_samples WHERE node_id=$1 AND metric='process_cpu_percent' AND observed_at<=$3 AND received_at=(SELECT received_at FROM node_metric_samples WHERE node_id=$1 AND metric='process_cpu_percent' AND received_at<$2 AND observed_at<=$3 ORDER BY received_at DESC LIMIT 1) ORDER BY observed_at DESC LIMIT 1) AS prior_node_cpu \
+UNION ALL SELECT metric, sampled_at, value FROM (SELECT metric, observed_at AS sampled_at, value FROM node_metric_samples WHERE node_id=$1 AND metric='process_memory_percent' AND observed_at<=$3 AND received_at=(SELECT received_at FROM node_metric_samples WHERE node_id=$1 AND metric='process_memory_percent' AND received_at<$2 AND observed_at<=$3 ORDER BY received_at DESC LIMIT 1) ORDER BY observed_at DESC LIMIT 1) AS prior_node_mem \
+UNION ALL SELECT metric, sampled_at, value FROM (SELECT metric, observed_at AS sampled_at, value FROM node_metric_samples WHERE node_id=$1 AND metric='data_directory_percent' AND observed_at<=$3 AND received_at=(SELECT received_at FROM node_metric_samples WHERE node_id=$1 AND metric='data_directory_percent' AND received_at<$2 AND observed_at<=$3 ORDER BY received_at DESC LIMIT 1) ORDER BY observed_at DESC LIMIT 1) AS prior_node_disk \
+UNION ALL SELECT metric, sampled_at, value FROM (SELECT metric, observed_at AS sampled_at, value FROM node_metric_samples WHERE node_id=$1 AND metric='peer_inbound_count' AND observed_at<=$3 AND received_at=(SELECT received_at FROM node_metric_samples WHERE node_id=$1 AND metric='peer_inbound_count' AND received_at<$2 AND observed_at<=$3 ORDER BY received_at DESC LIMIT 1) ORDER BY observed_at DESC LIMIT 1) AS prior_node_in \
+UNION ALL SELECT metric, sampled_at, value FROM (SELECT metric, observed_at AS sampled_at, value FROM node_metric_samples WHERE node_id=$1 AND metric='peer_outbound_count' AND observed_at<=$3 AND received_at=(SELECT received_at FROM node_metric_samples WHERE node_id=$1 AND metric='peer_outbound_count' AND received_at<$2 AND observed_at<=$3 ORDER BY received_at DESC LIMIT 1) ORDER BY observed_at DESC LIMIT 1) AS prior_node_out \
+UNION ALL SELECT metric, sampled_at, value FROM (SELECT metric, observed_at AS sampled_at, value FROM host_metric_samples WHERE agent_id=$4 AND metric='network_rx_bytes_per_sec' AND dimension='' AND observed_at<=$3 AND received_at=(SELECT received_at FROM host_metric_samples WHERE agent_id=$4 AND metric='network_rx_bytes_per_sec' AND dimension='' AND received_at<$2 AND observed_at<=$3 ORDER BY received_at DESC LIMIT 1) ORDER BY observed_at DESC LIMIT 1) AS prior_host_rx \
+UNION ALL SELECT metric, sampled_at, value FROM (SELECT metric, observed_at AS sampled_at, value FROM host_metric_samples WHERE agent_id=$4 AND metric='network_tx_bytes_per_sec' AND dimension='' AND observed_at<=$3 AND received_at=(SELECT received_at FROM host_metric_samples WHERE agent_id=$4 AND metric='network_tx_bytes_per_sec' AND dimension='' AND received_at<$2 AND observed_at<=$3 ORDER BY received_at DESC LIMIT 1) ORDER BY observed_at DESC LIMIT 1) AS prior_host_tx";
+
 /// Answer the Live window: the latest 60 seconds of raw samples ending at
 /// `at`, each series led by its last-good point before the window.
 pub(super) async fn live_metrics(
@@ -311,21 +322,18 @@ pub(super) async fn live_metrics(
     let from = to - time::Duration::seconds(PUBLIC_NODE_METRIC_WINDOW_SECONDS);
     let from = format_rfc3339(from);
     let to = format_rfc3339(to);
-    let metric_rows = sqlx::query_as::<_, MetricHistoryRow>(
-        "SELECT metric, observed_at AS sampled_at, value FROM node_metric_samples AS current WHERE node_id=$1 AND observed_at<=$2 AND (received_at>=$3 OR received_at=(SELECT MAX(received_at) FROM node_metric_samples AS previous WHERE previous.node_id=current.node_id AND previous.metric=current.metric AND previous.observed_at<=$4 AND previous.received_at<$5)) UNION ALL SELECT metric, observed_at AS sampled_at, value FROM host_metric_samples AS current WHERE agent_id=$6 AND observed_at<=$7 AND metric IN ('network_rx_bytes_per_sec', 'network_tx_bytes_per_sec') AND (received_at>=$8 OR received_at=(SELECT MAX(received_at) FROM host_metric_samples AS previous WHERE previous.agent_id=current.agent_id AND previous.metric=current.metric AND previous.observed_at<=$9 AND previous.received_at<$10)) ORDER BY sampled_at, metric",
-    )
-    .bind(node_id)
-    .bind(&to)
-    .bind(&from)
-    .bind(&to)
-    .bind(&from)
-    .bind(agent_id)
-    .bind(&to)
-    .bind(&from)
-    .bind(&to)
-    .bind(&from)
-    .fetch_all(db.pool())
-    .await?;
+    let mut metric_rows = sqlx::query_as::<_, MetricHistoryRow>(LIVE_METRICS_SQL)
+        .bind(node_id)
+        .bind(&from)
+        .bind(&to)
+        .bind(agent_id)
+        .fetch_all(db.pool())
+        .await?;
+    metric_rows.sort_by(|left, right| {
+        left.sampled_at
+            .cmp(&right.sampled_at)
+            .then_with(|| left.metric.cmp(&right.metric))
+    });
     let mut block_rows = sqlx::query_as::<_, BlockMetricHistoryRow>(
         "SELECT current.observed_at AS sampled_at, CASE WHEN previous.block_timestamp_ms IS NOT NULL AND current.block_timestamp_ms > previous.block_timestamp_ms THEN current.block_timestamp_ms - previous.block_timestamp_ms ELSE NULL END AS block_interval_ms, current.transaction_count FROM block_summaries AS current LEFT JOIN block_summaries AS previous ON previous.node_id=current.node_id AND previous.block_number=current.block_number-1 WHERE current.node_id=$1 AND current.observed_at<=$2 ORDER BY current.block_number DESC LIMIT 200",
     )
@@ -963,5 +971,159 @@ mod tests {
         // observation but the five seconds the window still had to run.
         assert_eq!(coverage.covered_seconds, 20);
         assert_eq!(coverage.unobserved_tail_seconds, 5);
+    }
+
+    #[tokio::test]
+    async fn live_metrics_returns_in_window_and_single_prior_last_good_without_duplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::test_support::test_database_in(dir.path()).await;
+        let now = time::OffsetDateTime::from_unix_timestamp(1_767_225_600).unwrap();
+        let t = |offset_secs: i64| format_rfc3339(now + time::Duration::seconds(offset_secs));
+        let node_id = "node-live-test";
+        let agent_id = "agent-live-test";
+
+        sqlx::query("INSERT INTO agents (agent_id, agent_epoch, last_received_at, created_at, updated_at) VALUES ($1, 1, $2, $2, $2)")
+            .bind(agent_id)
+            .bind(t(0))
+            .execute(db.pool())
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO networks (network_key, display_name, genesis_hash, chain_id, p2p_network_id, address_hrp, created_at, updated_at) VALUES ('mainnet', 'Mainnet', '0xgenesis', 1, 1, 'lat', $1, $1)")
+            .bind(t(0))
+            .execute(db.pool())
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO nodes (node_id, agent_id, network_key, display_name, rpc_endpoint, lifecycle, visibility, inventory_revision, first_seen_at, updated_at) VALUES ($1, $2, 'mainnet', 'Node', 'ws://127.0.0.1:1', 'active', 'public', 1, $3, $3)")
+            .bind(node_id)
+            .bind(agent_id)
+            .bind(t(0))
+            .execute(db.pool())
+            .await
+            .unwrap();
+
+        // Seed history before the 60s window for CPU (has both prior and in-window)
+        // and disk (ONLY prior samples, no in-window samples), plus host rx/tx.
+        for offset in [-300_i64, -200, -120, -90] {
+            sqlx::query("INSERT INTO node_metric_samples (node_id, metric, source_observed_at, observed_at, received_at, value) VALUES ($1, 'process_cpu_percent', $2, $2, $2, $3)")
+                .bind(node_id)
+                .bind(t(offset))
+                .bind(10.0 + (offset + 300) as f64)
+                .execute(db.pool())
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO node_metric_samples (node_id, metric, source_observed_at, observed_at, received_at, value) VALUES ($1, 'data_directory_percent', $2, $2, $2, $3)")
+                .bind(node_id)
+                .bind(t(offset))
+                .bind(40.0 + (offset + 300) as f64)
+                .execute(db.pool())
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO host_metric_samples (agent_id, metric, dimension, source_observed_at, observed_at, received_at, value) VALUES ($1, 'network_rx_bytes_per_sec', '', $2, $2, $2, $3)")
+                .bind(agent_id)
+                .bind(t(offset))
+                .bind(1000.0 + (offset + 300) as f64)
+                .execute(db.pool())
+                .await
+                .unwrap();
+        }
+        // Duplicate received_at before the window: ORDER BY received_at DESC, observed_at DESC
+        // picks the single newest row deterministically.
+        sqlx::query("INSERT INTO node_metric_samples (node_id, metric, source_observed_at, observed_at, received_at, value) VALUES ($1, 'process_memory_percent', $2, $2, $3, 55.0)")
+            .bind(node_id)
+            .bind(t(-110))
+            .bind(t(-95))
+            .execute(db.pool())
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO node_metric_samples (node_id, metric, source_observed_at, observed_at, received_at, value) VALUES ($1, 'process_memory_percent', $2, $2, $3, 66.0)")
+            .bind(node_id)
+            .bind(t(-100))
+            .bind(t(-95))
+            .execute(db.pool())
+            .await
+            .unwrap();
+        // In-window samples for CPU and host rx; future sample (observed_at > to) excluded.
+        for (offset, val) in [(-40_i64, 50.0), (-20, 55.0), (-5, 60.0), (10, 99.0)] {
+            sqlx::query("INSERT INTO node_metric_samples (node_id, metric, source_observed_at, observed_at, received_at, value) VALUES ($1, 'process_cpu_percent', $2, $2, $2, $3)")
+                .bind(node_id)
+                .bind(t(offset))
+                .bind(val)
+                .execute(db.pool())
+                .await
+                .unwrap();
+        }
+        sqlx::query("INSERT INTO host_metric_samples (agent_id, metric, dimension, source_observed_at, observed_at, received_at, value) VALUES ($1, 'network_rx_bytes_per_sec', '', $2, $2, $2, 2048.0)")
+            .bind(agent_id)
+            .bind(t(-10))
+            .execute(db.pool())
+            .await
+            .unwrap();
+
+        let history = live_metrics(&db, node_id, agent_id, now).await.unwrap();
+        let cpu: Vec<(String, f64)> = history
+            .process_cpu_percent
+            .iter()
+            .map(|p| (p.sampled_at.clone(), p.value))
+            .collect();
+        assert_eq!(
+            cpu,
+            vec![
+                (t(-90), 220.0),
+                (t(-40), 50.0),
+                (t(-20), 55.0),
+                (t(-5), 60.0),
+            ]
+        );
+        let disk: Vec<(String, f64)> = history
+            .data_directory_percent
+            .iter()
+            .map(|p| (p.sampled_at.clone(), p.value))
+            .collect();
+        assert_eq!(disk, vec![(t(-90), 250.0)]);
+        let mem: Vec<(String, f64)> = history
+            .process_memory_percent
+            .iter()
+            .map(|p| (p.sampled_at.clone(), p.value))
+            .collect();
+        assert_eq!(mem, vec![(t(-100), 66.0)]);
+        let rx: Vec<(String, f64)> = history
+            .network_rx_bytes_per_sec
+            .iter()
+            .map(|p| (p.sampled_at.clone(), p.value))
+            .collect();
+        assert_eq!(rx, vec![(t(-90), 1210.0), (t(-10), 2048.0)]);
+        assert!(history.network_tx_bytes_per_sec.is_empty());
+    }
+
+    #[cfg_attr(
+        storage_postgres,
+        ignore = "uses SQLite EXPLAIN QUERY PLAN to verify no correlated scalar subquery"
+    )]
+    #[tokio::test]
+    async fn live_metrics_sql_avoids_correlated_scalar_subquery() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::test_support::test_database_in(dir.path()).await;
+        let plan_sql = format!("EXPLAIN QUERY PLAN {LIVE_METRICS_SQL}");
+        let rows: Vec<(i64, i64, i64, String)> = sqlx::query_as(&plan_sql)
+            .bind("node-a")
+            .bind("2026-01-01T00:00:00Z")
+            .bind("2026-01-01T00:01:00Z")
+            .bind("agent-a")
+            .fetch_all(db.pool())
+            .await
+            .unwrap();
+        let detail = rows
+            .iter()
+            .map(|(_, _, _, d)| d.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !detail.contains("CORRELATED SCALAR SUBQUERY"),
+            "live_metrics SQL must not execute a correlated scalar subquery:\n{detail}"
+        );
+        assert!(
+            !detail.contains("USE TEMP B-TREE FOR ORDER BY"),
+            "live_metrics SQL must not allocate a temp B-tree for ordering:\n{detail}"
+        );
     }
 }

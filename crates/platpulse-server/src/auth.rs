@@ -1179,10 +1179,15 @@ async fn expire_session(db: &ServerDatabase, session_id: &str) -> Result<(), sql
     .bind(session_id)
     .execute(&mut *transaction)
     .await?;
-    if result.rows_affected() > 0 {
+    let revoked = result.rows_affected();
+    if revoked > 0 {
         bump_authorization_generation(&mut transaction).await?;
     }
-    transaction.commit().await
+    let result = transaction.commit().await;
+    if result.is_ok() && revoked > 0 {
+        db.notify_auth_changed();
+    }
+    result
 }
 
 /// Login: verify credentials and create a fresh session. Returns the new
@@ -1236,6 +1241,7 @@ pub async fn login(
         .await
         .map_err(LoginError::Database)?;
 
+    let rotated = presented_session_id.is_some();
     if let Some(session_id) = presented_session_id {
         sqlx::query(
             "UPDATE sessions SET revoked_at = $1 WHERE session_id = $2 AND revoked_at IS NULL",
@@ -1273,6 +1279,9 @@ pub async fn login(
     .map_err(LoginError::Database)?;
 
     transaction.commit().await.map_err(LoginError::Database)?;
+    if rotated {
+        db.notify_auth_changed();
+    }
     Ok((session, full_token))
 }
 
@@ -1286,11 +1295,15 @@ pub async fn revoke_session(db: &ServerDatabase, session_id: &str) -> Result<boo
     .bind(session_id)
     .execute(&mut *transaction)
     .await?;
-    if result.rows_affected() > 0 {
+    let revoked = result.rows_affected() > 0;
+    if revoked {
         bump_authorization_generation(&mut transaction).await?;
     }
     transaction.commit().await?;
-    Ok(result.rows_affected() > 0)
+    if revoked {
+        db.notify_auth_changed();
+    }
+    Ok(revoked)
 }
 
 /// Throttled activity update: write `last_seen_at` at most once per

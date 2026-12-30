@@ -376,6 +376,7 @@ pub(crate) async fn logout_handler(
             "could not revoke the session; try again",
         );
     }
+    state.db().notify_auth_changed();
 
     let cookie = clear_cookie_header(&state.auth().cookie_name, state.auth().cookie_secure);
     (

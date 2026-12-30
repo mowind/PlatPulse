@@ -866,35 +866,69 @@ pub(super) async fn save_current<I: ReportInventory>(
             sqlx::query("INSERT INTO current_node_chain_observations (node_id, rpc_client_version, syncing, current_block, highest_block, pulled_states, known_states, consensus_epoch, consensus_view_number, consensus_validator, consensus_highest_qc_block, consensus_highest_lock_block, consensus_highest_commit_block, network_genesis_hash, network_chain_id, network_p2p_network_id, network_address_hrp, node_key_fingerprint, enode, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20) ON CONFLICT(node_id) DO UPDATE SET rpc_client_version=COALESCE(excluded.rpc_client_version, current_node_chain_observations.rpc_client_version), syncing=COALESCE(excluded.syncing, current_node_chain_observations.syncing), current_block=COALESCE(excluded.current_block, current_node_chain_observations.current_block), highest_block=COALESCE(excluded.highest_block, current_node_chain_observations.highest_block), pulled_states=COALESCE(excluded.pulled_states, current_node_chain_observations.pulled_states), known_states=COALESCE(excluded.known_states, current_node_chain_observations.known_states), consensus_epoch=COALESCE(excluded.consensus_epoch, current_node_chain_observations.consensus_epoch), consensus_view_number=COALESCE(excluded.consensus_view_number, current_node_chain_observations.consensus_view_number), consensus_validator=COALESCE(excluded.consensus_validator, current_node_chain_observations.consensus_validator), consensus_highest_qc_block=COALESCE(excluded.consensus_highest_qc_block, current_node_chain_observations.consensus_highest_qc_block), consensus_highest_lock_block=COALESCE(excluded.consensus_highest_lock_block, current_node_chain_observations.consensus_highest_lock_block), consensus_highest_commit_block=COALESCE(excluded.consensus_highest_commit_block, current_node_chain_observations.consensus_highest_commit_block), network_genesis_hash=COALESCE(excluded.network_genesis_hash, current_node_chain_observations.network_genesis_hash), network_chain_id=COALESCE(excluded.network_chain_id, current_node_chain_observations.network_chain_id), network_p2p_network_id=COALESCE(excluded.network_p2p_network_id, current_node_chain_observations.network_p2p_network_id), network_address_hrp=COALESCE(excluded.network_address_hrp, current_node_chain_observations.network_address_hrp), node_key_fingerprint=COALESCE(excluded.node_key_fingerprint, current_node_chain_observations.node_key_fingerprint), enode=COALESCE(excluded.enode, current_node_chain_observations.enode), updated_at=excluded.updated_at")
                 .bind(&node_id).bind(rpc.map(|v| &v.client_version)).bind(sync.map(|v| v.syncing as i64)).bind(sync.map(|v| v.current_block as i64)).bind(sync.map(|v| v.highest_block as i64)).bind(sync.map(|v| v.pulled_states as i64)).bind(sync.map(|v| v.known_states as i64)).bind(consensus.map(|v| v.epoch as i64)).bind(consensus.map(|v| v.view_number as i64)).bind(consensus.map(|v| v.validator as i64)).bind(consensus.map(|v| v.highest_qc_block as i64)).bind(consensus.map(|v| v.highest_lock_block as i64)).bind(consensus.map(|v| v.highest_commit_block as i64)).bind(identity.map(|v| v.genesis_hash.to_string())).bind(identity.map(|v| v.chain_id as i64)).bind(identity.map(|v| v.p2p_network_id as i64)).bind(identity.and_then(|v| v.address_hrp.as_deref())).bind(metadata.map(|v| v.node_key_fingerprint.to_string())).bind(metadata.and_then(|v| v.enode.as_deref())).bind(received_at).execute(&mut **tx).await?;
             if let Some(rpc) = rpc {
-                sqlx::query("DELETE FROM current_node_rpc_namespaces WHERE node_id = $1")
-                    .bind(&node_id)
-                    .execute(&mut **tx)
-                    .await?;
-                for chunk in rpc.namespaces.chunks(RPC_INSERT_ROWS) {
-                    let sql = crate::database::number_placeholders(&format!(
-                        "INSERT INTO current_node_rpc_namespaces (node_id, namespace, updated_at) VALUES {}",
-                        crate::database::row_placeholders(3, chunk.len())
-                    ));
-                    let mut statement = sqlx::query(&sql);
-                    for namespace in chunk {
-                        statement = statement.bind(&node_id).bind(namespace).bind(received_at);
+                // Skip rewriting unchanged RPC namespaces/methods to avoid
+                // steady-state DELETE+INSERT write amplification on every Report.
+                let existing_namespaces: std::collections::BTreeSet<String> = sqlx::query_scalar(
+                    "SELECT namespace FROM current_node_rpc_namespaces WHERE node_id = $1",
+                )
+                .bind(&node_id)
+                .fetch_all(&mut **tx)
+                .await?
+                .into_iter()
+                .collect();
+                let incoming_namespaces: std::collections::BTreeSet<&str> =
+                    rpc.namespaces.iter().map(String::as_str).collect();
+                let namespaces_changed = existing_namespaces.len() != incoming_namespaces.len()
+                    || incoming_namespaces
+                        .iter()
+                        .any(|ns| !existing_namespaces.contains(*ns));
+                if namespaces_changed {
+                    sqlx::query("DELETE FROM current_node_rpc_namespaces WHERE node_id = $1")
+                        .bind(&node_id)
+                        .execute(&mut **tx)
+                        .await?;
+                    for chunk in rpc.namespaces.chunks(RPC_INSERT_ROWS) {
+                        let sql = crate::database::number_placeholders(&format!(
+                            "INSERT INTO current_node_rpc_namespaces (node_id, namespace, updated_at) VALUES {}",
+                            crate::database::row_placeholders(3, chunk.len())
+                        ));
+                        let mut statement = sqlx::query(&sql);
+                        for namespace in chunk {
+                            statement = statement.bind(&node_id).bind(namespace).bind(received_at);
+                        }
+                        statement.execute(&mut **tx).await?;
                     }
-                    statement.execute(&mut **tx).await?;
                 }
-                sqlx::query("DELETE FROM current_node_rpc_methods WHERE node_id = $1")
-                    .bind(&node_id)
-                    .execute(&mut **tx)
-                    .await?;
-                for chunk in rpc.methods.chunks(RPC_INSERT_ROWS) {
-                    let sql = crate::database::number_placeholders(&format!(
-                        "INSERT INTO current_node_rpc_methods (node_id, method, updated_at) VALUES {}",
-                        crate::database::row_placeholders(3, chunk.len())
-                    ));
-                    let mut statement = sqlx::query(&sql);
-                    for method in chunk {
-                        statement = statement.bind(&node_id).bind(method).bind(received_at);
+                let existing_methods: std::collections::BTreeSet<String> = sqlx::query_scalar(
+                    "SELECT method FROM current_node_rpc_methods WHERE node_id = $1",
+                )
+                .bind(&node_id)
+                .fetch_all(&mut **tx)
+                .await?
+                .into_iter()
+                .collect();
+                let incoming_methods: std::collections::BTreeSet<&str> =
+                    rpc.methods.iter().map(String::as_str).collect();
+                let methods_changed = existing_methods.len() != incoming_methods.len()
+                    || incoming_methods
+                        .iter()
+                        .any(|method| !existing_methods.contains(*method));
+                if methods_changed {
+                    sqlx::query("DELETE FROM current_node_rpc_methods WHERE node_id = $1")
+                        .bind(&node_id)
+                        .execute(&mut **tx)
+                        .await?;
+                    for chunk in rpc.methods.chunks(RPC_INSERT_ROWS) {
+                        let sql = crate::database::number_placeholders(&format!(
+                            "INSERT INTO current_node_rpc_methods (node_id, method, updated_at) VALUES {}",
+                            crate::database::row_placeholders(3, chunk.len())
+                        ));
+                        let mut statement = sqlx::query(&sql);
+                        for method in chunk {
+                            statement = statement.bind(&node_id).bind(method).bind(received_at);
+                        }
+                        statement.execute(&mut **tx).await?;
                     }
-                    statement.execute(&mut **tx).await?;
                 }
             }
         }
@@ -2082,6 +2116,93 @@ mod tests {
             head_row,
             (Some(expected_head), Some(sync_observed_at.to_string())),
             "missing sync.latest must preserve last-good current_head and observation_at"
+        );
+    }
+
+    #[tokio::test]
+    pub(super) async fn unchanged_rpc_namespaces_and_methods_are_not_rewritten() {
+        let (_dir, state, agent_id) = state_with_agent().await;
+        let mut report = report_near_now();
+        let node_id = report.nodes[0].node_id.to_string();
+        submit(&state, &agent_id, serde_json::to_vec(&report).unwrap()).await;
+
+        let sentinel = "2020-01-01T00:00:00Z";
+        sqlx::query("UPDATE current_node_rpc_namespaces SET updated_at = $1 WHERE node_id = $2")
+            .bind(sentinel)
+            .bind(&node_id)
+            .execute(state.db().pool())
+            .await
+            .unwrap();
+        sqlx::query("UPDATE current_node_rpc_methods SET updated_at = $1 WHERE node_id = $2")
+            .bind(sentinel)
+            .bind(&node_id)
+            .execute(state.db().pool())
+            .await
+            .unwrap();
+
+        // Identical RPC surface on the next report must skip DELETE+INSERT.
+        report.report_sequence += 1;
+        report.report_id = "0195f2a1-0099-4099-8099-000000000099".parse().unwrap();
+        submit(&state, &agent_id, serde_json::to_vec(&report).unwrap()).await;
+        let ns_stamps: Vec<String> = sqlx::query_scalar(
+            "SELECT updated_at FROM current_node_rpc_namespaces WHERE node_id = $1",
+        )
+        .bind(&node_id)
+        .fetch_all(state.db().pool())
+        .await
+        .unwrap();
+        assert!(
+            !ns_stamps.is_empty() && ns_stamps.iter().all(|s| s == sentinel),
+            "unchanged namespaces must keep their sentinel updated_at, got {ns_stamps:?}"
+        );
+        let method_stamps: Vec<String> = sqlx::query_scalar(
+            "SELECT updated_at FROM current_node_rpc_methods WHERE node_id = $1",
+        )
+        .bind(&node_id)
+        .fetch_all(state.db().pool())
+        .await
+        .unwrap();
+        assert!(
+            !method_stamps.is_empty() && method_stamps.iter().all(|s| s == sentinel),
+            "unchanged methods must keep their sentinel updated_at, got {method_stamps:?}"
+        );
+
+        // Changing a method rewrites the methods table while leaving namespaces untouched.
+        report.report_sequence += 1;
+        report.report_id = "0195f2a1-009a-409a-809a-00000000009a".parse().unwrap();
+        if let Some(rpc) = report.nodes[0].chain.rpc.latest.as_mut() {
+            rpc.methods.push("platon_newMethod".to_owned());
+        }
+        submit(&state, &agent_id, serde_json::to_vec(&report).unwrap()).await;
+        let ns_after: Vec<String> = sqlx::query_scalar(
+            "SELECT updated_at FROM current_node_rpc_namespaces WHERE node_id = $1",
+        )
+        .bind(&node_id)
+        .fetch_all(state.db().pool())
+        .await
+        .unwrap();
+        assert!(
+            ns_after.iter().all(|s| s == sentinel),
+            "unchanged namespaces must remain untouched when only methods change"
+        );
+        let methods_after: Vec<String> = sqlx::query_scalar(
+            "SELECT method FROM current_node_rpc_methods WHERE node_id = $1 ORDER BY method",
+        )
+        .bind(&node_id)
+        .fetch_all(state.db().pool())
+        .await
+        .unwrap();
+        assert!(methods_after.iter().any(|m| m == "platon_newMethod"));
+        let method_stamps_after: Vec<String> = sqlx::query_scalar(
+            "SELECT updated_at FROM current_node_rpc_methods WHERE node_id = $1",
+        )
+        .bind(&node_id)
+        .fetch_all(state.db().pool())
+        .await
+        .unwrap();
+        assert!(
+            method_stamps_after.iter().all(|s| s != sentinel),
+            "changed methods must be rewritten with the new updated_at"
         );
     }
 }
