@@ -92,6 +92,18 @@ impl CurrencyEvidence {
         self.component(component).state.as_deref()
     }
 
+    /// Record one gating component row into this evidence struct. Unknown
+    /// keys are ignored.
+    pub(crate) fn record_component(&mut self, key: &str, state: String, instant: Option<&str>) {
+        let Some(component) = GatingComponent::from_key(key) else {
+            return;
+        };
+        *self.component_mut(component) = ComponentEvidence {
+            state: Some(state),
+            observed_at: instant.and_then(crate::auth::parse_rfc3339),
+        };
+    }
+
     /// The Server-clock instant `component` was last observed at, if any.
     pub fn observed_at(&self, component: GatingComponent) -> Option<OffsetDateTime> {
         self.component(component).observed_at
@@ -210,15 +222,10 @@ pub async fn load(
             query = query.bind(*node_id);
         }
         for (node_id, key, state, instant) in query.fetch_all(&mut *conn).await? {
-            let (Some(node), Some(component)) =
-                (evidence.get_mut(&node_id), GatingComponent::from_key(&key))
-            else {
+            let Some(node) = evidence.get_mut(&node_id) else {
                 continue;
             };
-            *node.component_mut(component) = ComponentEvidence {
-                state: Some(state),
-                observed_at: instant.as_deref().and_then(crate::auth::parse_rfc3339),
-            };
+            node.record_component(&key, state, instant.as_deref());
         }
     }
     Ok(evidence)

@@ -225,18 +225,39 @@ impl Admission {
         report: &AgentReport<I>,
         now_text: &str,
     ) -> Result<bool, IngestFailure> {
+        let admitted_ids: Vec<String> = report
+            .inventory
+            .nodes()
+            .iter()
+            .filter(|node| self.nodes.admits(node.node_id))
+            .map(|node| node.node_id.to_string())
+            .collect();
+        let mut owners: std::collections::HashMap<String, String> =
+            std::collections::HashMap::with_capacity(admitted_ids.len());
+        for chunk in admitted_ids.chunks(500) {
+            let placeholders = crate::database::placeholder_list(chunk.len());
+            let sql = crate::database::number_placeholders(&format!(
+                "SELECT node_id, agent_id FROM nodes WHERE node_id IN ({placeholders})"
+            ));
+            let mut query = sqlx::query_as::<_, (String, String)>(&sql);
+            for nid in chunk {
+                query = query.bind(nid);
+            }
+            for (nid, owner) in query
+                .fetch_all(&mut **tx)
+                .await
+                .map_err(IngestFailure::of("read node owner"))?
+            {
+                owners.insert(nid, owner);
+            }
+        }
         let mut contradiction = false;
         for node in report.inventory.nodes() {
             if !self.nodes.admits(node.node_id) {
                 // Purged in Network admission.
                 continue;
             }
-            let owner =
-                sqlx::query_scalar::<_, String>("SELECT agent_id FROM nodes WHERE node_id = $1")
-                    .bind(node.node_id.to_string())
-                    .fetch_optional(&mut **tx)
-                    .await
-                    .map_err(IngestFailure::of("read node owner"))?;
+            let owner = owners.get(&node.node_id.to_string());
             if owner.is_none_or(|owner| owner == agent_id) {
                 continue;
             }

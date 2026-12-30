@@ -11,6 +11,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use std::collections::HashMap;
 use std::time::Duration;
 use time::OffsetDateTime;
 use utoipa::ToSchema;
@@ -1538,86 +1539,67 @@ fn consensus_input(
     }
 }
 
-/// Compare the node's observed Network Identity tuple against the
-/// registered Network (mirrors the Admin identity disposition; issue #45).
-/// Only a fresh, `ok` `network_identity` component observation with a complete
-/// four-field tuple can match or mismatch; missing, failed, starting,
-/// disabled, stale, or partial observations never fire.
-async fn network_identity_input(
-    executor: &mut sqlx::AnyConnection,
-    subject_key: &str,
+type NetworkIdentityRow = (
+    Option<String>,
+    Option<i64>,
+    Option<String>,
+    Option<String>,
+    Option<i64>,
+    Option<i64>,
+    Option<String>,
+);
+
+type ExpectedNetworkTuple = (Option<String>, Option<i64>, Option<i64>, Option<String>);
+
+fn evaluate_network_identity_rows(
+    status_and_observed: Option<&NetworkIdentityRow>,
+    expected: Option<&ExpectedNetworkTuple>,
     now: OffsetDateTime,
     stale_after_secs: i64,
-) -> Result<EvalInput, sqlx::Error> {
-    let status_and_observed = sqlx::query_as::<
-        _,
-        (
-            Option<String>,
-            Option<i64>,
-            Option<String>,
-            Option<String>,
-            Option<i64>,
-            Option<i64>,
-            Option<String>,
-        ),
-    >(
-        "SELECT s.state, s.value_revision, s.observation_at, c.network_genesis_hash, c.network_chain_id, c.network_p2p_network_id, c.network_address_hrp \
-         FROM component_status s \
-         LEFT JOIN current_node_chain_observations c ON c.node_id = s.node_id \
-         WHERE s.node_id = $1 AND s.component_key = 'network_identity'",
-    )
-    .bind(subject_key)
-    .fetch_optional(&mut *executor)
-    .await?;
+) -> EvalInput {
     let Some((state, value_revision, observed_at, genesis, chain, p2p, hrp)) = status_and_observed
     else {
-        return Ok(EvalInput::Unknown {
+        return EvalInput::Unknown {
             reason: "network identity never observed".to_owned(),
-        });
+        };
     };
     if let Some(age) = age_secs(observed_at.as_deref(), now) {
         if age > stale_after_secs {
-            return Ok(EvalInput::Stale {
+            return EvalInput::Stale {
                 value: 0.0,
                 age_secs: age,
                 detail: format!("network identity observation is {age}s old"),
-            });
+            };
         }
     }
     match state.as_deref() {
         Some("ok") if value_revision.unwrap_or_default() > 0 => {}
         Some("ok") => {
-            return Ok(EvalInput::Unknown {
+            return EvalInput::Unknown {
                 reason: "network identity never observed".to_owned(),
-            });
+            };
         }
         Some("error") => {
-            return Ok(EvalInput::Unknown {
+            return EvalInput::Unknown {
                 reason: "network identity probe failed".to_owned(),
-            });
+            };
         }
         Some("starting") => {
-            return Ok(EvalInput::Unknown {
+            return EvalInput::Unknown {
                 reason: "network identity probe starting".to_owned(),
-            });
+            };
         }
         Some("disabled") | Some("unsupported") => {
-            return Ok(EvalInput::Unsupported {
+            return EvalInput::Unsupported {
                 reason: "network identity probe not supported".to_owned(),
-            });
+            };
         }
         _ => {
-            return Ok(EvalInput::Unknown {
+            return EvalInput::Unknown {
                 reason: "network identity never observed".to_owned(),
-            });
+            };
         }
     }
-    let expected = sqlx::query_as::<_, (Option<String>, Option<i64>, Option<i64>, Option<String>)>(
-        "SELECT n.genesis_hash, n.chain_id, n.p2p_network_id, n.address_hrp FROM nodes x JOIN networks n ON n.network_key = x.network_key WHERE x.node_id = $1",
-    )
-    .bind(subject_key)
-    .fetch_optional(&mut *executor)
-    .await?;
     match ((genesis, chain, p2p, hrp), expected) {
         (
             (Some(genesis), Some(chain), Some(p2p), Some(hrp)),
@@ -1637,24 +1619,66 @@ async fn network_identity_input(
                 mismatches.push("address hrp");
             }
             if mismatches.is_empty() {
-                Ok(known(
+                known(
                     0.0,
                     "observed identity matches the registered Network".to_owned(),
-                ))
+                )
             } else {
-                Ok(known(
+                known(
                     1.0,
                     format!(
                         "observed identity mismatches the registered Network: {}",
                         mismatches.join(", ")
                     ),
-                ))
+                )
             }
         }
-        _ => Ok(EvalInput::Unknown {
+        _ => EvalInput::Unknown {
             reason: "identity partially observed or Network unregistered".to_owned(),
-        }),
+        },
     }
+}
+
+/// Compare the node's observed Network Identity tuple against the
+/// registered Network (mirrors the Admin identity disposition; issue #45).
+/// Only a fresh, `ok` `network_identity` component observation with a complete
+/// four-field tuple can match or mismatch; missing, failed, starting,
+/// disabled, stale, or partial observations never fire.
+async fn network_identity_input(
+    executor: &mut sqlx::AnyConnection,
+    subject_key: &str,
+    now: OffsetDateTime,
+    stale_after_secs: i64,
+) -> Result<EvalInput, sqlx::Error> {
+    let status_and_observed = sqlx::query_as::<_, NetworkIdentityRow>(
+        "SELECT s.state, s.value_revision, s.observation_at, c.network_genesis_hash, c.network_chain_id, c.network_p2p_network_id, c.network_address_hrp \
+         FROM component_status s \
+         LEFT JOIN current_node_chain_observations c ON c.node_id = s.node_id \
+         WHERE s.node_id = $1 AND s.component_key = 'network_identity'",
+    )
+    .bind(subject_key)
+    .fetch_optional(&mut *executor)
+    .await?;
+    let expected = if status_and_observed
+        .as_ref()
+        .is_some_and(|(state, rev, ..)| {
+            state.as_deref() == Some("ok") && rev.unwrap_or_default() > 0
+        }) {
+        sqlx::query_as::<_, ExpectedNetworkTuple>(
+            "SELECT n.genesis_hash, n.chain_id, n.p2p_network_id, n.address_hrp FROM nodes x JOIN networks n ON n.network_key = x.network_key WHERE x.node_id = $1",
+        )
+        .bind(subject_key)
+        .fetch_optional(&mut *executor)
+        .await?
+    } else {
+        None
+    };
+    Ok(evaluate_network_identity_rows(
+        status_and_observed.as_ref(),
+        expected.as_ref(),
+        now,
+        stale_after_secs,
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -1912,55 +1936,1020 @@ fn evidence_json(
 /// report ingestion transaction: the Agent's offline/host rules and every
 /// reported Node's rules run on the freshly committed projection facts.
 /// Returns the number of state transitions.
+struct RawRuleRow {
+    enabled: bool,
+    severity: String,
+    version: i64,
+    condition_json: String,
+}
+
+struct OverrideRow {
+    enabled: Option<bool>,
+    severity: Option<String>,
+    condition_json: Option<String>,
+}
+
+struct ComponentRow {
+    state: String,
+    error_code: Option<String>,
+    error_message: Option<String>,
+    value_revision: i64,
+    observation_at: Option<String>,
+}
+
+struct ChainObsRow {
+    syncing: Option<i64>,
+    current_block: Option<i64>,
+    highest_block: Option<i64>,
+    consensus_epoch: Option<i64>,
+    consensus_view_number: Option<i64>,
+    consensus_highest_commit_block: Option<i64>,
+    network_genesis_hash: Option<String>,
+    network_chain_id: Option<i64>,
+    network_p2p_network_id: Option<i64>,
+    network_address_hrp: Option<String>,
+}
+
+struct BlockStateRow {
+    current_head: Option<i64>,
+    observed_at: Option<String>,
+    updated_at: Option<String>,
+}
+
+struct RuleStateUpsert<'a> {
+    rule_key: &'a str,
+    subject_kind: &'static str,
+    subject_key: &'a str,
+    state: String,
+    since: String,
+    pending_since: Option<String>,
+    firing_since: Option<String>,
+    recovering_since: Option<String>,
+    input_kind: &'static str,
+    input_value: Option<f64>,
+    input_detail: Option<String>,
+    evidence: String,
+    evaluation_unavailable: i64,
+    last_evaluated_at: String,
+}
+
+struct ReportEvalContext {
+    rules: HashMap<String, RawRuleRow>,
+    stale_after_secs: i64,
+    node_networks: HashMap<String, String>,
+    overrides: HashMap<(String, String, String), OverrideRow>,
+    agent_last_received_at: Option<String>,
+    host_disk: (Option<f64>, Option<String>),
+    host_memory: Option<(Option<i64>, Option<i64>, Option<String>)>,
+    components: HashMap<(String, String), ComponentRow>,
+    node_max_value_received_at: HashMap<String, String>,
+    currency: HashMap<String, crate::node_currency::CurrencyEvidence>,
+    block_states: HashMap<String, BlockStateRow>,
+    chain_obs: HashMap<String, ChainObsRow>,
+    networks: HashMap<String, ExpectedNetworkTuple>,
+    network_reference_heads: HashMap<String, i64>,
+    states: HashMap<(String, String), RuleState>,
+}
+
+impl ReportEvalContext {
+    async fn load(
+        executor: &mut sqlx::AnyConnection,
+        agent_id: &str,
+        node_ids: &[String],
+    ) -> Result<Self, sqlx::Error> {
+        let mut rules = HashMap::new();
+        let mut stale_after_secs = 120_i64;
+        for (rule_key, enabled, severity, version, condition_json) in
+            sqlx::query_as::<_, (String, i64, String, i64, String)>(
+                "SELECT rule_key, enabled, severity, version, condition_json FROM alert_rules",
+            )
+            .fetch_all(&mut *executor)
+            .await?
+        {
+            if rule_key == "node.observation_stale"
+                && let Ok(condition) = serde_json::from_str::<RuleCondition>(&condition_json)
+            {
+                stale_after_secs = condition.threshold.map(|t| t as i64).unwrap_or(120).max(1);
+            }
+            rules.insert(
+                rule_key,
+                RawRuleRow {
+                    enabled: enabled != 0,
+                    severity,
+                    version,
+                    condition_json,
+                },
+            );
+        }
+
+        let agent_last_received_at: Option<String> = sqlx::query_scalar::<_, Option<String>>(
+            "SELECT MAX(received_at) FROM agent_report_receipts WHERE agent_id = $1",
+        )
+        .bind(agent_id)
+        .fetch_one(&mut *executor)
+        .await?;
+        let host_disk: (Option<f64>, Option<String>) = sqlx::query_as(
+            "SELECT CAST(MAX(CASE WHEN total_bytes > 0 THEN used_bytes * 1.0 / total_bytes END) AS DOUBLE PRECISION), MAX(updated_at) FROM current_host_disk_mounts WHERE agent_id = $1",
+        )
+        .bind(agent_id)
+        .fetch_one(&mut *executor)
+        .await?;
+        let host_memory: Option<(Option<i64>, Option<i64>, Option<String>)> = sqlx::query_as(
+            "SELECT memory_used_bytes, memory_total_bytes, updated_at FROM current_host_observations WHERE agent_id = $1",
+        )
+        .bind(agent_id)
+        .fetch_optional(&mut *executor)
+        .await?;
+
+        let mut node_networks = HashMap::new();
+        let mut overrides = HashMap::new();
+        let mut components = HashMap::new();
+        let mut node_max_value_received_at: HashMap<String, String> = HashMap::new();
+        let mut currency: HashMap<String, crate::node_currency::CurrencyEvidence> = node_ids
+            .iter()
+            .map(|nid| {
+                (
+                    nid.clone(),
+                    crate::node_currency::CurrencyEvidence::default(),
+                )
+            })
+            .collect();
+        let mut block_states = HashMap::new();
+        let mut chain_obs = HashMap::new();
+        let mut networks = HashMap::new();
+        let mut network_reference_heads = HashMap::new();
+
+        if !node_ids.is_empty() {
+            for chunk in node_ids.chunks(500) {
+                let ph = crate::database::placeholder_list(chunk.len());
+                let sql = crate::database::number_placeholders(&format!(
+                    "SELECT node_id, network_key FROM nodes WHERE node_id IN ({ph})"
+                ));
+                let mut q = sqlx::query_as::<_, (String, Option<String>)>(&sql);
+                for nid in chunk {
+                    q = q.bind(nid);
+                }
+                for (nid, network_key) in q.fetch_all(&mut *executor).await? {
+                    if let Some(network_key) = network_key {
+                        node_networks.insert(nid, network_key);
+                    }
+                }
+            }
+
+            let network_keys: Vec<String> = node_networks
+                .values()
+                .cloned()
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect();
+
+            for chunk in node_ids.chunks(400) {
+                let node_ph = crate::database::placeholder_list(chunk.len());
+                let sql = if network_keys.is_empty() {
+                    crate::database::number_placeholders(&format!(
+                        "SELECT rule_key, scope_kind, scope_value, enabled, severity, condition_json FROM alert_rule_overrides WHERE scope_kind = 'node' AND scope_value IN ({node_ph})"
+                    ))
+                } else {
+                    let net_ph = crate::database::placeholder_list(network_keys.len());
+                    crate::database::number_placeholders(&format!(
+                        "SELECT rule_key, scope_kind, scope_value, enabled, severity, condition_json FROM alert_rule_overrides WHERE (scope_kind = 'node' AND scope_value IN ({node_ph})) OR (scope_kind = 'network' AND scope_value IN ({net_ph}))"
+                    ))
+                };
+                let mut q = sqlx::query_as::<
+                    _,
+                    (
+                        String,
+                        String,
+                        String,
+                        Option<i64>,
+                        Option<String>,
+                        Option<String>,
+                    ),
+                >(&sql);
+                for nid in chunk {
+                    q = q.bind(nid);
+                }
+                if !network_keys.is_empty() {
+                    for nk in &network_keys {
+                        q = q.bind(nk);
+                    }
+                }
+                for (rule_key, scope_kind, scope_value, enabled, severity, condition_json) in
+                    q.fetch_all(&mut *executor).await?
+                {
+                    overrides.insert(
+                        (rule_key, scope_kind, scope_value),
+                        OverrideRow {
+                            enabled: enabled.map(|flag| flag != 0),
+                            severity,
+                            condition_json,
+                        },
+                    );
+                }
+            }
+
+            for chunk in node_ids.chunks(500) {
+                let ph = crate::database::placeholder_list(chunk.len());
+                let sql = crate::database::number_placeholders(&format!(
+                    "SELECT node_id, scope, component_key, state, error_code, error_message, value_revision, observation_at, received_at, value_received_at FROM component_status WHERE node_id IN ({ph})"
+                ));
+                let mut q = sqlx::query_as::<
+                    _,
+                    (
+                        String,
+                        String,
+                        String,
+                        String,
+                        Option<String>,
+                        Option<String>,
+                        i64,
+                        Option<String>,
+                        Option<String>,
+                        Option<String>,
+                    ),
+                >(&sql);
+                for nid in chunk {
+                    q = q.bind(nid);
+                }
+                for (
+                    node_id,
+                    scope,
+                    component_key,
+                    state,
+                    error_code,
+                    error_message,
+                    value_revision,
+                    observation_at,
+                    received_at,
+                    value_received_at,
+                ) in q.fetch_all(&mut *executor).await?
+                {
+                    if let Some(vr) = value_received_at {
+                        node_max_value_received_at
+                            .entry(node_id.clone())
+                            .and_modify(|cur| {
+                                if vr > *cur {
+                                    cur.clone_from(&vr);
+                                }
+                            })
+                            .or_insert(vr);
+                    }
+                    if scope == "node"
+                        && let Some(ev) = currency.get_mut(&node_id)
+                    {
+                        let instant = observation_at.as_deref().or(received_at.as_deref());
+                        ev.record_component(&component_key, state.clone(), instant);
+                    }
+                    components.insert(
+                        (node_id, component_key),
+                        ComponentRow {
+                            state,
+                            error_code,
+                            error_message,
+                            value_revision,
+                            observation_at,
+                        },
+                    );
+                }
+            }
+
+            for chunk in node_ids.chunks(500) {
+                let ph = crate::database::placeholder_list(chunk.len());
+                let sql = crate::database::number_placeholders(&format!(
+                    "SELECT node_id, current_head, COALESCE(observation_at, updated_at), updated_at FROM block_history_state WHERE node_id IN ({ph})"
+                ));
+                let mut q = sqlx::query_as::<
+                    _,
+                    (String, Option<i64>, Option<String>, Option<String>),
+                >(&sql);
+                for nid in chunk {
+                    q = q.bind(nid);
+                }
+                for (nid, current_head, observed_at, updated_at) in
+                    q.fetch_all(&mut *executor).await?
+                {
+                    block_states.insert(
+                        nid,
+                        BlockStateRow {
+                            current_head,
+                            observed_at,
+                            updated_at,
+                        },
+                    );
+                }
+            }
+
+            for chunk in node_ids.chunks(500) {
+                let ph = crate::database::placeholder_list(chunk.len());
+                let sql = crate::database::number_placeholders(&format!(
+                    "SELECT node_id, syncing, current_block, highest_block, consensus_epoch, consensus_view_number, consensus_highest_commit_block, network_genesis_hash, network_chain_id, network_p2p_network_id, network_address_hrp FROM current_node_chain_observations WHERE node_id IN ({ph})"
+                ));
+                let mut q = sqlx::query_as::<
+                    _,
+                    (
+                        String,
+                        Option<i64>,
+                        Option<i64>,
+                        Option<i64>,
+                        Option<i64>,
+                        Option<i64>,
+                        Option<i64>,
+                        Option<String>,
+                        Option<i64>,
+                        Option<i64>,
+                        Option<String>,
+                    ),
+                >(&sql);
+                for nid in chunk {
+                    q = q.bind(nid);
+                }
+                for (
+                    nid,
+                    syncing,
+                    current_block,
+                    highest_block,
+                    consensus_epoch,
+                    consensus_view_number,
+                    consensus_highest_commit_block,
+                    network_genesis_hash,
+                    network_chain_id,
+                    network_p2p_network_id,
+                    network_address_hrp,
+                ) in q.fetch_all(&mut *executor).await?
+                {
+                    chain_obs.insert(
+                        nid,
+                        ChainObsRow {
+                            syncing,
+                            current_block,
+                            highest_block,
+                            consensus_epoch,
+                            consensus_view_number,
+                            consensus_highest_commit_block,
+                            network_genesis_hash,
+                            network_chain_id,
+                            network_p2p_network_id,
+                            network_address_hrp,
+                        },
+                    );
+                }
+            }
+
+            if !network_keys.is_empty() {
+                for chunk in network_keys.chunks(500) {
+                    let ph = crate::database::placeholder_list(chunk.len());
+                    let sql = crate::database::number_placeholders(&format!(
+                        "SELECT network_key, genesis_hash, chain_id, p2p_network_id, address_hrp FROM networks WHERE network_key IN ({ph})"
+                    ));
+                    let mut q = sqlx::query_as::<
+                        _,
+                        (
+                            String,
+                            Option<String>,
+                            Option<i64>,
+                            Option<i64>,
+                            Option<String>,
+                        ),
+                    >(&sql);
+                    for nk in chunk {
+                        q = q.bind(nk);
+                    }
+                    for (nk, genesis, chain, p2p, hrp) in q.fetch_all(&mut *executor).await? {
+                        networks.insert(nk, (genesis, chain, p2p, hrp));
+                    }
+                }
+                for chunk in network_keys.chunks(500) {
+                    let ph = crate::database::placeholder_list(chunk.len());
+                    let sql = crate::database::number_placeholders(&format!(
+                        "SELECT network_key, block_number FROM network_reference_heads WHERE network_key IN ({ph})"
+                    ));
+                    let mut q = sqlx::query_as::<_, (String, Option<i64>)>(&sql);
+                    for nk in chunk {
+                        q = q.bind(nk);
+                    }
+                    for (nk, block_number) in q.fetch_all(&mut *executor).await? {
+                        if let Some(block_number) = block_number {
+                            network_reference_heads.insert(nk, block_number);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut subject_keys: Vec<&str> = Vec::with_capacity(node_ids.len() + 1);
+        subject_keys.push(agent_id);
+        for nid in node_ids {
+            subject_keys.push(nid.as_str());
+        }
+        let mut states = HashMap::new();
+        for chunk in subject_keys.chunks(500) {
+            let ph = crate::database::placeholder_list(chunk.len());
+            let sql = crate::database::number_placeholders(&format!(
+                "SELECT rule_key, subject_key, state, since, pending_since, firing_since, recovering_since, input_kind, input_value, input_detail, evidence_json, evaluation_unavailable, last_evaluated_at FROM alert_rule_state WHERE subject_key IN ({ph})"
+            ));
+            let mut q = sqlx::query_as::<
+                _,
+                (
+                    String,
+                    String,
+                    String,
+                    String,
+                    Option<String>,
+                    Option<String>,
+                    Option<String>,
+                    String,
+                    Option<f64>,
+                    Option<String>,
+                    Option<String>,
+                    i64,
+                    String,
+                ),
+            >(&sql);
+            for sk in chunk {
+                q = q.bind(*sk);
+            }
+            for (
+                rule_key,
+                subject_key,
+                state,
+                since,
+                pending_since,
+                firing_since,
+                recovering_since,
+                input_kind,
+                input_value,
+                input_detail,
+                evidence_json,
+                evaluation_unavailable,
+                last_evaluated_at,
+            ) in q.fetch_all(&mut *executor).await?
+            {
+                states.insert(
+                    (rule_key, subject_key),
+                    RuleState {
+                        state,
+                        since,
+                        pending_since,
+                        firing_since,
+                        recovering_since,
+                        input_kind,
+                        input_value,
+                        input_detail,
+                        evidence_json,
+                        evaluation_unavailable: evaluation_unavailable != 0,
+                        last_evaluated_at,
+                    },
+                );
+            }
+        }
+
+        Ok(Self {
+            rules,
+            stale_after_secs,
+            node_networks,
+            overrides,
+            agent_last_received_at,
+            host_disk,
+            host_memory,
+            components,
+            node_max_value_received_at,
+            currency,
+            block_states,
+            chain_obs,
+            networks,
+            network_reference_heads,
+            states,
+        })
+    }
+
+    fn effective_rule(
+        &self,
+        rule_key: &str,
+        subject_kind: SubjectKind,
+        subject_key: &str,
+    ) -> Option<EffectiveRule> {
+        let raw = self.rules.get(rule_key)?;
+        let mut enabled = raw.enabled;
+        let mut severity = raw.severity.clone();
+        let mut condition: RuleCondition = serde_json::from_str(&raw.condition_json).ok()?;
+        if subject_kind == SubjectKind::Node {
+            if let Some(network_key) = self.node_networks.get(subject_key)
+                && let Some(ov) = self.overrides.get(&(
+                    rule_key.to_owned(),
+                    "network".to_owned(),
+                    network_key.clone(),
+                ))
+            {
+                apply_override(
+                    &mut enabled,
+                    &mut severity,
+                    &mut condition,
+                    ov.enabled,
+                    ov.severity.clone(),
+                    ov.condition_json.as_deref(),
+                );
+            }
+            if let Some(ov) = self.overrides.get(&(
+                rule_key.to_owned(),
+                "node".to_owned(),
+                subject_key.to_owned(),
+            )) {
+                apply_override(
+                    &mut enabled,
+                    &mut severity,
+                    &mut condition,
+                    ov.enabled,
+                    ov.severity.clone(),
+                    ov.condition_json.as_deref(),
+                );
+            }
+        }
+        Some(EffectiveRule {
+            rule_key: rule_key.to_owned(),
+            enabled,
+            severity,
+            condition,
+            version: raw.version,
+        })
+    }
+
+    fn lag_withheld_by_currency(&self, node_id: &str, now: OffsetDateTime) -> Option<EvalInput> {
+        let currency = self
+            .currency
+            .get(node_id)
+            .map_or(crate::node_currency::NodeCurrency::NeverObserved, |node| {
+                node.currency(now)
+            });
+        if !currency.blocks_lag_figure() {
+            return None;
+        }
+        let crate::node_currency::NodeCurrency::Stale {
+            component,
+            observed_at,
+        } = currency
+        else {
+            return None;
+        };
+        let component = component.key();
+        let age = (now - observed_at).whole_seconds();
+        let detail = if age > 0 {
+            format!("{component} observation is {age}s old")
+        } else {
+            format!("{component} observation is {}s in the future", -age)
+        };
+        Some(EvalInput::Stale {
+            value: 0.0,
+            age_secs: age,
+            detail,
+        })
+    }
+
+    fn extract_input(
+        &self,
+        rule_key: &str,
+        subject_kind: SubjectKind,
+        subject_key: &str,
+        now: OffsetDateTime,
+    ) -> EvalInput {
+        let stale_after_secs = self.stale_after_secs;
+        match (subject_kind, rule_key) {
+            (SubjectKind::Agent, "agent.offline") => match &self.agent_last_received_at {
+                Some(received_at) => {
+                    let age = age_secs(Some(received_at.as_str()), now).unwrap_or(i64::MAX);
+                    known(
+                        age as f64,
+                        format!("last report {}s ago", if age == i64::MAX { 0 } else { age }),
+                    )
+                }
+                None => EvalInput::Unknown {
+                    reason: "Agent never reported".to_owned(),
+                },
+            },
+            (SubjectKind::Node, "node.rpc_unreachable") => {
+                match self
+                    .components
+                    .get(&(subject_key.to_owned(), "rpc".to_owned()))
+                {
+                    Some(row) => component_input(
+                        (
+                            Some(row.state.clone()),
+                            row.error_code.clone(),
+                            row.error_message.clone(),
+                            row.observation_at.clone(),
+                        ),
+                        now,
+                        stale_after_secs,
+                    ),
+                    None => EvalInput::Unknown {
+                        reason: "RPC never observed".to_owned(),
+                    },
+                }
+            }
+            (SubjectKind::Node, "node.head_subscription_disconnected") => {
+                match self
+                    .block_states
+                    .get(subject_key)
+                    .and_then(|row| row.updated_at.as_deref())
+                {
+                    Some(updated_at) => {
+                        let age = age_secs(Some(updated_at), now).unwrap_or(i64::MAX);
+                        known(age as f64, format!("block stream silent for {}s", age))
+                    }
+                    None => EvalInput::Unknown {
+                        reason: "No block history observed".to_owned(),
+                    },
+                }
+            }
+            (SubjectKind::Node, "node.observation_stale") => {
+                match self.node_max_value_received_at.get(subject_key) {
+                    Some(received_at) => {
+                        let age = age_secs(Some(received_at.as_str()), now).unwrap_or(i64::MAX);
+                        known(age as f64, format!("last observation {}s ago", age))
+                    }
+                    None => EvalInput::Unknown {
+                        reason: "Node never observed".to_owned(),
+                    },
+                }
+            }
+            (SubjectKind::Node, "node.process_not_running") => {
+                match self
+                    .components
+                    .get(&(subject_key.to_owned(), "process".to_owned()))
+                {
+                    Some(row) => component_input(
+                        (
+                            Some(row.state.clone()),
+                            row.error_code.clone(),
+                            row.error_message.clone(),
+                            row.observation_at.clone(),
+                        ),
+                        now,
+                        stale_after_secs,
+                    ),
+                    None => EvalInput::Unknown {
+                        reason: "Process never observed".to_owned(),
+                    },
+                }
+            }
+            (SubjectKind::Node, "node.block_stalled") => {
+                if let Some(stale) = self.lag_withheld_by_currency(subject_key, now) {
+                    return stale;
+                }
+                let Some(row) = self.block_states.get(subject_key) else {
+                    return EvalInput::Unknown {
+                        reason: "No block history observed".to_owned(),
+                    };
+                };
+                if let Some(age) = age_secs(row.observed_at.as_deref(), now)
+                    && age > stale_after_secs
+                {
+                    return EvalInput::Stale {
+                        value: 0.0,
+                        age_secs: age,
+                        detail: format!("block head evidence is {age}s old"),
+                    };
+                }
+                let Some(network_key) = self.node_networks.get(subject_key) else {
+                    return EvalInput::Unknown {
+                        reason: "Node has no registered Network".to_owned(),
+                    };
+                };
+                let Some(node_head) = row.current_head else {
+                    return EvalInput::Unknown {
+                        reason: "No node head observed".to_owned(),
+                    };
+                };
+                match self.network_reference_heads.get(network_key).copied() {
+                    Some(reference_head) => {
+                        let lag = reference_head.saturating_sub(node_head);
+                        known(
+                            lag as f64,
+                            format!(
+                                "node head {node_head} is {lag} blocks behind the observed reference head {reference_head}"
+                            ),
+                        )
+                    }
+                    None => EvalInput::Unknown {
+                        reason: "No Network reference head observed".to_owned(),
+                    },
+                }
+            }
+            (SubjectKind::Node, "node.sync_lag") => {
+                if let Some(stale) = self.lag_withheld_by_currency(subject_key, now) {
+                    return stale;
+                }
+                let row = self
+                    .components
+                    .get(&(subject_key.to_owned(), "sync".to_owned()))
+                    .map(|s| {
+                        let c = self.chain_obs.get(subject_key);
+                        (
+                            Some(s.state.clone()),
+                            c.and_then(|c| c.syncing),
+                            c.and_then(|c| c.current_block),
+                            c.and_then(|c| c.highest_block),
+                            s.observation_at.clone(),
+                        )
+                    });
+                sync_lag_input(row, now, stale_after_secs)
+            }
+            (SubjectKind::Node, "node.network_identity_mismatch") => {
+                let row = self
+                    .components
+                    .get(&(subject_key.to_owned(), "network_identity".to_owned()))
+                    .map(|s| {
+                        let c = self.chain_obs.get(subject_key);
+                        (
+                            Some(s.state.clone()),
+                            Some(s.value_revision),
+                            s.observation_at.clone(),
+                            c.and_then(|c| c.network_genesis_hash.clone()),
+                            c.and_then(|c| c.network_chain_id),
+                            c.and_then(|c| c.network_p2p_network_id),
+                            c.and_then(|c| c.network_address_hrp.clone()),
+                        )
+                    });
+                let expected = self
+                    .node_networks
+                    .get(subject_key)
+                    .and_then(|nk| self.networks.get(nk));
+                evaluate_network_identity_rows(row.as_ref(), expected, now, stale_after_secs)
+            }
+            (SubjectKind::Node, "node.consensus_stalled") => {
+                let row = self
+                    .components
+                    .get(&(subject_key.to_owned(), "consensus".to_owned()))
+                    .map(|s| {
+                        let c = self.chain_obs.get(subject_key);
+                        (
+                            Some(s.state.clone()),
+                            s.error_code.clone(),
+                            s.error_message.clone(),
+                            c.and_then(|c| c.consensus_epoch),
+                            c.and_then(|c| c.consensus_view_number),
+                            c.and_then(|c| c.consensus_highest_commit_block),
+                            s.observation_at.clone(),
+                        )
+                    });
+                consensus_input(row, now, stale_after_secs)
+            }
+            (SubjectKind::Host, "host.disk_pressure") => match &self.host_disk {
+                (Some(usage), updated_at) => {
+                    if let Some(age) = age_secs(updated_at.as_deref(), now)
+                        && age > stale_after_secs
+                    {
+                        return EvalInput::Stale {
+                            value: 0.0,
+                            age_secs: age,
+                            detail: format!("disk observation is {age}s old"),
+                        };
+                    }
+                    let percent = usage * 100.0;
+                    known(percent, format!("worst mount at {percent:.1}% usage"))
+                }
+                _ => EvalInput::Unknown {
+                    reason: "No disk mounts observed".to_owned(),
+                },
+            },
+            (SubjectKind::Host, "host.memory_pressure") => match &self.host_memory {
+                Some((Some(used), Some(total), updated_at)) if *total > 0 => {
+                    if let Some(age) = age_secs(updated_at.as_deref(), now)
+                        && age > stale_after_secs
+                    {
+                        return EvalInput::Stale {
+                            value: 0.0,
+                            age_secs: age,
+                            detail: format!("memory observation is {age}s old"),
+                        };
+                    }
+                    let percent = *used as f64 / *total as f64 * 100.0;
+                    known(percent, format!("memory at {percent:.1}% usage"))
+                }
+                _ => EvalInput::Unknown {
+                    reason: "No memory observation".to_owned(),
+                },
+            },
+            _ => EvalInput::Unsupported {
+                reason: format!("rule `{rule_key}` has no v1 input mapping for this subject"),
+            },
+        }
+    }
+}
+
+async fn apply_incident_transitions(
+    executor: &mut sqlx::AnyConnection,
+    subject_kind: SubjectKind,
+    subject_key: &str,
+    effective: &EffectiveRule,
+    input: &EvalInput,
+    transition: &Transition,
+    now: OffsetDateTime,
+) -> Result<EvaluationOutcome, sqlx::Error> {
+    let rule_key = effective.rule_key.as_str();
+    let mut outcome = EvaluationOutcome {
+        state: transition.state.clone(),
+        ..Default::default()
+    };
+    if transition.opens_incident {
+        let sequence: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(sequence), 0) + 1 FROM alert_incidents WHERE rule_key = $1 AND subject_key = $2",
+        )
+        .bind(rule_key)
+        .bind(subject_key)
+        .fetch_one(&mut *executor)
+        .await?;
+        let incident_id = uuid::Uuid::new_v4().to_string();
+        let evidence = evidence_json(input, effective, transition, now);
+        let opened_at = format_rfc3339(now);
+        sqlx::query(
+            "INSERT INTO alert_incidents (incident_id, rule_key, rule_version, subject_kind, subject_key, severity, state, sequence, opened_at, opened_evidence_json) VALUES ($1, $2, $3, $4, $5, $6, 'open', $7, $8, $9)",
+        )
+        .bind(&incident_id)
+        .bind(rule_key)
+        .bind(effective.version)
+        .bind(subject_kind.as_str())
+        .bind(subject_key)
+        .bind(&effective.severity)
+        .bind(sequence)
+        .bind(&opened_at)
+        .bind(&evidence)
+        .execute(&mut *executor)
+        .await?;
+        outcome.changed = true;
+        outcome.opened_incident = Some(incident_id);
+        outcome.transition_severity = Some(effective.severity.clone());
+    }
+    if transition.resolves_incident {
+        let resolved_at = format_rfc3339(now);
+        let evidence = evidence_json(input, effective, transition, now);
+        let result = sqlx::query(
+            "UPDATE alert_incidents SET state = 'resolved', resolved_at = $1, resolved_evidence_json = $2 WHERE rule_key = $3 AND subject_key = $4 AND state = 'open'",
+        )
+        .bind(&resolved_at)
+        .bind(&evidence)
+        .bind(rule_key)
+        .bind(subject_key)
+        .execute(&mut *executor)
+        .await?;
+        if result.rows_affected() > 0 {
+            outcome.changed = true;
+            outcome.resolved_incident = Some(true);
+            outcome.transition_severity = Some(effective.severity.clone());
+        }
+    }
+    Ok(outcome)
+}
+
+async fn flush_rule_state_upserts(
+    executor: &mut sqlx::AnyConnection,
+    upserts: &[RuleStateUpsert<'_>],
+) -> Result<(), sqlx::Error> {
+    for chunk in upserts.chunks(50) {
+        let values = crate::database::row_placeholders(14, chunk.len());
+        let sql = crate::database::number_placeholders(&format!(
+            "INSERT INTO alert_rule_state (rule_key, subject_kind, subject_key, state, since, pending_since, firing_since, recovering_since, input_kind, input_value, input_detail, evidence_json, evaluation_unavailable, last_evaluated_at) VALUES {values} ON CONFLICT(rule_key, subject_key) DO UPDATE SET state=excluded.state, since=excluded.since, pending_since=excluded.pending_since, firing_since=excluded.firing_since, recovering_since=excluded.recovering_since, input_kind=excluded.input_kind, input_value=excluded.input_value, input_detail=excluded.input_detail, evidence_json=excluded.evidence_json, evaluation_unavailable=excluded.evaluation_unavailable, last_evaluated_at=excluded.last_evaluated_at"
+        ));
+        let mut query = sqlx::query(&sql);
+        for row in chunk {
+            query = query
+                .bind(row.rule_key)
+                .bind(row.subject_kind)
+                .bind(row.subject_key)
+                .bind(&row.state)
+                .bind(&row.since)
+                .bind(row.pending_since.as_deref())
+                .bind(row.firing_since.as_deref())
+                .bind(row.recovering_since.as_deref())
+                .bind(row.input_kind)
+                .bind(crate::database::NullableReal(row.input_value))
+                .bind(row.input_detail.as_deref())
+                .bind(&row.evidence)
+                .bind(row.evaluation_unavailable)
+                .bind(&row.last_evaluated_at);
+        }
+        query.execute(&mut *executor).await?;
+    }
+    Ok(())
+}
+
 /// Evaluate every catalog rule against the reporting Agent and its owned
 /// Nodes inside the caller's transaction, and record Notification Events
 /// for Incident transitions in the same transaction (design §8.3).
 pub async fn evaluate_report(
     executor: &mut sqlx::AnyConnection,
-
     agent_id: &str,
     node_ids: &[String],
     channels: &crate::config::NotificationChannels,
     now: OffsetDateTime,
 ) -> Result<usize, AlertError> {
+    let ctx = ReportEvalContext::load(executor, agent_id, node_ids).await?;
+    let now_text = format_rfc3339(now);
     let mut changes = 0usize;
+    let mut upserts: Vec<RuleStateUpsert<'_>> = Vec::new();
+    let mut seen_keys: std::collections::HashSet<(&str, &str)> = std::collections::HashSet::new();
+
     for rule in CATALOG {
-        match rule.subject_kind {
-            SubjectKind::Agent | SubjectKind::Host => {
-                let outcome =
-                    evaluate_rule(executor, rule.key, rule.subject_kind, agent_id, now).await?;
-                record_transition_events(
-                    executor,
-                    &outcome,
-                    rule,
-                    rule.subject_kind,
-                    agent_id,
-                    channels,
-                    now,
-                )
-                .await?;
-                changes += outcome.changed as usize;
-            }
-            SubjectKind::Node => {
-                for node_id in node_ids {
-                    let outcome =
-                        evaluate_rule(executor, rule.key, SubjectKind::Node, node_id, now).await?;
-                    record_transition_events(
-                        executor,
-                        &outcome,
-                        rule,
-                        SubjectKind::Node,
-                        node_id,
-                        channels,
-                        now,
+        let targets: Vec<&str> = match rule.subject_kind {
+            SubjectKind::Agent | SubjectKind::Host => vec![agent_id],
+            SubjectKind::Node => node_ids.iter().map(String::as_str).collect(),
+            _ => continue,
+        };
+        for subject_key in targets {
+            let Some(effective) = ctx.effective_rule(rule.key, rule.subject_kind, subject_key)
+            else {
+                continue;
+            };
+            let existing = ctx
+                .states
+                .get(&(rule.key.to_owned(), subject_key.to_owned()));
+            if !effective.enabled {
+                if existing.is_some_and(|state| state.state == "recovering") {
+                    sqlx::query(
+                        "UPDATE alert_rule_state SET recovering_since = NULL, evaluation_unavailable = 1 \
+                         WHERE rule_key = $1 AND subject_key = $2 AND state = 'recovering'",
                     )
+                    .bind(rule.key)
+                    .bind(subject_key)
+                    .execute(&mut *executor)
                     .await?;
-                    changes += outcome.changed as usize;
                 }
+                continue;
             }
-            _ => {}
+            let input = ctx.extract_input(rule.key, rule.subject_kind, subject_key, now);
+            let default_state;
+            let state = match existing {
+                Some(state) => state,
+                None => {
+                    default_state = RuleState {
+                        state: "normal".to_owned(),
+                        since: now_text.clone(),
+                        pending_since: None,
+                        firing_since: None,
+                        recovering_since: None,
+                        input_kind: "known".to_owned(),
+                        input_value: None,
+                        input_detail: None,
+                        evidence_json: None,
+                        evaluation_unavailable: false,
+                        last_evaluated_at: now_text.clone(),
+                    };
+                    &default_state
+                }
+            };
+            let transition = project_transition(state, &input, &effective.condition, now);
+            let mut outcome = apply_incident_transitions(
+                executor,
+                rule.subject_kind,
+                subject_key,
+                &effective,
+                &input,
+                &transition,
+                now,
+            )
+            .await?;
+            outcome.changed |= transition.state != state.state
+                || transition.evaluation_unavailable != state.evaluation_unavailable;
+            record_transition_events(
+                executor,
+                &outcome,
+                rule,
+                rule.subject_kind,
+                subject_key,
+                channels,
+                now,
+            )
+            .await?;
+            changes += outcome.changed as usize;
+
+            let (input_kind, input_value, input_detail) = match &input {
+                EvalInput::Known { value, detail } => ("known", Some(*value), Some(detail.clone())),
+                EvalInput::Unknown { reason } => ("unknown", None, Some(reason.clone())),
+                EvalInput::Stale { detail, .. } => ("stale", None, Some(detail.clone())),
+                EvalInput::Unsupported { reason } | EvalInput::ProviderUnavailable { reason } => {
+                    ("unsupported", None, Some(reason.clone()))
+                }
+            };
+            if seen_keys.insert((rule.key, subject_key)) {
+                upserts.push(RuleStateUpsert {
+                    rule_key: rule.key,
+                    subject_kind: rule.subject_kind.as_str(),
+                    subject_key,
+                    state: transition.state.clone(),
+                    since: transition.since.clone(),
+                    pending_since: transition.pending_since.clone(),
+                    firing_since: transition.firing_since.clone(),
+                    recovering_since: transition.recovering_since.clone(),
+                    input_kind,
+                    input_value,
+                    input_detail,
+                    evidence: evidence_json(&input, &effective, &transition, now),
+                    evaluation_unavailable: i64::from(transition.evaluation_unavailable),
+                    last_evaluated_at: now_text.clone(),
+                });
+            }
         }
     }
+    flush_rule_state_upserts(executor, &upserts).await?;
     Ok(changes)
 }
 
@@ -4008,5 +4997,108 @@ mod tests {
         .await;
         assert_eq!(input.kind_str(), "stale");
         assert!(!input.fires(0.5));
+    }
+
+    #[tokio::test]
+    async fn evaluate_report_matches_evaluate_rule_with_overrides_disabled_recovery_and_stale_currency()
+     {
+        let (_dir_a, db_a) = crate::test_support::test_database().await;
+        let (_dir_b, db_b) = crate::test_support::test_database().await;
+        let now = OffsetDateTime::from_unix_timestamp(1_767_225_600).unwrap();
+        let fresh = format_rfc3339(now - time::Duration::seconds(5));
+        let stale = format_rfc3339(now - time::Duration::seconds(300));
+        let channels = crate::config::NotificationChannels::default();
+
+        for pool in [db_a.pool(), db_b.pool()] {
+            seed_subject(pool, "agent-1", "node-a").await;
+            set_rpc_state(
+                pool,
+                "agent-1",
+                "node-a",
+                "error",
+                Some(("rpc_err", "down")),
+                now - time::Duration::seconds(5),
+            )
+            .await;
+            sqlx::query("INSERT INTO component_status (agent_id, scope, scope_key, node_id, component_key, state, attempted_at, observed_at, received_at, value_received_at, observation_at, value_observation_at, state_revision, value_revision) VALUES ('agent-1', 'node', 'node-a', 'node-a', 'sync', 'ok', $1, $1, $1, $1, $1, $1, 1, 1)")
+                .bind(&fresh)
+                .execute(pool)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO component_status (agent_id, scope, scope_key, node_id, component_key, state, attempted_at, observed_at, received_at, value_received_at, observation_at, value_observation_at, state_revision, value_revision) VALUES ('agent-1', 'node', 'node-a', 'node-a', 'consensus', 'ok', $1, $1, $1, $1, $1, $1, 1, 1)")
+                .bind(&stale)
+                .execute(pool)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO current_node_chain_observations (node_id, syncing, current_block, highest_block, updated_at) VALUES ('node-a', 1, 100, 500, $1)")
+                .bind(&fresh)
+                .execute(pool)
+                .await
+                .unwrap();
+            // Network override enables custom severity on rpc_unreachable; node override disables process_not_running while recovering.
+            sqlx::query("INSERT INTO alert_rule_overrides (rule_key, scope_kind, scope_value, enabled, severity, condition_json, created_at, updated_at) VALUES ('node.rpc_unreachable', 'network', 'mainnet', 1, 'critical', NULL, $1, $1)")
+                .bind(&fresh)
+                .execute(pool)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO alert_rule_overrides (rule_key, scope_kind, scope_value, enabled, severity, condition_json, created_at, updated_at) VALUES ('node.process_not_running', 'node', 'node-a', 0, NULL, NULL, $1, $1)")
+                .bind(&fresh)
+                .execute(pool)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO alert_rule_state (rule_key, subject_kind, subject_key, state, since, recovering_since, input_kind, evaluation_unavailable, last_evaluated_at) VALUES ('node.process_not_running', 'node', 'node-a', 'recovering', $1, $1, 'known', 0, $1)")
+                .bind(&fresh)
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+
+        let nodes = vec!["node-a".to_owned()];
+        // Reference: single-rule evaluate_rule for every rule/subject.
+        let mut tx_a = crate::database::begin(db_a.pool()).await.unwrap();
+        for rule in CATALOG {
+            match rule.subject_kind {
+                SubjectKind::Agent | SubjectKind::Host => {
+                    evaluate_rule(&mut tx_a, rule.key, rule.subject_kind, "agent-1", now)
+                        .await
+                        .unwrap();
+                }
+                SubjectKind::Node => {
+                    evaluate_rule(&mut tx_a, rule.key, SubjectKind::Node, "node-a", now)
+                        .await
+                        .unwrap();
+                }
+                _ => {}
+            }
+        }
+        tx_a.commit().await.unwrap();
+
+        // Batched evaluate_report.
+        let mut tx_b = crate::database::begin(db_b.pool()).await.unwrap();
+        evaluate_report(&mut tx_b, "agent-1", &nodes, &channels, now)
+            .await
+            .unwrap();
+        tx_b.commit().await.unwrap();
+
+        let query = "SELECT rule_key, subject_key, state, input_kind, evaluation_unavailable, recovering_since FROM alert_rule_state ORDER BY 1,2";
+        let rows_a: Vec<(String, String, String, String, i64, Option<String>)> =
+            sqlx::query_as(query).fetch_all(db_a.pool()).await.unwrap();
+        let rows_b: Vec<(String, String, String, String, i64, Option<String>)> =
+            sqlx::query_as(query).fetch_all(db_b.pool()).await.unwrap();
+        assert_eq!(rows_a, rows_b);
+        assert!(
+            rows_b
+                .iter()
+                .any(|(rk, _, _, kind, _, _)| rk == "node.sync_lag" && kind == "stale"),
+            "stale consensus must withhold sync_lag"
+        );
+        assert!(
+            rows_b.iter().any(
+                |(rk, _, _, _, unavail, rec)| rk == "node.process_not_running"
+                    && *unavail == 1
+                    && rec.is_none()
+            ),
+            "disabled node override must invalidate recovering window"
+        );
     }
 }

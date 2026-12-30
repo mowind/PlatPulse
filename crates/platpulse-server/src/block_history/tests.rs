@@ -832,12 +832,13 @@ async fn a_declared_gap_opens_only_its_uncovered_heights() {
 async fn a_failed_admission_rolls_back_with_its_transaction() {
     let history = History::new().await;
     let base = block_base();
-    // The first block opens the bucket; the second one's update aborts.
+    // Abort the batched bucket INSERT after block_summaries have been written
+    // in the same transaction, proving rollback leaves neither behind.
     crate::test_support::install_failure_trigger(
         history.pool(),
         "abort_block_bucket",
         "BEFORE",
-        "UPDATE",
+        "INSERT",
         "node_block_aggregates",
         "injected bucket failure",
     )

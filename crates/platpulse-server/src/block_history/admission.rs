@@ -196,6 +196,11 @@ struct NodeHistory {
     high_watermark: Option<i64>,
     identity_pruned: bool,
     identity_inserted: bool,
+    latest_subscription_head: Option<(i64, String, String)>,
+    added_blocks: i64,
+    added_txs: i64,
+    added_self_seals: i64,
+    max_accepted_height: Option<i64>,
 }
 
 impl NodeHistory {
@@ -227,6 +232,11 @@ impl NodeHistory {
             high_watermark,
             identity_pruned: false,
             identity_inserted: false,
+            latest_subscription_head: None,
+            added_blocks: 0,
+            added_txs: 0,
+            added_self_seals: 0,
+            max_accepted_height: None,
         })
     }
 }
@@ -250,6 +260,7 @@ pub(crate) async fn admit<I: ReportInventory>(
 ) -> Result<BlockAdmission, sqlx::Error> {
     let mut histories: HashMap<NodeId, NodeHistory> = HashMap::new();
     let mut touched = Vec::new();
+    let mut admitted_blocks: Vec<crate::block_aggregates::AcceptedBlockOwned> = Vec::new();
     let mut samples = Vec::with_capacity(report.block_summaries.len());
     let mut identity_contradicted = false;
     #[cfg(test)]
@@ -284,6 +295,7 @@ pub(crate) async fn admit<I: ReportInventory>(
                     received_at,
                     history_at(sample.observed_at),
                     &mut touched,
+                    &mut admitted_blocks,
                     #[cfg(test)]
                     &mut identity_window_deletes,
                 )
@@ -292,6 +304,72 @@ pub(crate) async fn admit<I: ReportInventory>(
         };
         samples.push(outcome);
     }
+
+    // Batch-flush observed_network_heads, block_history_state, and block_aggregates.
+    let mut head_rows: Vec<(String, i64, String, String)> = Vec::new();
+    let mut state_rows: Vec<(String, i64, i64, i64, i64)> = Vec::new();
+    for (node_id, history) in &histories {
+        let node_id_str = node_id.to_string();
+        if let Some((height, block_hash, observed_at)) = &history.latest_subscription_head {
+            head_rows.push((
+                node_id_str.clone(),
+                *height,
+                block_hash.clone(),
+                observed_at.clone(),
+            ));
+        }
+        if history.added_blocks > 0
+            && let Some(max_height) = history.max_accepted_height
+        {
+            state_rows.push((
+                node_id_str,
+                max_height,
+                history.added_blocks,
+                history.added_txs,
+                history.added_self_seals,
+            ));
+        }
+    }
+    head_rows.sort_by(|a, b| a.0.cmp(&b.0));
+    for chunk in head_rows.chunks(100) {
+        let values =
+            std::iter::repeat_n("(?,?,?,?,'unknown','[\\\"subscription\\\"]')", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+        let sql = crate::database::number_placeholders(&format!(
+            "INSERT INTO observed_network_heads (node_id, block_number, block_hash, observed_at, confidence, eligible_sources) VALUES {values} ON CONFLICT(node_id) DO UPDATE SET block_number=excluded.block_number, block_hash=excluded.block_hash, observed_at=excluded.observed_at, confidence=excluded.confidence, eligible_sources=excluded.eligible_sources"
+        ));
+        let mut query = sqlx::query(&sql);
+        for (node_id, height, block_hash, observed_at) in chunk {
+            query = query
+                .bind(node_id)
+                .bind(*height)
+                .bind(block_hash)
+                .bind(observed_at);
+        }
+        query.execute(&mut **tx).await?;
+    }
+    state_rows.sort_by(|a, b| a.0.cmp(&b.0));
+    for chunk in state_rows.chunks(80) {
+        let values = crate::database::row_placeholders(7, chunk.len());
+        let sql = crate::database::number_placeholders(&format!(
+            "INSERT INTO block_history_state (node_id, historical_high_watermark, cumulative_block_count, cumulative_transaction_count, cumulative_self_seal_count, last_accepted_summary_at, updated_at) VALUES {values} ON CONFLICT(node_id) DO UPDATE SET historical_high_watermark=CASE WHEN block_history_state.historical_high_watermark >= excluded.historical_high_watermark THEN block_history_state.historical_high_watermark ELSE excluded.historical_high_watermark END, cumulative_block_count=block_history_state.cumulative_block_count + excluded.cumulative_block_count, cumulative_transaction_count=block_history_state.cumulative_transaction_count + excluded.cumulative_transaction_count, cumulative_self_seal_count=block_history_state.cumulative_self_seal_count + excluded.cumulative_self_seal_count, last_accepted_summary_at=excluded.last_accepted_summary_at, updated_at=excluded.updated_at"
+        ));
+        let mut query = sqlx::query(&sql);
+        for (node_id, max_height, added_blocks, added_txs, added_self_seals) in chunk {
+            query = query
+                .bind(node_id)
+                .bind(*max_height)
+                .bind(*added_blocks)
+                .bind(*added_txs)
+                .bind(*added_self_seals)
+                .bind(received_at)
+                .bind(received_at);
+        }
+        query.execute(&mut **tx).await?;
+    }
+    crate::block_aggregates::record_accepted_blocks_batch(tx, &admitted_blocks, received_at)
+        .await?;
 
     let mut nodes_to_trim: Vec<String> = histories
         .iter()
@@ -395,6 +473,7 @@ pub(crate) async fn admit<I: ReportInventory>(
 }
 
 /// Judge one sample of an admitted Node and, when it is admitted, write it.
+#[cfg_attr(test, allow(clippy::too_many_arguments))]
 async fn admit_sample(
     tx: &mut Transaction<'_, Any>,
     sample: &BlockSummary,
@@ -402,6 +481,7 @@ async fn admit_sample(
     received_at: &str,
     observed_at: Rfc3339,
     touched: &mut Vec<TouchedRange>,
+    admitted_blocks: &mut Vec<crate::block_aggregates::AcceptedBlockOwned>,
     #[cfg(test)] identity_window_deletes: &mut usize,
 ) -> Result<BlockOutcome, sqlx::Error> {
     let node_id = sample.node_id.to_string();
@@ -452,40 +532,35 @@ async fn admit_sample(
 
     // Only the live subscription reports the head; a backfilled hole lies
     // below it and must never move the observed network head backwards.
+    let observed_at_str = observed_at.to_string();
     if sample.source == BlockSource::Subscription {
-        sqlx::query("INSERT INTO observed_network_heads (node_id, block_number, block_hash, observed_at, confidence, eligible_sources) VALUES ($1, $2, $3, $4, 'unknown', '[\\\"subscription\\\"]') ON CONFLICT(node_id) DO UPDATE SET block_number=excluded.block_number, block_hash=excluded.block_hash, observed_at=excluded.observed_at, confidence=excluded.confidence, eligible_sources=excluded.eligible_sources")
-            .bind(&node_id).bind(height).bind(sample.block_hash.to_string()).bind(observed_at.to_string()).execute(&mut **tx).await?;
+        history.latest_subscription_head = Some((
+            height,
+            sample.block_hash.to_string(),
+            observed_at_str.clone(),
+        ));
     }
-    // last_accepted_summary_at is the durable proof that this Node's history
-    // was accepted again (ADR 0011 decision 4). The Admin refusal diagnosis
-    // compares its newest Server-authored gap against it, so the diagnosis
-    // clears when history resumes and stays clear after retention ages the raw
-    // Block Summary rows out; updated_at cannot serve that purpose because the
-    // current-head projection writes it on every Report.
-    sqlx::query("INSERT INTO block_history_state (node_id, historical_high_watermark, cumulative_block_count, cumulative_transaction_count, cumulative_self_seal_count, last_accepted_summary_at, updated_at) VALUES ($1, $2, 1, $3, $4, $5, $6) ON CONFLICT(node_id) DO UPDATE SET historical_high_watermark=CASE WHEN block_history_state.historical_high_watermark >= excluded.historical_high_watermark THEN block_history_state.historical_high_watermark ELSE excluded.historical_high_watermark END, cumulative_block_count=block_history_state.cumulative_block_count + 1, cumulative_transaction_count=block_history_state.cumulative_transaction_count + excluded.cumulative_transaction_count, cumulative_self_seal_count=block_history_state.cumulative_self_seal_count + excluded.cumulative_self_seal_count, last_accepted_summary_at=excluded.last_accepted_summary_at, updated_at=excluded.updated_at")
-        .bind(&node_id).bind(height).bind(sample.transaction_count as i64)
-        .bind((sample.attribution.seal_signer_match == SealSignerMatch::SignerSelf) as i64).bind(received_at).bind(received_at).execute(&mut **tx).await?;
+    history.added_blocks += 1;
+    history.added_txs += sample.transaction_count as i64;
+    history.added_self_seals +=
+        i64::from(sample.attribution.seal_signer_match == SealSignerMatch::SignerSelf);
+    history.max_accepted_height = Some(
+        history
+            .max_accepted_height
+            .map_or(height, |mark| mark.max(height)),
+    );
     history.high_watermark = Some(
         history
             .high_watermark
             .map_or(height, |mark| mark.max(height)),
     );
-    // The block tiers advance exactly where the cumulative counters do: only
-    // for a Block Summary this transaction has just inserted, so Block history
-    // dedup decides for both.
-    let observed_at = observed_at.to_string();
-    crate::block_aggregates::record_accepted_block(
-        tx,
-        crate::block_aggregates::AcceptedBlock {
-            node_id: &node_id,
-            block_number: height,
-            block_timestamp_ms: sample.block_timestamp_ms as i64,
-            observed_at: &observed_at,
-            transaction_count: sample.transaction_count as i64,
-        },
-        received_at,
-    )
-    .await?;
+    admitted_blocks.push(crate::block_aggregates::AcceptedBlockOwned {
+        node_id,
+        block_number: height,
+        block_timestamp_ms: sample.block_timestamp_ms as i64,
+        observed_at: observed_at_str,
+        transaction_count: sample.transaction_count as i64,
+    });
     Ok(BlockOutcome::Accepted)
 }
 

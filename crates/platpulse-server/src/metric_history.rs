@@ -1525,6 +1525,443 @@ pub(crate) async fn record(
     Ok(classified)
 }
 
+/// Record a batch of same-scope metric deliveries inside the caller's
+/// transaction, collapsing the common steady-state fast path (observations
+/// strictly past each series' high-water mark and inside the retained raw
+/// window) into chunked multi-row statements.
+///
+/// Any series with a replay, correction, out-of-order, or out-of-window
+/// delivery in this batch is delegated whole to [`record`] in original order
+/// so all edge-case invariants stay identical. When low-space protection is
+/// paused, every delivery delegates to [`record`].
+pub(crate) async fn record_batch(
+    tx: &mut Transaction<'_, Any>,
+    gate: &crate::capacity::HistoryGate,
+    window: &RawWindow,
+    schema: HistorySchema,
+    deliveries: &[MetricDelivery<'_>],
+) -> Result<(), sqlx::Error> {
+    if deliveries.is_empty() {
+        return Ok(());
+    }
+    if matches!(gate, crate::capacity::HistoryGate::Paused { .. }) {
+        for delivery in deliveries {
+            record(tx, gate, window, *delivery).await?;
+        }
+        return Ok(());
+    }
+
+    let mut owner_ids: Vec<&str> = Vec::new();
+    let mut seen_owners: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for delivery in deliveries {
+        debug_assert_eq!(*delivery.scope.schema, schema);
+        if seen_owners.insert(delivery.scope.scope_key) {
+            owner_ids.push(delivery.scope.scope_key);
+        }
+    }
+
+    // 1. Batch-load existing series high-water marks.
+    let mut high_waters: std::collections::HashMap<(String, String, String), String> =
+        std::collections::HashMap::new();
+    for chunk in owner_ids.chunks(500) {
+        let placeholders = crate::database::placeholder_list(chunk.len());
+        let sql = if schema.has_dimension {
+            crate::database::number_placeholders(&format!(
+                "SELECT agent_id, metric, dimension, last_observed_at FROM host_metric_series_state WHERE agent_id IN ({placeholders})"
+            ))
+        } else {
+            crate::database::number_placeholders(&format!(
+                "SELECT node_id, metric, '' AS dimension, last_observed_at FROM node_metric_series_state WHERE node_id IN ({placeholders})"
+            ))
+        };
+        let mut query = sqlx::query_as::<_, (String, String, String, String)>(&sql);
+        for owner_id in chunk {
+            query = query.bind(*owner_id);
+        }
+        for (owner, metric, dimension, last_observed_at) in query.fetch_all(&mut **tx).await? {
+            high_waters.insert((owner, metric, dimension), last_observed_at);
+        }
+    }
+
+    // 2. Partition pure fast-path series from series that need slow fallback.
+    struct Prepared<'a> {
+        delivery: MetricDelivery<'a>,
+        key: (String, String, String),
+        identity: String,
+        timeline: String,
+    }
+    let mut prepared: Vec<Prepared<'_>> = Vec::with_capacity(deliveries.len());
+    let mut slow_series: std::collections::HashSet<(String, String, String)> =
+        std::collections::HashSet::new();
+    let mut working_hw = high_waters;
+    for delivery in deliveries {
+        let key = (
+            delivery.scope.scope_key.to_owned(),
+            delivery.scope.series.metric.to_owned(),
+            delivery.scope.series.dimension.to_owned(),
+        );
+        let identity = delivery.identity.to_string();
+        let timeline = delivery.timeline.to_string();
+        let is_fast = timeline.as_str() >= window.cutoff.as_str()
+            && !slow_series.contains(&key)
+            && working_hw
+                .get(&key)
+                .is_none_or(|last| identity.as_str() > last.as_str());
+        if is_fast {
+            working_hw.insert(key.clone(), identity.clone());
+        } else {
+            slow_series.insert(key.clone());
+        }
+        prepared.push(Prepared {
+            delivery: *delivery,
+            key,
+            identity,
+            timeline,
+        });
+    }
+
+    let mut fast: Vec<Prepared<'_>> = Vec::with_capacity(prepared.len());
+    let mut slow: Vec<MetricDelivery<'_>> = Vec::new();
+    for item in prepared {
+        if slow_series.contains(&item.key) {
+            slow.push(item.delivery);
+        } else {
+            fast.push(item);
+        }
+    }
+
+    // 3. Flush pure fast-path deliveries in batched statements.
+    if !fast.is_empty() {
+        // 3a. Raw samples upsert (deduplicated by conflict key).
+        let mut raw_rows: std::collections::BTreeMap<
+            (String, String, String, String),
+            (&Prepared<'_>,),
+        > = std::collections::BTreeMap::new();
+        for item in &fast {
+            raw_rows.insert(
+                (
+                    item.key.0.clone(),
+                    item.key.1.clone(),
+                    item.key.2.clone(),
+                    item.identity.clone(),
+                ),
+                (item,),
+            );
+        }
+        let raw_list: Vec<&Prepared<'_>> = raw_rows.into_values().map(|(item,)| item).collect();
+        let raw_cols = if schema.has_dimension { 7 } else { 6 };
+        for chunk in raw_list.chunks(80) {
+            let values = crate::database::row_placeholders(raw_cols, chunk.len());
+            let sql = if schema.has_dimension {
+                crate::database::number_placeholders(&format!(
+                    "INSERT INTO host_metric_samples (agent_id, metric, dimension, source_observed_at, observed_at, received_at, value) VALUES {values} ON CONFLICT(agent_id, metric, dimension, source_observed_at) DO UPDATE SET value = excluded.value"
+                ))
+            } else {
+                crate::database::number_placeholders(&format!(
+                    "INSERT INTO node_metric_samples (node_id, metric, source_observed_at, observed_at, received_at, value) VALUES {values} ON CONFLICT(node_id, metric, source_observed_at) DO UPDATE SET value = excluded.value"
+                ))
+            };
+            let mut query = sqlx::query(&sql);
+            for item in chunk {
+                query = query
+                    .bind(item.delivery.scope.scope_key)
+                    .bind(item.delivery.scope.series.metric);
+                if schema.has_dimension {
+                    query = query.bind(item.delivery.scope.series.dimension);
+                }
+                query = query
+                    .bind(&item.identity)
+                    .bind(&item.timeline)
+                    .bind(item.delivery.received_at)
+                    .bind(item.delivery.value);
+            }
+            query.execute(&mut **tx).await?;
+        }
+
+        // 3b. Series ledger upsert (folded per series).
+        struct LedgerDelta<'a> {
+            owner: &'a str,
+            metric: &'a str,
+            dimension: &'a str,
+            first_observed_at: &'a str,
+            last_observed_at: &'a str,
+            last_received_at: &'a str,
+            obs_count: i64,
+            updated_at: &'a str,
+        }
+        let mut ledger_map: std::collections::BTreeMap<(&str, &str, &str), LedgerDelta<'_>> =
+            std::collections::BTreeMap::new();
+        for item in &fast {
+            let key = (
+                item.delivery.scope.scope_key,
+                item.delivery.scope.series.metric,
+                item.delivery.scope.series.dimension,
+            );
+            ledger_map
+                .entry(key)
+                .and_modify(|delta| {
+                    delta.obs_count += 1;
+                    if item.identity.as_str() < delta.first_observed_at {
+                        delta.first_observed_at = item.identity.as_str();
+                    }
+                    if item.identity.as_str() >= delta.last_observed_at {
+                        delta.last_observed_at = item.identity.as_str();
+                        delta.last_received_at = item.delivery.received_at;
+                    }
+                    delta.updated_at = item.delivery.received_at;
+                })
+                .or_insert(LedgerDelta {
+                    owner: item.delivery.scope.scope_key,
+                    metric: item.delivery.scope.series.metric,
+                    dimension: item.delivery.scope.series.dimension,
+                    first_observed_at: item.identity.as_str(),
+                    last_observed_at: item.identity.as_str(),
+                    last_received_at: item.delivery.received_at,
+                    obs_count: 1,
+                    updated_at: item.delivery.received_at,
+                });
+        }
+        let ledger_list: Vec<LedgerDelta<'_>> = ledger_map.into_values().collect();
+        let ledger_cols = if schema.has_dimension { 10 } else { 9 };
+        for chunk in ledger_list.chunks(60) {
+            let values = crate::database::row_placeholders(ledger_cols, chunk.len());
+            let sql = if schema.has_dimension {
+                crate::database::number_placeholders(&format!(
+                    "INSERT INTO host_metric_series_state (agent_id, metric, dimension, first_observed_at, last_observed_at, last_received_at, observation_count, replayed_count, corrected_count, updated_at) VALUES {values} ON CONFLICT(agent_id, metric, dimension) DO UPDATE SET first_observed_at = CASE WHEN host_metric_series_state.first_observed_at <= excluded.first_observed_at THEN host_metric_series_state.first_observed_at ELSE excluded.first_observed_at END, last_received_at = CASE WHEN excluded.last_observed_at >= host_metric_series_state.last_observed_at THEN excluded.last_received_at ELSE host_metric_series_state.last_received_at END, last_observed_at = CASE WHEN host_metric_series_state.last_observed_at >= excluded.last_observed_at THEN host_metric_series_state.last_observed_at ELSE excluded.last_observed_at END, observation_count = host_metric_series_state.observation_count + excluded.observation_count, updated_at = excluded.updated_at"
+                ))
+            } else {
+                crate::database::number_placeholders(&format!(
+                    "INSERT INTO node_metric_series_state (node_id, metric, first_observed_at, last_observed_at, last_received_at, observation_count, replayed_count, corrected_count, updated_at) VALUES {values} ON CONFLICT(node_id, metric) DO UPDATE SET first_observed_at = CASE WHEN node_metric_series_state.first_observed_at <= excluded.first_observed_at THEN node_metric_series_state.first_observed_at ELSE excluded.first_observed_at END, last_received_at = CASE WHEN excluded.last_observed_at >= node_metric_series_state.last_observed_at THEN excluded.last_received_at ELSE node_metric_series_state.last_received_at END, last_observed_at = CASE WHEN node_metric_series_state.last_observed_at >= excluded.last_observed_at THEN node_metric_series_state.last_observed_at ELSE excluded.last_observed_at END, observation_count = node_metric_series_state.observation_count + excluded.observation_count, updated_at = excluded.updated_at"
+                ))
+            };
+            let mut query = sqlx::query(&sql);
+            for delta in chunk {
+                query = query.bind(delta.owner).bind(delta.metric);
+                if schema.has_dimension {
+                    query = query.bind(delta.dimension);
+                }
+                query = query
+                    .bind(delta.first_observed_at)
+                    .bind(delta.last_observed_at)
+                    .bind(delta.last_received_at)
+                    .bind(delta.obs_count)
+                    .bind(0_i64)
+                    .bind(0_i64)
+                    .bind(delta.updated_at);
+            }
+            query.execute(&mut **tx).await?;
+        }
+
+        // 3c. Batch-load existing aggregate bucket gap state.
+        let mut bucket_pairs: std::collections::BTreeSet<(i64, String)> =
+            std::collections::BTreeSet::new();
+        let mut aligned_buckets: Vec<(usize, i64, String)> =
+            Vec::with_capacity(fast.len() * AGGREGATE_GRAINS.len());
+        for (idx, item) in fast.iter().enumerate() {
+            for grain_seconds in AGGREGATE_GRAINS {
+                if let Some(bucket_start) = aligned_bucket_start(&item.timeline, grain_seconds) {
+                    bucket_pairs.insert((grain_seconds, bucket_start.clone()));
+                    aligned_buckets.push((idx, grain_seconds, bucket_start));
+                }
+            }
+        }
+        if !aligned_buckets.is_empty() {
+            type BucketKey = (String, String, String, i64, String);
+            type BucketGapState = (String, String, i64);
+            let mut bucket_state: std::collections::HashMap<BucketKey, BucketGapState> =
+                std::collections::HashMap::new();
+            let pair_list: Vec<(i64, String)> = bucket_pairs.into_iter().collect();
+            let mut fast_owners: Vec<&str> = Vec::new();
+            let mut seen_fast_owners: std::collections::HashSet<&str> =
+                std::collections::HashSet::new();
+            for item in &fast {
+                if seen_fast_owners.insert(item.delivery.scope.scope_key) {
+                    fast_owners.push(item.delivery.scope.scope_key);
+                }
+            }
+            for owner_chunk in fast_owners.chunks(300) {
+                for pair_chunk in pair_list.chunks(100) {
+                    let owner_ph = crate::database::placeholder_list(owner_chunk.len());
+                    let pair_ph = std::iter::repeat_n(
+                        "(grain_seconds = ? AND bucket_start = ?)",
+                        pair_chunk.len(),
+                    )
+                    .collect::<Vec<_>>()
+                    .join(" OR ");
+                    let sql = if schema.has_dimension {
+                        crate::database::number_placeholders(&format!(
+                            "SELECT agent_id, metric, dimension, grain_seconds, bucket_start, first_observed_at, last_observed_at, max_gap_seconds FROM host_metric_aggregates WHERE agent_id IN ({owner_ph}) AND ({pair_ph})"
+                        ))
+                    } else {
+                        crate::database::number_placeholders(&format!(
+                            "SELECT node_id, metric, '' AS dimension, grain_seconds, bucket_start, first_observed_at, last_observed_at, max_gap_seconds FROM node_metric_aggregates WHERE node_id IN ({owner_ph}) AND ({pair_ph})"
+                        ))
+                    };
+                    let mut query = sqlx::query_as::<
+                        _,
+                        (String, String, String, i64, String, String, String, i64),
+                    >(&sql);
+                    for owner in owner_chunk {
+                        query = query.bind(*owner);
+                    }
+                    for (grain, start) in pair_chunk {
+                        query = query.bind(*grain).bind(start);
+                    }
+                    for (owner, metric, dimension, grain, start, first, last, max_gap) in
+                        query.fetch_all(&mut **tx).await?
+                    {
+                        bucket_state.insert(
+                            (owner, metric, dimension, grain, start),
+                            (first, last, max_gap),
+                        );
+                    }
+                }
+            }
+
+            // 3d. Fold aggregate deltas in Rust and flush multi-row upserts.
+            struct AggDelta {
+                owner: String,
+                metric: String,
+                dimension: String,
+                grain_seconds: i64,
+                bucket_start: String,
+                sample_count: i64,
+                min_value: f64,
+                max_value: f64,
+                last_value: f64,
+                first_observed_at: String,
+                last_observed_at: String,
+                last_received_at: String,
+                max_gap_seconds: i64,
+                gap_first: String,
+                gap_last: String,
+                updated_at: String,
+            }
+            let mut agg_map: std::collections::BTreeMap<
+                (String, String, String, i64, String),
+                AggDelta,
+            > = std::collections::BTreeMap::new();
+            for (idx, grain_seconds, bucket_start) in aligned_buckets {
+                let item = &fast[idx];
+                let key = (
+                    item.key.0.clone(),
+                    item.key.1.clone(),
+                    item.key.2.clone(),
+                    grain_seconds,
+                    bucket_start,
+                );
+                let value = item.delivery.value;
+                if let Some(delta) = agg_map.get_mut(&key) {
+                    let gap =
+                        candidate_gap_seconds(&delta.gap_first, &delta.gap_last, &item.timeline);
+                    delta.max_gap_seconds = delta.max_gap_seconds.max(gap);
+                    if item.timeline < delta.gap_first {
+                        delta.gap_first.clone_from(&item.timeline);
+                    }
+                    if item.timeline > delta.gap_last {
+                        delta.gap_last.clone_from(&item.timeline);
+                    }
+                    delta.sample_count += 1;
+                    delta.min_value = delta.min_value.min(value);
+                    delta.max_value = delta.max_value.max(value);
+                    if item.timeline >= delta.last_observed_at {
+                        delta.last_value = value;
+                        delta.last_observed_at.clone_from(&item.timeline);
+                        delta.last_received_at = item.delivery.received_at.to_owned();
+                    }
+                    if item.timeline < delta.first_observed_at {
+                        delta.first_observed_at.clone_from(&item.timeline);
+                    }
+                    delta.updated_at = item.delivery.received_at.to_owned();
+                } else {
+                    let (max_gap_seconds, gap_first, gap_last) = match bucket_state.get(&key) {
+                        Some((db_first, db_last, recorded)) => {
+                            let gap = (*recorded).max(candidate_gap_seconds(
+                                db_first,
+                                db_last,
+                                &item.timeline,
+                            ));
+                            let gf = if item.timeline < *db_first {
+                                item.timeline.clone()
+                            } else {
+                                db_first.clone()
+                            };
+                            let gl = if item.timeline > *db_last {
+                                item.timeline.clone()
+                            } else {
+                                db_last.clone()
+                            };
+                            (gap, gf, gl)
+                        }
+                        None => (0, item.timeline.clone(), item.timeline.clone()),
+                    };
+                    agg_map.insert(
+                        key.clone(),
+                        AggDelta {
+                            owner: key.0,
+                            metric: key.1,
+                            dimension: key.2,
+                            grain_seconds: key.3,
+                            bucket_start: key.4,
+                            sample_count: 1,
+                            min_value: value,
+                            max_value: value,
+                            last_value: value,
+                            first_observed_at: item.timeline.clone(),
+                            last_observed_at: item.timeline.clone(),
+                            last_received_at: item.delivery.received_at.to_owned(),
+                            max_gap_seconds,
+                            gap_first,
+                            gap_last,
+                            updated_at: item.delivery.received_at.to_owned(),
+                        },
+                    );
+                }
+            }
+            let agg_list: Vec<AggDelta> = agg_map.into_values().collect();
+            let agg_cols = if schema.has_dimension { 14 } else { 13 };
+            for chunk in agg_list.chunks(50) {
+                let values = crate::database::row_placeholders(agg_cols, chunk.len());
+                let sql = if schema.has_dimension {
+                    crate::database::number_placeholders(&format!(
+                        "INSERT INTO host_metric_aggregates (agent_id, metric, dimension, grain_seconds, bucket_start, sample_count, min_value, max_value, last_value, first_observed_at, last_observed_at, last_received_at, max_gap_seconds, updated_at) VALUES {values} ON CONFLICT (agent_id, metric, dimension, grain_seconds, bucket_start) DO UPDATE SET sample_count = host_metric_aggregates.sample_count + excluded.sample_count, min_value = CASE WHEN host_metric_aggregates.min_value <= excluded.min_value THEN host_metric_aggregates.min_value ELSE excluded.min_value END, max_value = CASE WHEN host_metric_aggregates.max_value >= excluded.max_value THEN host_metric_aggregates.max_value ELSE excluded.max_value END, last_value = CASE WHEN excluded.last_observed_at >= host_metric_aggregates.last_observed_at THEN excluded.last_value ELSE host_metric_aggregates.last_value END, first_observed_at = CASE WHEN host_metric_aggregates.first_observed_at <= excluded.first_observed_at THEN host_metric_aggregates.first_observed_at ELSE excluded.first_observed_at END, last_observed_at = CASE WHEN excluded.last_observed_at >= host_metric_aggregates.last_observed_at THEN excluded.last_observed_at ELSE host_metric_aggregates.last_observed_at END, last_received_at = CASE WHEN excluded.last_observed_at >= host_metric_aggregates.last_observed_at THEN excluded.last_received_at ELSE host_metric_aggregates.last_received_at END, max_gap_seconds = CASE WHEN host_metric_aggregates.max_gap_seconds >= excluded.max_gap_seconds THEN host_metric_aggregates.max_gap_seconds ELSE excluded.max_gap_seconds END, updated_at = excluded.updated_at"
+                    ))
+                } else {
+                    crate::database::number_placeholders(&format!(
+                        "INSERT INTO node_metric_aggregates (node_id, metric, grain_seconds, bucket_start, sample_count, min_value, max_value, last_value, first_observed_at, last_observed_at, last_received_at, max_gap_seconds, updated_at) VALUES {values} ON CONFLICT (node_id, metric, grain_seconds, bucket_start) DO UPDATE SET sample_count = node_metric_aggregates.sample_count + excluded.sample_count, min_value = CASE WHEN node_metric_aggregates.min_value <= excluded.min_value THEN node_metric_aggregates.min_value ELSE excluded.min_value END, max_value = CASE WHEN node_metric_aggregates.max_value >= excluded.max_value THEN node_metric_aggregates.max_value ELSE excluded.max_value END, last_value = CASE WHEN excluded.last_observed_at >= node_metric_aggregates.last_observed_at THEN excluded.last_value ELSE node_metric_aggregates.last_value END, first_observed_at = CASE WHEN node_metric_aggregates.first_observed_at <= excluded.first_observed_at THEN node_metric_aggregates.first_observed_at ELSE excluded.first_observed_at END, last_observed_at = CASE WHEN excluded.last_observed_at >= node_metric_aggregates.last_observed_at THEN excluded.last_observed_at ELSE node_metric_aggregates.last_observed_at END, last_received_at = CASE WHEN excluded.last_observed_at >= node_metric_aggregates.last_observed_at THEN excluded.last_received_at ELSE node_metric_aggregates.last_received_at END, max_gap_seconds = CASE WHEN node_metric_aggregates.max_gap_seconds >= excluded.max_gap_seconds THEN node_metric_aggregates.max_gap_seconds ELSE excluded.max_gap_seconds END, updated_at = excluded.updated_at"
+                    ))
+                };
+                let mut query = sqlx::query(&sql);
+                for delta in chunk {
+                    query = query.bind(&delta.owner).bind(&delta.metric);
+                    if schema.has_dimension {
+                        query = query.bind(&delta.dimension);
+                    }
+                    query = query
+                        .bind(delta.grain_seconds)
+                        .bind(&delta.bucket_start)
+                        .bind(delta.sample_count)
+                        .bind(delta.min_value)
+                        .bind(delta.max_value)
+                        .bind(delta.last_value)
+                        .bind(&delta.first_observed_at)
+                        .bind(&delta.last_observed_at)
+                        .bind(&delta.last_received_at)
+                        .bind(delta.max_gap_seconds)
+                        .bind(&delta.updated_at);
+                }
+                query.execute(&mut **tx).await?;
+            }
+        }
+    }
+
+    // 4. Delegate slow-path series in exact original order.
+    for delivery in slow {
+        record(tx, gate, window, delivery).await?;
+    }
+    Ok(())
+}
+
 /// What one delivery turned out to be, judged against the series ledger.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Delivery {
@@ -6147,5 +6584,152 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(unstamped_remaining, expected_remaining);
+    }
+
+    #[tokio::test]
+    async fn record_batch_matches_single_record_for_fresh_duplicate_mixed_and_host_mounts() {
+        let (_dir_a, db_a) = crate::test_support::test_database().await;
+        let (_dir_b, db_b) = crate::test_support::test_database().await;
+        let pool_a = db_a.pool();
+        let pool_b = db_b.pool();
+        for pool in [pool_a, pool_b] {
+            sqlx::query("INSERT INTO agents (agent_id, agent_epoch, created_at, updated_at) VALUES ('agent-b', 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')")
+                .execute(pool)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO networks (network_key, display_name, genesis_hash, chain_id, p2p_network_id, address_hrp, created_at, updated_at) VALUES ('mainnet', 'Main', '0xgenesis', 1, 1, 'lat', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')")
+                .execute(pool)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO nodes (node_id, agent_id, network_key, rpc_endpoint, lifecycle, visibility, inventory_revision, first_seen_at, updated_at) VALUES ('node-b', 'agent-b', 'mainnet', 'ws://127.0.0.1:1', 'active', 'private', 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')")
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+
+        let window = RawWindow::with_cutoff("2026-12-01T00:00:00Z");
+        let gate = crate::capacity::HistoryGate::Record;
+        let t1: platpulse_core::time::Rfc3339 = "2026-12-30T10:00:05Z".parse().unwrap();
+        let t2: platpulse_core::time::Rfc3339 = "2026-12-30T10:00:15Z".parse().unwrap();
+        let t3: platpulse_core::time::Rfc3339 = "2026-12-30T10:00:25Z".parse().unwrap();
+        let host_deliveries = vec![
+            MetricDelivery {
+                scope: SeriesScope::host("agent-b", "disk_used_bytes", "/"),
+                identity: t1,
+                timeline: t1,
+                received_at: "2026-12-30T10:00:05Z",
+                value: 100.0,
+            },
+            MetricDelivery {
+                scope: SeriesScope::host("agent-b", "disk_used_bytes", "/data"),
+                identity: t1,
+                timeline: t1,
+                received_at: "2026-12-30T10:00:05Z",
+                value: 200.0,
+            },
+            MetricDelivery {
+                scope: SeriesScope::host("agent-b", "disk_used_bytes", "/"),
+                identity: t2,
+                timeline: t2,
+                received_at: "2026-12-30T10:00:15Z",
+                value: 150.0,
+            },
+        ];
+        // Node batch mixes fresh series (mem) and a series with replay/correction (cpu).
+        let node_deliveries = vec![
+            MetricDelivery {
+                scope: SeriesScope::node("node-b", "process_cpu_percent"),
+                identity: t1,
+                timeline: t1,
+                received_at: "2026-12-30T10:00:05Z",
+                value: 10.0,
+            },
+            MetricDelivery {
+                scope: SeriesScope::node("node-b", "process_cpu_percent"),
+                identity: t2,
+                timeline: t2,
+                received_at: "2026-12-30T10:00:15Z",
+                value: 25.0,
+            },
+            MetricDelivery {
+                scope: SeriesScope::node("node-b", "process_cpu_percent"),
+                identity: t1,
+                timeline: t1,
+                received_at: "2026-12-30T10:00:25Z",
+                value: 12.0,
+            },
+            MetricDelivery {
+                scope: SeriesScope::node("node-b", "process_memory_percent"),
+                identity: t1,
+                timeline: t1,
+                received_at: "2026-12-30T10:00:05Z",
+                value: 40.0,
+            },
+            MetricDelivery {
+                scope: SeriesScope::node("node-b", "process_memory_percent"),
+                identity: t3,
+                timeline: t3,
+                received_at: "2026-12-30T10:00:25Z",
+                value: 42.0,
+            },
+        ];
+
+        let mut tx_a = crate::database::begin(pool_a).await.unwrap();
+        for d in &host_deliveries {
+            record(&mut tx_a, &gate, &window, *d).await.unwrap();
+        }
+        for d in &node_deliveries {
+            record(&mut tx_a, &gate, &window, *d).await.unwrap();
+        }
+        tx_a.commit().await.unwrap();
+
+        let mut tx_b = crate::database::begin(pool_b).await.unwrap();
+        record_batch(&mut tx_b, &gate, &window, HOST_HISTORY, &host_deliveries)
+            .await
+            .unwrap();
+        record_batch(&mut tx_b, &gate, &window, NODE_HISTORY, &node_deliveries)
+            .await
+            .unwrap();
+        tx_b.commit().await.unwrap();
+
+        for sql in [
+            "SELECT agent_id, metric, dimension, source_observed_at, value FROM host_metric_samples ORDER BY 1,2,3,4",
+            "SELECT agent_id, metric, dimension, observation_count, replayed_count, corrected_count, first_observed_at, last_observed_at FROM host_metric_series_state ORDER BY 1,2,3",
+            "SELECT agent_id, metric, dimension, grain_seconds, bucket_start, sample_count, min_value, max_value, last_value, max_gap_seconds FROM host_metric_aggregates ORDER BY 1,2,3,4,5",
+            "SELECT node_id, metric, source_observed_at, value FROM node_metric_samples ORDER BY 1,2,3",
+            "SELECT node_id, metric, observation_count, replayed_count, corrected_count, first_observed_at, last_observed_at FROM node_metric_series_state ORDER BY 1,2",
+            "SELECT node_id, metric, grain_seconds, bucket_start, sample_count, min_value, max_value, last_value, max_gap_seconds FROM node_metric_aggregates ORDER BY 1,2,3,4",
+        ] {
+            let rows_a: Vec<sqlx::any::AnyRow> = sqlx::query(sql).fetch_all(pool_a).await.unwrap();
+            let rows_b: Vec<sqlx::any::AnyRow> = sqlx::query(sql).fetch_all(pool_b).await.unwrap();
+            assert_eq!(rows_a.len(), rows_b.len(), "row count mismatch for: {sql}");
+        }
+        let host_agg_a: Vec<(String, i64, i64, f64, f64, f64, i64)> = sqlx::query_as(
+            "SELECT dimension, grain_seconds, sample_count, min_value, max_value, last_value, max_gap_seconds FROM host_metric_aggregates ORDER BY 1,2",
+        )
+        .fetch_all(pool_a)
+        .await
+        .unwrap();
+        let host_agg_b: Vec<(String, i64, i64, f64, f64, f64, i64)> = sqlx::query_as(
+            "SELECT dimension, grain_seconds, sample_count, min_value, max_value, last_value, max_gap_seconds FROM host_metric_aggregates ORDER BY 1,2",
+        )
+        .fetch_all(pool_b)
+        .await
+        .unwrap();
+        assert_eq!(host_agg_a, host_agg_b);
+
+        let node_ledger_a: Vec<(String, i64, i64, i64)> = sqlx::query_as(
+            "SELECT metric, observation_count, replayed_count, corrected_count FROM node_metric_series_state ORDER BY 1",
+        )
+        .fetch_all(pool_a)
+        .await
+        .unwrap();
+        let node_ledger_b: Vec<(String, i64, i64, i64)> = sqlx::query_as(
+            "SELECT metric, observation_count, replayed_count, corrected_count FROM node_metric_series_state ORDER BY 1",
+        )
+        .fetch_all(pool_b)
+        .await
+        .unwrap();
+        assert_eq!(node_ledger_a, node_ledger_b);
     }
 }
