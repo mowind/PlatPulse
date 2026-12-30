@@ -32,6 +32,7 @@ pub(super) struct AgentRow {
     pub(super) active_boot_id: Option<String>,
     pub(super) active_boot_status: String,
     pub(super) last_report_sequence: Option<i64>,
+    pub(super) last_received_at: Option<String>,
     pub(super) last_inventory_revision: i64,
     /// NULL until the Agent has an accepted Inventory.
     pub(super) inventory_sha256: Option<String>,
@@ -97,6 +98,8 @@ pub(super) struct Admission {
     /// Network identity tuples already loaded during Network admission.
     pub(super) registered_networks:
         std::collections::HashMap<String, crate::block_history::RegisteredNetworkIdentity>,
+    /// Existing node owners already loaded during `admit_nodes`.
+    pub(super) preloaded_owners: std::collections::HashMap<String, String>,
 }
 
 /// A storage statement failed while a Report was ingested.
@@ -122,7 +125,10 @@ pub(super) enum InventoryApplied {
     /// (or with a rejected or contradicting one): the source Agent's later
     /// Reports after a completed transfer land here too, and the Report
     /// records one security event for them (design §4.6).
-    Applied { ownership_contradiction: bool },
+    Applied {
+        ownership_contradiction: bool,
+        owned_report_node_ids: Vec<String>,
+    },
     /// A Node's owner changed between admission and projection. The Report
     /// is refused whole so nothing of this decision commits, and the Agent's
     /// retry is judged against the owner it can now see (issue #280).
@@ -144,6 +150,8 @@ impl Admission {
         agent_id: &str,
         report: &AgentReport<I>,
         now_text: &str,
+        cache: &IngestionStateCache,
+        cache_update: &mut PendingIngestionCacheUpdate,
     ) -> Result<InventoryApplied, IngestFailure> {
         if let Some(last) = self.agent.last_report_sequence
             && report.boot_id.to_string()
@@ -160,9 +168,12 @@ impl Admission {
                 .await
                 .map_err(IngestFailure::of("record report sequence gap"))?;
         }
-        let ownership_contradiction = self
+        let (ownership_contradiction, owned_report_node_ids, transferred_nodes) = self
             .resolve_ownership(tx, agent_id, report, now_text)
             .await?;
+        for nid in transferred_nodes {
+            cache_update.evict_relations.push(nid);
+        }
         // Inventory is accepted as a complete set: ownership-refused and
         // purged Nodes reject only their own current and samples and never
         // retire valid siblings. Equal content is unchanged, so a replayed
@@ -229,13 +240,28 @@ impl Admission {
         }
         let relation_items: Vec<(&str, &str, &str)> = admitted_nodes
             .iter()
+            .filter(|(node, node_id)| {
+                cache
+                    .get_relation(node_id.as_str())
+                    .is_none_or(|(cached_agent, cached_net)| {
+                        cached_agent != agent_id || cached_net != node.network_key.as_str()
+                    })
+            })
             .map(|(node, node_id)| (node_id.as_str(), agent_id, node.network_key.as_str()))
             .collect();
-        crate::relationships::record_relations_batch(tx, &relation_items, now_text)
-            .await
-            .map_err(IngestFailure::of("record node relations"))?;
+        if !relation_items.is_empty() {
+            crate::relationships::record_relations_batch(tx, &relation_items, now_text)
+                .await
+                .map_err(IngestFailure::of("record node relations"))?;
+            for &(nid, aid, nk) in &relation_items {
+                cache_update
+                    .relations
+                    .push((nid.to_owned(), aid.to_owned(), nk.to_owned()));
+            }
+        }
         Ok(InventoryApplied::Applied {
             ownership_contradiction,
+            owned_report_node_ids,
         })
     }
 
@@ -243,48 +269,25 @@ impl Admission {
     /// targeting this Agent with a validated Network Identity switches
     /// ownership (design §4.6); every other outcome keeps the source
     /// authoritative and refuses the Node for this Report. Returns whether a
-    /// refusal is a contradiction worth a security event.
+    /// refusal is a contradiction worth a security event, the subset of
+    /// `report.nodes` owned by `agent_id`, and any transferred Node IDs.
     async fn resolve_ownership<I: ReportInventory>(
         &mut self,
         tx: &mut Transaction<'_, Any>,
         agent_id: &str,
         report: &AgentReport<I>,
         now_text: &str,
-    ) -> Result<bool, IngestFailure> {
-        let admitted_ids: Vec<String> = report
-            .inventory
-            .nodes()
-            .iter()
-            .filter(|node| self.nodes.admits(node.node_id))
-            .map(|node| node.node_id.to_string())
-            .collect();
-        let mut owners: std::collections::HashMap<String, String> =
-            std::collections::HashMap::with_capacity(admitted_ids.len());
-        for chunk in admitted_ids.chunks(500) {
-            let placeholders = crate::database::placeholder_list(chunk.len());
-            let sql = crate::database::bind_placeholders_owned(
-                tx,
-                format!("SELECT node_id, agent_id FROM nodes WHERE node_id IN ({placeholders})"),
-            );
-            let mut query = sqlx::query_as::<_, (String, String)>(&sql);
-            for nid in chunk {
-                query = query.bind(nid);
-            }
-            for (nid, owner) in query
-                .fetch_all(&mut **tx)
-                .await
-                .map_err(IngestFailure::of("read node owner"))?
-            {
-                owners.insert(nid, owner);
-            }
-        }
+    ) -> Result<(bool, Vec<String>, Vec<String>), IngestFailure> {
+        let mut owners = std::mem::take(&mut self.preloaded_owners);
         let mut contradiction = false;
+        let mut transferred_nodes: Vec<String> = Vec::new();
         for node in report.inventory.nodes() {
             if !self.nodes.admits(node.node_id) {
                 // Purged in Network admission.
                 continue;
             }
-            let owner = owners.get(&node.node_id.to_string());
+            let node_id_str = node.node_id.to_string();
+            let owner = owners.get(&node_id_str);
             if owner.is_none_or(|owner| owner == agent_id) {
                 continue;
             }
@@ -294,7 +297,10 @@ impl Admission {
             {
                 // Ownership switched atomically; the Node's current and
                 // samples join this Report.
-                TransferResolution::Completed => {}
+                TransferResolution::Completed => {
+                    owners.insert(node_id_str.clone(), agent_id.to_owned());
+                    transferred_nodes.push(node_id_str);
+                }
                 // A legitimate in-flight declaration without an identity
                 // probe yet: the transfer stays pending.
                 TransferResolution::Unverified => self.nodes.refuse_ownership(node.node_id),
@@ -306,7 +312,21 @@ impl Admission {
                 }
             }
         }
-        Ok(contradiction)
+        let owned_report_node_ids: Vec<String> = report
+            .nodes
+            .iter()
+            .filter_map(|node| {
+                let id = node.node_id.to_string();
+                if self.nodes.admits(node.node_id)
+                    || owners.get(&id).is_some_and(|owner| owner == agent_id)
+                {
+                    Some(id)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        Ok((contradiction, owned_report_node_ids, transferred_nodes))
     }
 
     /// Retire the Agent's Nodes the declaration no longer lists. An empty
@@ -363,6 +383,7 @@ pub(super) async fn admit_report<I: ReportInventory>(
     report: &AgentReport<I>,
     hash: &Sha256Hex,
     cutover: InventoryCutover,
+    batch_ctx: &mut BatchTxContext,
 ) -> Result<ReportVerdict, IngestFailure> {
     let (replay, sequence_taken) = find_replay_or_sequence_taken::<I>(tx, agent_id, report, hash)
         .await
@@ -382,7 +403,7 @@ pub(super) async fn admit_report<I: ReportInventory>(
     // means no later Inventory, retry, or restart can reconstruct a removed
     // Agent's Nodes.
     let Some(agent) = sqlx::query_as::<_, AgentRow>(
-        "SELECT agent_epoch, active_boot_id, active_boot_status, last_report_sequence, last_inventory_revision, inventory_sha256 FROM agents WHERE agent_id = $1 AND deleted_at IS NULL",
+        "SELECT agent_epoch, active_boot_id, active_boot_status, last_report_sequence, last_received_at, last_inventory_revision, inventory_sha256 FROM agents WHERE agent_id = $1 AND deleted_at IS NULL",
     )
     .bind(agent_id)
     .fetch_optional(&mut **tx)
@@ -438,23 +459,42 @@ pub(super) async fn admit_report<I: ReportInventory>(
         .iter()
         .map(|node| node.node_id.to_string())
         .collect();
+    let mut all_node_ids_set: std::collections::BTreeSet<String> =
+        inv_node_ids.iter().cloned().collect();
+    for node in &report.nodes {
+        all_node_ids_set.insert(node.node_id.to_string());
+    }
+    let all_node_ids: Vec<String> = all_node_ids_set.into_iter().collect();
     let mut purged_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for chunk in inv_node_ids.chunks(500) {
+    let mut preloaded_owners: std::collections::HashMap<String, String> =
+        std::collections::HashMap::with_capacity(all_node_ids.len());
+    for chunk in all_node_ids.chunks(250) {
         let ph = crate::database::placeholder_list(chunk.len());
         let sql = crate::database::bind_placeholders_owned(
             tx,
-            format!("SELECT node_id FROM deleted_nodes WHERE node_id IN ({ph})"),
+            format!(
+                "SELECT node_id, agent_id, 0 AS is_deleted FROM nodes WHERE node_id IN ({ph}) \
+                 UNION ALL \
+                 SELECT node_id, '', 1 AS is_deleted FROM deleted_nodes WHERE node_id IN ({ph})"
+            ),
         );
-        let mut query = sqlx::query_scalar::<_, String>(&sql);
+        let mut query = sqlx::query_as::<_, (String, String, i64)>(&sql);
         for nid in chunk {
             query = query.bind(nid);
         }
-        for nid in query
+        for nid in chunk {
+            query = query.bind(nid);
+        }
+        for (nid, owner, is_deleted) in query
             .fetch_all(&mut **tx)
             .await
-            .map_err(IngestFailure::of("read node purge"))?
+            .map_err(IngestFailure::of("read node purge and owner"))?
         {
-            purged_ids.insert(nid);
+            if is_deleted != 0 {
+                purged_ids.insert(nid);
+            } else {
+                preloaded_owners.insert(nid, owner);
+            }
         }
     }
     let mut network_keys_to_check: std::collections::BTreeSet<&str> =
@@ -471,8 +511,27 @@ pub(super) async fn admit_report<I: ReportInventory>(
         crate::block_history::RegisteredNetworkIdentity,
     > = std::collections::HashMap::new();
     if !network_keys_to_check.is_empty() {
-        let keys: Vec<&str> = network_keys_to_check.into_iter().collect();
-        for chunk in keys.chunks(500) {
+        let mut missing_keys: Vec<&str> = Vec::new();
+        for key in network_keys_to_check {
+            if batch_ctx.enabled
+                && let Some(cached) = batch_ctx.networks.get(key)
+            {
+                match cached {
+                    Some(identity) => {
+                        registered_networks.insert(key.to_owned(), identity.clone());
+                    }
+                    None => {
+                        return Ok(ReportRejection::plain(
+                            RejectionCode::NetworkKeyUnknown,
+                            "Network key is not registered",
+                        ));
+                    }
+                }
+            } else {
+                missing_keys.push(key);
+            }
+        }
+        for chunk in missing_keys.chunks(500) {
             let ph = crate::database::placeholder_list(chunk.len());
             let sql = crate::database::bind_placeholders_owned(
                 tx,
@@ -489,18 +548,31 @@ pub(super) async fn admit_report<I: ReportInventory>(
                 .await
                 .map_err(IngestFailure::of("read network"))?
             {
-                registered_networks.insert(
-                    key,
-                    crate::block_history::RegisteredNetworkIdentity::new(
-                        genesis_hash,
-                        chain_id,
-                        p2p_network_id,
-                        address_hrp,
-                    ),
+                let identity = crate::block_history::RegisteredNetworkIdentity::new(
+                    genesis_hash,
+                    chain_id,
+                    p2p_network_id,
+                    address_hrp,
                 );
+                if batch_ctx.enabled {
+                    batch_ctx
+                        .networks
+                        .insert(key.clone(), Some(identity.clone()));
+                }
+                registered_networks.insert(key, identity);
             }
         }
-        if keys.iter().any(|k| !registered_networks.contains_key(*k)) {
+        if missing_keys
+            .iter()
+            .any(|k| !registered_networks.contains_key(*k))
+        {
+            if batch_ctx.enabled {
+                for k in &missing_keys {
+                    if !registered_networks.contains_key(*k) {
+                        batch_ctx.networks.insert((*k).to_owned(), None);
+                    }
+                }
+            }
             return Ok(ReportRejection::plain(
                 RejectionCode::NetworkKeyUnknown,
                 "Network key is not registered",
@@ -539,6 +611,7 @@ pub(super) async fn admit_report<I: ReportInventory>(
         inventory_revision,
         nodes,
         registered_networks,
+        preloaded_owners,
     })))
 }
 

@@ -1099,6 +1099,9 @@ pub async fn sweep(state: &AppState, gap_cursor: &mut i64) -> u64 {
                 "block coverage compaction changed {} rows",
                 compaction.changed
             );
+            if compaction.changed > 0 {
+                state.ingestion_cache().clear_block_states();
+            }
             observe_gap_settlement(
                 &state.metrics(),
                 "retention",

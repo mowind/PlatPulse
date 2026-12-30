@@ -191,26 +191,86 @@ pub struct AcceptedBlockOwned {
     pub transaction_count: i64,
 }
 
-/// Accumulate a batch of newly inserted blocks into both aggregate tiers inside
-/// the caller's receipt transaction, folding identical buckets in Rust so
-/// steady-state Reports execute only a handful of SQL statements.
+#[cfg(test)]
 pub async fn record_accepted_blocks_batch(
     tx: &mut Transaction<'_, Any>,
     blocks: &[AcceptedBlockOwned],
     received_at: &str,
 ) -> Result<(), sqlx::Error> {
+    let empty_neighbors = std::collections::HashMap::new();
+    let empty_buckets = std::collections::HashMap::new();
+    let _ = record_accepted_blocks_batch_with_cache(
+        tx,
+        blocks,
+        received_at,
+        false,
+        &empty_neighbors,
+        &empty_buckets,
+    )
+    .await?;
+    Ok(())
+}
+
+/// Cached `(first_observed_at, last_observed_at, max_gap_seconds)` summary for one bucket.
+pub(crate) type BlockAggBucketSummary = (String, String, i64);
+/// Cached block aggregate bucket gap summaries keyed by `(grain_seconds, bucket_start)`.
+pub(crate) type BlockAggBucketMap = std::collections::HashMap<(i64, String), BlockAggBucketSummary>;
+
+/// Output of [`record_accepted_blocks_batch_with_cache`] for post-commit cache apply.
+#[derive(Debug, Default)]
+pub(crate) struct BlockAggregateCacheOutput {
+    pub(crate) last_accepted: std::collections::HashMap<String, (i64, i64, String)>,
+    pub(crate) updated_buckets: std::collections::HashMap<String, BlockAggBucketMap>,
+}
+
+/// Accumulate a batch of newly inserted blocks into both aggregate tiers inside
+/// the caller's receipt transaction, folding identical buckets in Rust and
+/// reusing cached last-accepted neighbor & bucket gap summaries when present.
+pub(crate) async fn record_accepted_blocks_batch_with_cache(
+    tx: &mut Transaction<'_, Any>,
+    blocks: &[AcceptedBlockOwned],
+    received_at: &str,
+    strictly_above_hwm: bool,
+    cached_last_accepted: &std::collections::HashMap<String, (i64, i64, String)>,
+    cached_buckets: &std::collections::HashMap<String, BlockAggBucketMap>,
+) -> Result<BlockAggregateCacheOutput, sqlx::Error> {
+    let mut cache_out = BlockAggregateCacheOutput::default();
     if blocks.is_empty() {
-        return Ok(());
+        return Ok(cache_out);
     }
 
     // 1. Index blocks present in this batch for intra-batch parent intervals.
     let mut batch_times: std::collections::HashMap<(&str, i64), (i64, &str)> =
         std::collections::HashMap::with_capacity(blocks.len());
+    let mut db_neighbors: std::collections::HashMap<(String, i64), (i64, String)> =
+        std::collections::HashMap::new();
+    for (nid, (h, ts_ms, obs)) in cached_last_accepted {
+        db_neighbors.insert((nid.clone(), *h), (*ts_ms, obs.clone()));
+    }
     for block in blocks {
         batch_times.insert(
             (block.node_id.as_str(), block.block_number),
             (block.block_timestamp_ms, block.observed_at.as_str()),
         );
+        cache_out
+            .last_accepted
+            .entry(block.node_id.clone())
+            .and_modify(|cur| {
+                if block.block_number > cur.0 {
+                    *cur = (
+                        block.block_number,
+                        block.block_timestamp_ms,
+                        block.observed_at.clone(),
+                    );
+                }
+            })
+            .or_insert_with(|| {
+                (
+                    block.block_number,
+                    block.block_timestamp_ms,
+                    block.observed_at.clone(),
+                )
+            });
     }
 
     // 2. Collect missing parent (h - 1) and child (h + 1) heights from DB.
@@ -220,18 +280,19 @@ pub async fn record_accepted_blocks_batch(
         if let Some(parent_h) = block.block_number.checked_sub(1)
             && parent_h >= 0
             && !batch_times.contains_key(&(block.node_id.as_str(), parent_h))
+            && !db_neighbors.contains_key(&(block.node_id.clone(), parent_h))
         {
             missing_neighbors.insert((block.node_id.as_str(), parent_h));
         }
-        if let Some(child_h) = block.block_number.checked_add(1)
+        if !strictly_above_hwm
+            && let Some(child_h) = block.block_number.checked_add(1)
             && !batch_times.contains_key(&(block.node_id.as_str(), child_h))
+            && !db_neighbors.contains_key(&(block.node_id.clone(), child_h))
         {
             missing_neighbors.insert((block.node_id.as_str(), child_h));
         }
     }
 
-    let mut db_neighbors: std::collections::HashMap<(String, i64), (i64, String)> =
-        std::collections::HashMap::new();
     let neighbor_list: Vec<(&str, i64)> = missing_neighbors.into_iter().collect();
     for chunk in neighbor_list.chunks(200) {
         let clauses = std::iter::repeat_n("(node_id = ? AND block_number = ?)", chunk.len())
@@ -285,8 +346,17 @@ pub async fn record_accepted_blocks_batch(
 
     let mut bucket_state: std::collections::HashMap<(String, i64, String), (String, String, i64)> =
         std::collections::HashMap::new();
-    let key_list: Vec<(&str, i64, String)> = bucket_keys.into_iter().collect();
-    for chunk in key_list.chunks(150) {
+    let mut missing_keys: Vec<(&str, i64, String)> = Vec::new();
+    for (node_id, grain, start) in bucket_keys {
+        if let Some(node_map) = cached_buckets.get(node_id)
+            && let Some(entry) = node_map.get(&(grain, start.clone()))
+        {
+            bucket_state.insert((node_id.to_owned(), grain, start), entry.clone());
+        } else {
+            missing_keys.push((node_id, grain, start));
+        }
+    }
+    for chunk in missing_keys.chunks(150) {
         let clauses = std::iter::repeat_n(
             "(node_id = ? AND grain_seconds = ? AND bucket_start = ?)",
             chunk.len(),
@@ -454,46 +524,59 @@ pub async fn record_accepted_blocks_batch(
         query.execute(&mut **tx).await?;
     }
 
+    for d in &delta_list {
+        let entry = cache_out
+            .updated_buckets
+            .entry(d.node_id.to_owned())
+            .or_default();
+        entry.insert(
+            (d.grain_seconds, d.bucket_start.clone()),
+            (d.gap_first.clone(), d.gap_last.clone(), d.max_gap_seconds),
+        );
+    }
+
     // 5. Credit any already-stored DB child whose parent arrived out of order.
-    for block in blocks {
-        let Some(child_height) = block.block_number.checked_add(1) else {
-            continue;
-        };
-        if batch_times.contains_key(&(block.node_id.as_str(), child_height)) {
-            continue;
-        }
-        let Some((child_ms, child_observed_at)) =
-            db_neighbors.get(&(block.node_id.clone(), child_height))
-        else {
-            continue;
-        };
-        let Some(child_interval) = interval_ms(*child_ms, block.block_timestamp_ms) else {
-            continue;
-        };
-        for grain_seconds in AGGREGATE_GRAINS {
-            let Some(bucket_start) =
-                metric_history::aligned_bucket_start(child_observed_at, grain_seconds)
+    if !strictly_above_hwm {
+        for block in blocks {
+            let Some(child_height) = block.block_number.checked_add(1) else {
+                continue;
+            };
+            if batch_times.contains_key(&(block.node_id.as_str(), child_height)) {
+                continue;
+            }
+            let Some((child_ms, child_observed_at)) =
+                db_neighbors.get(&(block.node_id.clone(), child_height))
             else {
                 continue;
             };
-            sqlx::query(CHILD_INTERVAL_SQL)
-                .bind(child_interval)
-                .bind(child_interval)
-                .bind(child_interval)
-                .bind(child_interval)
-                .bind(child_observed_at)
-                .bind(child_interval)
-                .bind(child_observed_at)
-                .bind(child_observed_at)
-                .bind(received_at)
-                .bind(&block.node_id)
-                .bind(grain_seconds)
-                .bind(&bucket_start)
-                .execute(&mut **tx)
-                .await?;
+            let Some(child_interval) = interval_ms(*child_ms, block.block_timestamp_ms) else {
+                continue;
+            };
+            for grain_seconds in AGGREGATE_GRAINS {
+                let Some(bucket_start) =
+                    metric_history::aligned_bucket_start(child_observed_at, grain_seconds)
+                else {
+                    continue;
+                };
+                sqlx::query(CHILD_INTERVAL_SQL)
+                    .bind(child_interval)
+                    .bind(child_interval)
+                    .bind(child_interval)
+                    .bind(child_interval)
+                    .bind(child_observed_at)
+                    .bind(child_interval)
+                    .bind(child_observed_at)
+                    .bind(child_observed_at)
+                    .bind(received_at)
+                    .bind(&block.node_id)
+                    .bind(grain_seconds)
+                    .bind(&bucket_start)
+                    .execute(&mut **tx)
+                    .await?;
+            }
         }
     }
-    Ok(())
+    Ok(cache_out)
 }
 
 /// One fixed Public window of the two block series.

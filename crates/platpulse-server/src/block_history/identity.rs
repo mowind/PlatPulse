@@ -246,7 +246,8 @@ fn fresh_network_identity<I: ReportInventory>(
         .filter(|identity| identity.address_hrp.is_some())
 }
 
-const MAX_WINDOW_HEIGHTS: i64 = 2_048;
+/// Maximum retained heights per Node in `block_identity_window`.
+pub(crate) const MAX_WINDOW_HEIGHTS: i64 = 2_048;
 
 /// Result of recording one Block Summary's identity evidence into its Node's
 /// retained window.
@@ -326,21 +327,23 @@ pub(crate) async fn load_block_identity_batch(
     Ok(map)
 }
 
-/// Insert new block identity window entries in batched multi-row statements.
+/// Insert new block identity window entries in batched multi-row statements,
+/// returning the exact set of `(node_id, height)` rows newly inserted.
 /// Caller ensures `(node_id, height)` pairs are unique within `rows`.
 pub(crate) async fn insert_block_identity_batch(
     tx: &mut Transaction<'_, Any>,
     rows: &[(&str, i64, &str, Option<&str>, &str)],
-) -> Result<(), sqlx::Error> {
+) -> Result<std::collections::HashSet<(String, i64)>, sqlx::Error> {
+    let mut inserted = std::collections::HashSet::with_capacity(rows.len());
     for chunk in rows.chunks(100) {
         let values = crate::database::row_placeholders(5, chunk.len());
         let sql = crate::database::bind_placeholders_owned(
             tx,
             format!(
-                "INSERT INTO block_identity_window (node_id, height, block_hash, retained_until, observed_at) VALUES {values} ON CONFLICT DO NOTHING"
+                "INSERT INTO block_identity_window (node_id, height, block_hash, retained_until, observed_at) VALUES {values} ON CONFLICT DO NOTHING RETURNING node_id, height"
             ),
         );
-        let mut query = sqlx::query(&sql);
+        let mut query = sqlx::query_as::<_, (String, i64)>(&sql);
         for (node_id, height, block_hash, retained_until, observed_at) in chunk {
             query = query
                 .bind(*node_id)
@@ -349,9 +352,36 @@ pub(crate) async fn insert_block_identity_batch(
                 .bind(*retained_until)
                 .bind(*observed_at);
         }
-        query.execute(&mut **tx).await?;
+        for (nid, h) in query.fetch_all(&mut **tx).await? {
+            inserted.insert((nid, h));
+        }
     }
-    Ok(())
+    Ok(inserted)
+}
+
+/// Load `(MIN(retained_until), COUNT(*))` per Node for `block_identity_window`.
+pub(crate) async fn load_identity_window_stats_batch(
+    tx: &mut Transaction<'_, Any>,
+    node_ids: &[&str],
+) -> Result<std::collections::HashMap<String, (Option<String>, usize)>, sqlx::Error> {
+    let mut map = std::collections::HashMap::with_capacity(node_ids.len());
+    for chunk in node_ids.chunks(500) {
+        let ph = crate::database::placeholder_list(chunk.len());
+        let sql = crate::database::bind_placeholders_owned(
+            tx,
+            format!(
+                "SELECT node_id, MIN(retained_until), COUNT(*) FROM block_identity_window WHERE node_id IN ({ph}) GROUP BY node_id"
+            ),
+        );
+        let mut query = sqlx::query_as::<_, (String, Option<String>, i64)>(&sql);
+        for nid in chunk {
+            query = query.bind(*nid);
+        }
+        for (nid, min_ru, count) in query.fetch_all(&mut **tx).await? {
+            map.insert(nid, (min_ru, count.max(0) as usize));
+        }
+    }
+    Ok(map)
 }
 
 /// Return only the Nodes whose block identity window exceeds [`MAX_WINDOW_HEIGHTS`].

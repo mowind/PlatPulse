@@ -16,6 +16,37 @@ pub(crate) use admission::{NodeAdmission, Refusal, admit_with_preload};
 pub(crate) use compaction::compact;
 pub(crate) use identity::RegisteredNetworkIdentity;
 
+/// Pending chain-head & resync fields computed during current-state projection
+/// and flushed together with accepted block counters in a single
+/// `block_history_state` upsert.
+#[derive(Debug, Clone)]
+pub(crate) struct PendingHeadState {
+    pub(crate) current_head: i64,
+    pub(crate) resync_state: String,
+    pub(crate) resync_started_at: Option<String>,
+    pub(crate) resync_last_progress_at: String,
+    pub(crate) observation_at: String,
+}
+
+/// Bounded per-Node steady-state cache for Block History and Block Aggregates
+/// written strictly post-commit and invalidated on coverage compaction.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CachedNodeBlockState {
+    /// `Some(false)` only after a full-node query confirmed zero open gaps at any height.
+    pub(crate) has_open_gaps: Option<bool>,
+    /// Last confirmed contiguous covered interval `(coverage_id, first_height, last_height)`.
+    pub(crate) latest_covered: Option<(i64, u64, u64)>,
+    /// Highest accepted block `(block_number, block_timestamp_ms, observed_at)`.
+    pub(crate) last_accepted_block: Option<(i64, i64, String)>,
+    /// Latest aggregate bucket gap summaries `(grain_seconds, bucket_start) -> (first, last, max_gap)`.
+    pub(crate) latest_agg_buckets: std::collections::HashMap<(i64, String), (String, String, i64)>,
+    /// Earliest non-null `retained_until` in `block_identity_window` for this Node
+    /// (`"9999-12-31T23:59:59Z"` when no rows carry a non-null expiry).
+    pub(crate) identity_min_retained_until: Option<String>,
+    /// Exact row count currently in `block_identity_window` for this Node.
+    pub(crate) identity_window_count: Option<usize>,
+}
+
 /// Open the part of an Agent-declared `unrecoverable_backfill` range the
 /// Server has not already settled (issue #281).
 ///
@@ -208,11 +239,11 @@ async fn mark_covered_range(
     Ok(())
 }
 
-async fn open_gaps_overlapping_batch(
+/// Load ALL `open_recoverable_gap` rows for `node_ids` so any Node absent from
+/// the returned map is guaranteed to have zero open gaps at any height.
+async fn open_gaps_for_nodes_batch(
     tx: &mut Transaction<'_, Any>,
     node_ids: &[&str],
-    min_height: u64,
-    max_height: u64,
 ) -> Result<std::collections::HashMap<String, Vec<(i64, u64, u64)>>, sqlx::Error> {
     let mut map: std::collections::HashMap<String, Vec<(i64, u64, u64)>> =
         std::collections::HashMap::new();
@@ -222,7 +253,7 @@ async fn open_gaps_overlapping_batch(
             tx,
             format!(
                 "SELECT node_id, coverage_id, first_height, last_height FROM block_coverage_intervals \
-             WHERE node_id IN ({ph}) AND status='open_recoverable_gap' AND first_height <= ? AND last_height >= ? \
+             WHERE node_id IN ({ph}) AND status='open_recoverable_gap' \
              ORDER BY node_id, coverage_id"
             ),
         );
@@ -230,18 +261,88 @@ async fn open_gaps_overlapping_batch(
         for node_id in chunk {
             query = query.bind(*node_id);
         }
-        for (node_id, id, first, last) in query
-            .bind(max_height as i64)
-            .bind(min_height as i64)
-            .fetch_all(&mut **tx)
-            .await?
-        {
+        for (node_id, id, first, last) in query.fetch_all(&mut **tx).await? {
             map.entry(node_id)
                 .or_default()
                 .push((id, first as u64, last as u64));
         }
     }
     Ok(map)
+}
+
+/// Optimistically extend contiguous covered intervals using cached
+/// `(coverage_id, first_height, last_height)` hints; falls back to
+/// [`mark_covered_ranges_batch`] on any miss or concurrent compaction mismatch.
+async fn mark_covered_ranges_batch_with_cache(
+    tx: &mut Transaction<'_, Any>,
+    ranges: &[(&str, u64, u64)],
+    cached_covered: &std::collections::HashMap<&str, (i64, u64, u64)>,
+    now_text: &str,
+) -> Result<std::collections::HashMap<String, (i64, u64, u64)>, sqlx::Error> {
+    let mut updated: std::collections::HashMap<String, (i64, u64, u64)> =
+        std::collections::HashMap::new();
+    if ranges.is_empty() {
+        return Ok(updated);
+    }
+    let mut seen_nodes = std::collections::HashSet::with_capacity(ranges.len());
+    let unique_nodes = ranges.iter().all(|(nid, _, _)| seen_nodes.insert(*nid));
+    if !unique_nodes {
+        mark_covered_ranges_batch(tx, ranges, now_text).await?;
+        return Ok(updated);
+    }
+
+    let mut optimistic: Vec<(&str, i64, u64, u64, u64)> = Vec::new();
+    let mut fallback: Vec<(&str, u64, u64)> = Vec::new();
+    for &(node_id, first, last) in ranges {
+        if let Some(&(cov_id, c_first, c_last)) = cached_covered.get(node_id)
+            && c_last.checked_add(1) == Some(first)
+        {
+            optimistic.push((node_id, cov_id, c_first, c_last, last));
+        } else {
+            fallback.push((node_id, first, last));
+        }
+    }
+
+    if !optimistic.is_empty() {
+        for chunk in optimistic.chunks(100) {
+            let whens = std::iter::repeat_n("WHEN ? THEN ?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let guards = std::iter::repeat_n("(coverage_id = ? AND last_height = ?)", chunk.len())
+                .collect::<Vec<_>>()
+                .join(" OR ");
+            let sql = crate::database::bind_placeholders_owned(
+                tx,
+                format!(
+                    "UPDATE block_coverage_intervals SET last_height = CASE coverage_id {whens} END, updated_at = ? WHERE {guards}"
+                ),
+            );
+            let mut query = sqlx::query(&sql);
+            for &(_, cov_id, _, _, new_last) in chunk {
+                query = query.bind(cov_id).bind(new_last as i64);
+            }
+            query = query.bind(now_text);
+            for &(_, cov_id, _, old_last, _) in chunk {
+                query = query.bind(cov_id).bind(old_last as i64);
+            }
+            let affected = query.execute(&mut **tx).await?.rows_affected();
+            if affected as usize == chunk.len() {
+                for &(node_id, cov_id, c_first, _, new_last) in chunk {
+                    updated.insert(node_id.to_owned(), (cov_id, c_first, new_last));
+                }
+            } else {
+                for &(node_id, _, _, old_last, new_last) in chunk {
+                    fallback.push((node_id, old_last.saturating_add(1), new_last));
+                }
+            }
+        }
+    }
+
+    if !fallback.is_empty() {
+        let fb_updated = mark_covered_ranges_batch(tx, &fallback, now_text).await?;
+        updated.extend(fb_updated);
+    }
+    Ok(updated)
 }
 
 /// Batch variant of [`mark_covered_range`] for the common case where each
@@ -251,13 +352,11 @@ async fn mark_covered_ranges_batch(
     tx: &mut Transaction<'_, Any>,
     ranges: &[(&str, u64, u64)],
     now_text: &str,
-) -> Result<(), sqlx::Error> {
+) -> Result<std::collections::HashMap<String, (i64, u64, u64)>, sqlx::Error> {
+    let mut updated_covered: std::collections::HashMap<String, (i64, u64, u64)> =
+        std::collections::HashMap::new();
     if ranges.is_empty() {
-        return Ok(());
-    }
-    if ranges.len() == 1 {
-        let (node_id, first, last) = ranges[0];
-        return mark_covered_range(tx, node_id, first, last, now_text).await;
+        return Ok(updated_covered);
     }
     let mut seen_nodes = std::collections::HashSet::with_capacity(ranges.len());
     let unique_nodes = ranges.iter().all(|(nid, _, _)| seen_nodes.insert(*nid));
@@ -265,10 +364,10 @@ async fn mark_covered_ranges_batch(
         for &(node_id, first, last) in ranges {
             mark_covered_range(tx, node_id, first, last, now_text).await?;
         }
-        return Ok(());
+        return Ok(updated_covered);
     }
 
-    let mut below_by_node: std::collections::HashMap<String, i64> =
+    let mut below_by_node: std::collections::HashMap<String, (i64, i64)> =
         std::collections::HashMap::new();
     let mut above_by_node: std::collections::HashMap<String, (i64, i64)> =
         std::collections::HashMap::new();
@@ -297,7 +396,9 @@ async fn mark_covered_ranges_batch(
                     .checked_sub(1)
                     .is_some_and(|prev| existing_last == prev as i64)
                 {
-                    below_by_node.entry(nid.clone()).or_insert(coverage_id);
+                    below_by_node
+                        .entry(nid.clone())
+                        .or_insert((coverage_id, existing_first));
                 }
                 if last
                     .checked_add(1)
@@ -312,12 +413,12 @@ async fn mark_covered_ranges_batch(
         }
     }
 
-    let mut below_updates: Vec<(i64, i64)> = Vec::new();
+    let mut below_updates: Vec<(&str, i64, i64, i64)> = Vec::new();
     for &(node_id, first_height, last_height) in ranges {
         let below = below_by_node.get(node_id).copied();
         let above = above_by_node.get(node_id).copied();
         let extended = match (below, above) {
-            (Some(below), Some((above, above_last))) => {
+            (Some((below, below_first)), Some((above, above_last))) => {
                 let extended = sqlx::query("UPDATE block_coverage_intervals SET last_height=$1, updated_at=$2 WHERE coverage_id=$3")
                     .bind(above_last)
                     .bind(now_text)
@@ -331,31 +432,43 @@ async fn mark_covered_ranges_batch(
                         .bind(above)
                         .execute(&mut **tx)
                         .await?;
+                    updated_covered.insert(
+                        node_id.to_owned(),
+                        (below, below_first as u64, above_last as u64),
+                    );
                 }
                 extended
             }
-            (Some(below), None) => {
-                below_updates.push((below, last_height as i64));
+            (Some((below, below_first)), None) => {
+                below_updates.push((node_id, below, below_first, last_height as i64));
                 true
             }
-            (None, Some((above, _))) => {
-                sqlx::query("UPDATE block_coverage_intervals SET first_height=$1, updated_at=$2 WHERE coverage_id=$3")
+            (None, Some((above, above_last))) => {
+                let ok = sqlx::query("UPDATE block_coverage_intervals SET first_height=$1, updated_at=$2 WHERE coverage_id=$3")
                     .bind(first_height as i64)
                     .bind(now_text)
                     .bind(above)
                     .execute(&mut **tx)
                     .await?
                     .rows_affected()
-                    == 1
+                    == 1;
+                if ok {
+                    updated_covered
+                        .insert(node_id.to_owned(), (above, first_height, above_last as u64));
+                }
+                ok
             }
             (None, None) => false,
         };
         if !extended {
-            insert_covered_interval(tx, node_id, first_height, last_height, now_text).await?;
+            let cov_id =
+                insert_covered_interval_returning(tx, node_id, first_height, last_height, now_text)
+                    .await?;
+            updated_covered.insert(node_id.to_owned(), (cov_id, first_height, last_height));
         }
     }
     if below_updates.len() == 1 {
-        let (below, last_height) = below_updates[0];
+        let (node_id, below, below_first, last_height) = below_updates[0];
         let affected = sqlx::query("UPDATE block_coverage_intervals SET last_height=$1, updated_at=$2 WHERE coverage_id=$3")
             .bind(last_height)
             .bind(now_text)
@@ -363,13 +476,17 @@ async fn mark_covered_ranges_batch(
             .execute(&mut **tx)
             .await?
             .rows_affected();
-        if affected != 1 {
-            if let Some(&(node_id, first_h, last_h)) = ranges
-                .iter()
-                .find(|(nid, _, _)| below_by_node.get(*nid).copied() == Some(below))
-            {
-                insert_covered_interval(tx, node_id, first_h, last_h, now_text).await?;
-            }
+        if affected == 1 {
+            updated_covered.insert(
+                node_id.to_owned(),
+                (below, below_first as u64, last_height as u64),
+            );
+        } else if let Some(&(_, first_h, last_h)) =
+            ranges.iter().find(|(nid, _, _)| *nid == node_id)
+        {
+            let cov_id =
+                insert_covered_interval_returning(tx, node_id, first_h, last_h, now_text).await?;
+            updated_covered.insert(node_id.to_owned(), (cov_id, first_h, last_h));
         }
     } else if below_updates.len() > 1 {
         for chunk in below_updates.chunks(100) {
@@ -384,16 +501,23 @@ async fn mark_covered_ranges_batch(
                 ),
             );
             let mut query = sqlx::query(&sql);
-            for &(coverage_id, last_height) in chunk {
+            for &(_, coverage_id, _, last_height) in chunk {
                 query = query.bind(coverage_id).bind(last_height);
             }
             query = query.bind(now_text);
-            for &(coverage_id, _) in chunk {
+            for &(_, coverage_id, _, _) in chunk {
                 query = query.bind(coverage_id);
             }
             let affected = query.execute(&mut **tx).await?.rows_affected();
-            if affected as usize != chunk.len() {
-                for &(below, last_height) in chunk {
+            if affected as usize == chunk.len() {
+                for &(node_id, coverage_id, below_first, last_height) in chunk {
+                    updated_covered.insert(
+                        node_id.to_owned(),
+                        (coverage_id, below_first as u64, last_height as u64),
+                    );
+                }
+            } else {
+                for &(node_id, below, below_first, last_height) in chunk {
                     let ok = sqlx::query("UPDATE block_coverage_intervals SET last_height=$1, updated_at=$2 WHERE coverage_id=$3")
                         .bind(last_height)
                         .bind(now_text)
@@ -402,18 +526,25 @@ async fn mark_covered_ranges_batch(
                         .await?
                         .rows_affected()
                         == 1;
-                    if !ok
-                        && let Some(&(node_id, first_h, last_h)) = ranges
-                            .iter()
-                            .find(|(nid, _, _)| below_by_node.get(*nid).copied() == Some(below))
+                    if ok {
+                        updated_covered.insert(
+                            node_id.to_owned(),
+                            (below, below_first as u64, last_height as u64),
+                        );
+                    } else if let Some(&(_, first_h, last_h)) =
+                        ranges.iter().find(|(nid, _, _)| *nid == node_id)
                     {
-                        insert_covered_interval(tx, node_id, first_h, last_h, now_text).await?;
+                        let cov_id = insert_covered_interval_returning(
+                            tx, node_id, first_h, last_h, now_text,
+                        )
+                        .await?;
+                        updated_covered.insert(node_id.to_owned(), (cov_id, first_h, last_h));
                     }
                 }
             }
         }
     }
-    Ok(())
+    Ok(updated_covered)
 }
 
 async fn open_gaps_overlapping(
@@ -447,6 +578,25 @@ async fn insert_covered_interval(
         .bind(node_id).bind(first_height as i64).bind(last_height as i64).bind(now_text).bind(now_text)
         .execute(&mut *conn).await?;
     Ok(())
+}
+
+async fn insert_covered_interval_returning(
+    conn: &mut AnyConnection,
+    node_id: &str,
+    first_height: u64,
+    last_height: u64,
+    now_text: &str,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "INSERT INTO block_coverage_intervals (node_id,first_height,last_height,status,created_at,updated_at) VALUES ($1, $2, $3, 'covered', $4, $5) RETURNING coverage_id",
+    )
+    .bind(node_id)
+    .bind(first_height as i64)
+    .bind(last_height as i64)
+    .bind(now_text)
+    .bind(now_text)
+    .fetch_one(&mut *conn)
+    .await
 }
 
 /// All open recoverable gaps that contain `height`.
