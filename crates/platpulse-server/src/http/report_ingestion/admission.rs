@@ -100,6 +100,8 @@ pub(super) struct Admission {
         std::collections::HashMap<String, crate::block_history::RegisteredNetworkIdentity>,
     /// Existing node owners already loaded during `admit_nodes`.
     pub(super) preloaded_owners: std::collections::HashMap<String, String>,
+    /// Nodes already confirmed active and owned by this Agent in the current tx.
+    pub(super) preloaded_active_nodes: std::collections::HashSet<String>,
 }
 
 /// A storage statement failed while a Report was ingested.
@@ -189,14 +191,20 @@ impl Admission {
             .filter(|node| self.nodes.admits(node.node_id))
             .map(|node| (node, node.node_id.to_string()))
             .collect();
-        for chunk in admitted_nodes.chunks(100) {
-            let values = std::iter::repeat_n("(?,?,?,?,?,'active','private',?,?,?)", chunk.len())
-                .collect::<Vec<_>>()
-                .join(",");
-            let sql = crate::database::bind_placeholders_owned(
-                tx,
-                format!(
-                    "INSERT INTO nodes (node_id, agent_id, network_key, display_name, rpc_endpoint, lifecycle, visibility, inventory_revision, first_seen_at, updated_at) \
+        let skip_node_upsert = self.inventory_unchanged
+            && admitted_nodes
+                .iter()
+                .all(|(_, node_id)| self.preloaded_active_nodes.contains(node_id.as_str()));
+        if !skip_node_upsert {
+            for chunk in admitted_nodes.chunks(100) {
+                let values =
+                    std::iter::repeat_n("(?,?,?,?,?,'active','private',?,?,?)", chunk.len())
+                        .collect::<Vec<_>>()
+                        .join(",");
+                let sql = crate::database::bind_placeholders_owned(
+                    tx,
+                    format!(
+                        "INSERT INTO nodes (node_id, agent_id, network_key, display_name, rpc_endpoint, lifecycle, visibility, inventory_revision, first_seen_at, updated_at) \
                  VALUES {values} \
                  ON CONFLICT(node_id) DO UPDATE SET \
                  network_key=excluded.network_key, \
@@ -207,35 +215,36 @@ impl Admission {
                  updated_at=excluded.updated_at \
                  WHERE nodes.agent_id=excluded.agent_id \
                  RETURNING node_id"
-                ),
-            );
-            let mut query = sqlx::query_scalar::<_, String>(&sql);
-            for (node, node_id) in chunk {
-                query = query
-                    .bind(node_id.as_str())
-                    .bind(agent_id)
-                    .bind(node.network_key.as_str())
-                    .bind(&node.display_name)
-                    .bind(node.rpc_endpoint.as_str())
-                    .bind(self.inventory_revision as i64)
-                    .bind(now_text)
-                    .bind(now_text);
-            }
-            let returned = query
-                .fetch_all(&mut **tx)
-                .await
-                .map_err(IngestFailure::of("project inventory node"))?;
-            // The projection only ever follows its owner: a row another Agent
-            // owns is never overwritten here, even if a writer got past the
-            // ownership check above.
-            if returned.len() != chunk.len() {
-                tracing::warn!(
-                    agent_id = %agent_id,
-                    "node owner changed between admission and projection (expected {}, projected {}); report refused for retry",
-                    chunk.len(),
-                    returned.len()
+                    ),
                 );
-                return Ok(InventoryApplied::OwnerChanged);
+                let mut query = sqlx::query_scalar::<_, String>(&sql);
+                for (node, node_id) in chunk {
+                    query = query
+                        .bind(node_id.as_str())
+                        .bind(agent_id)
+                        .bind(node.network_key.as_str())
+                        .bind(&node.display_name)
+                        .bind(node.rpc_endpoint.as_str())
+                        .bind(self.inventory_revision as i64)
+                        .bind(now_text)
+                        .bind(now_text);
+                }
+                let returned = query
+                    .fetch_all(&mut **tx)
+                    .await
+                    .map_err(IngestFailure::of("project inventory node"))?;
+                // The projection only ever follows its owner: a row another Agent
+                // owns is never overwritten here, even if a writer got past the
+                // ownership check above.
+                if returned.len() != chunk.len() {
+                    tracing::warn!(
+                        agent_id = %agent_id,
+                        "node owner changed between admission and projection (expected {}, projected {}); report refused for retry",
+                        chunk.len(),
+                        returned.len()
+                    );
+                    return Ok(InventoryApplied::OwnerChanged);
+                }
             }
         }
         let relation_items: Vec<(&str, &str, &str)> = admitted_nodes
@@ -468,24 +477,26 @@ pub(super) async fn admit_report<I: ReportInventory>(
     let mut purged_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut preloaded_owners: std::collections::HashMap<String, String> =
         std::collections::HashMap::with_capacity(all_node_ids.len());
+    let mut preloaded_active_nodes: std::collections::HashSet<String> =
+        std::collections::HashSet::with_capacity(all_node_ids.len());
     for chunk in all_node_ids.chunks(250) {
         let ph = crate::database::placeholder_list(chunk.len());
         let sql = crate::database::bind_placeholders_owned(
             tx,
             format!(
-                "SELECT node_id, agent_id, 0 AS is_deleted FROM nodes WHERE node_id IN ({ph}) \
+                "SELECT node_id, agent_id, lifecycle, 0 AS is_deleted FROM nodes WHERE node_id IN ({ph}) \
                  UNION ALL \
-                 SELECT node_id, '', 1 AS is_deleted FROM deleted_nodes WHERE node_id IN ({ph})"
+                 SELECT node_id, '', '', 1 AS is_deleted FROM deleted_nodes WHERE node_id IN ({ph})"
             ),
         );
-        let mut query = sqlx::query_as::<_, (String, String, i64)>(&sql);
+        let mut query = sqlx::query_as::<_, (String, String, String, i64)>(&sql);
         for nid in chunk {
             query = query.bind(nid);
         }
         for nid in chunk {
             query = query.bind(nid);
         }
-        for (nid, owner, is_deleted) in query
+        for (nid, owner, lifecycle, is_deleted) in query
             .fetch_all(&mut **tx)
             .await
             .map_err(IngestFailure::of("read node purge and owner"))?
@@ -493,6 +504,9 @@ pub(super) async fn admit_report<I: ReportInventory>(
             if is_deleted != 0 {
                 purged_ids.insert(nid);
             } else {
+                if owner == agent_id && lifecycle == "active" {
+                    preloaded_active_nodes.insert(nid.clone());
+                }
                 preloaded_owners.insert(nid, owner);
             }
         }
@@ -612,6 +626,7 @@ pub(super) async fn admit_report<I: ReportInventory>(
         nodes,
         registered_networks,
         preloaded_owners,
+        preloaded_active_nodes,
     })))
 }
 

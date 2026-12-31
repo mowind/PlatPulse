@@ -211,6 +211,24 @@ pub(super) fn receipt_response(receipt: IngestReceipt) -> Response {
     receipt.into_response()
 }
 
+pub(super) fn raw_json_receipt_response(
+    receipt_body: Vec<u8>,
+    disposition: ReceiptDisposition,
+) -> Response {
+    let mut wrapped = Vec::with_capacity(receipt_body.len() + 12);
+    wrapped.extend_from_slice(br#"{"receipt":"#);
+    wrapped.extend_from_slice(&receipt_body);
+    wrapped.push(b'}');
+    let mut response = (
+        StatusCode::OK,
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        wrapped,
+    )
+        .into_response();
+    response.extensions_mut().insert(disposition);
+    response
+}
+
 /// A failed statement of the report transaction: log it under the request,
 /// latch runtime corruption when the Storage Backend classifies it so, and
 /// answer with the storage error the operator can act on.
@@ -384,8 +402,8 @@ impl RejectionEvidence {
 
 /// What storing one Report's Receipt decided.
 pub(super) enum StoreOutcome {
-    /// This attempt's Receipt is now the Report's Receipt.
-    Stored,
+    /// This attempt's Receipt is now the Report's Receipt (with serialized body bytes).
+    Stored(Vec<u8>, ReceiptDisposition),
     /// The Report identity already holds a Receipt, which answers this attempt.
     Replay(Replay),
     /// Another Report already holds this Boot's sequence.
@@ -420,6 +438,8 @@ pub(super) async fn store_receipt<I: ReportInventory>(
         None => (None, None, None, None),
     };
     let agent_id = report.agent_id.to_string();
+    let disposition = receipt.disposition();
+    let receipt_bytes = receipt.to_bytes();
     let inserted = sqlx::query("INSERT INTO agent_report_receipts (report_id, agent_id, agent_epoch, boot_id, report_sequence, report_body_sha256, disposition, receipt_body, received_at, rejection_code, inventory_revision, inventory_sha256, inventory_protocol_major) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) ON CONFLICT DO NOTHING")
         .bind(report.report_id.to_string())
         .bind(&agent_id)
@@ -427,8 +447,8 @@ pub(super) async fn store_receipt<I: ReportInventory>(
         .bind(report.boot_id.to_string())
         .bind(report.report_sequence as i64)
         .bind(hash.to_string())
-        .bind(disposition_name(receipt.disposition()))
-        .bind(receipt.to_bytes())
+        .bind(disposition_name(disposition))
+        .bind(&receipt_bytes)
         .bind(received_at)
         .bind(code)
         .bind(inventory_revision)
@@ -437,7 +457,7 @@ pub(super) async fn store_receipt<I: ReportInventory>(
         .execute(&mut **tx)
         .await?;
     if inserted.rows_affected() == 1 {
-        return Ok(StoreOutcome::Stored);
+        return Ok(StoreOutcome::Stored(receipt_bytes, disposition));
     }
     Ok(
         match find_replay::<I>(tx, &agent_id, report.report_id, hash).await? {

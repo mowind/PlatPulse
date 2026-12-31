@@ -11,9 +11,10 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 
-use crate::alerts::RuleState;
+use crate::alerts::{CachedAlertOverrides, RawRuleRow, RuleState};
 use crate::block_history::CachedNodeBlockState;
 use crate::metric_history::CachedMetricOwner;
+use crate::node_currency::CurrencyEvidence;
 use crate::state_history::{RetainedState, StateLedger};
 
 use super::peers::StoredPeerState;
@@ -22,6 +23,29 @@ const MAX_CACHED_NODES: usize = 4096;
 
 pub(super) type CachedStateHistory = HashMap<String, (StateLedger, RetainedState)>;
 pub(super) type CachedAlertStates = HashMap<String, RuleState>;
+pub(super) type CachedAlertRules = (HashMap<String, RawRuleRow>, i64);
+
+#[derive(Debug, Clone)]
+pub(super) struct CachedNetworkNodeHead {
+    pub(super) current_block: i64,
+    pub(super) resync_state: Option<String>,
+    pub(super) currency: CurrencyEvidence,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct CachedNetworkRefHead {
+    pub(super) block_number: Option<i64>,
+    pub(super) observed_at: String,
+    pub(super) confidence: &'static str,
+    pub(super) eligible_source_count: i64,
+    pub(super) contributing_node_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct CachedNetworkHeads {
+    pub(super) nodes: HashMap<String, CachedNetworkNodeHead>,
+    pub(super) last_ref_head: Option<CachedNetworkRefHead>,
+}
 
 #[derive(Debug, Clone)]
 pub(super) struct CachedNodePeers {
@@ -62,6 +86,10 @@ pub(super) struct PendingIngestionCacheUpdate {
     pub(super) block_states: Vec<(String, CachedNodeBlockState)>,
     pub(super) evict_block_states: Vec<String>,
     pub(super) alert_states: Vec<(String, CachedAlertStates)>,
+    pub(super) clear_network_heads: bool,
+    pub(super) network_heads: Vec<(String, CachedNetworkHeads)>,
+    pub(super) alert_rules: Option<Arc<CachedAlertRules>>,
+    pub(super) alert_overrides: Option<Arc<CachedAlertOverrides>>,
 }
 
 impl PendingIngestionCacheUpdate {
@@ -81,6 +109,10 @@ impl PendingIngestionCacheUpdate {
             && self.block_states.is_empty()
             && self.evict_block_states.is_empty()
             && self.alert_states.is_empty()
+            && !self.clear_network_heads
+            && self.network_heads.is_empty()
+            && self.alert_rules.is_none()
+            && self.alert_overrides.is_none()
     }
 }
 
@@ -90,6 +122,9 @@ struct CacheInner {
     host_metrics: HashMap<String, Arc<CachedMetricOwner>>,
     host_mount_paths: HashMap<String, Arc<BTreeSet<String>>>,
     alert_states: HashMap<String, Arc<CachedAlertStates>>,
+    network_heads: HashMap<String, Arc<CachedNetworkHeads>>,
+    alert_rules: Option<Arc<CachedAlertRules>>,
+    alert_overrides: Option<Arc<CachedAlertOverrides>>,
 }
 
 #[derive(Default)]
@@ -183,6 +218,30 @@ impl IngestionStateCache {
         inner.alert_states.get(subject_key).cloned()
     }
 
+    pub(super) fn get_network_heads(&self, network_key: &str) -> Option<Arc<CachedNetworkHeads>> {
+        let inner = self
+            .inner
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.network_heads.get(network_key).cloned()
+    }
+
+    pub(super) fn get_alert_rules(&self) -> Option<Arc<CachedAlertRules>> {
+        let inner = self
+            .inner
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.alert_rules.clone()
+    }
+
+    pub(super) fn get_alert_overrides(&self) -> Option<Arc<CachedAlertOverrides>> {
+        let inner = self
+            .inner
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.alert_overrides.clone()
+    }
+
     pub(super) fn apply(&self, update: PendingIngestionCacheUpdate) {
         if update.is_empty() {
             return;
@@ -256,6 +315,21 @@ impl IngestionStateCache {
         for (subject_key, states) in update.alert_states {
             inner.alert_states.insert(subject_key, Arc::new(states));
         }
+        if update.clear_network_heads {
+            inner.network_heads.clear();
+        }
+        if inner.network_heads.len() >= MAX_CACHED_NODES {
+            inner.network_heads.clear();
+        }
+        for (network_key, heads) in update.network_heads {
+            inner.network_heads.insert(network_key, Arc::new(heads));
+        }
+        if let Some(rules) = update.alert_rules {
+            inner.alert_rules = Some(rules);
+        }
+        if let Some(overrides) = update.alert_overrides {
+            inner.alert_overrides = Some(overrides);
+        }
     }
 
     pub(crate) fn clear_block_states(&self) {
@@ -274,6 +348,8 @@ impl IngestionStateCache {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         inner.alert_states.clear();
+        inner.alert_rules = None;
+        inner.alert_overrides = None;
     }
 
     pub(crate) fn invalidate_node(&self, node_id: &str) {
@@ -283,6 +359,7 @@ impl IngestionStateCache {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         inner.nodes.remove(node_id);
         inner.alert_states.remove(node_id);
+        inner.network_heads.clear();
     }
 
     pub(crate) fn clear(&self) {
@@ -294,5 +371,8 @@ impl IngestionStateCache {
         inner.host_metrics.clear();
         inner.host_mount_paths.clear();
         inner.alert_states.clear();
+        inner.network_heads.clear();
+        inner.alert_rules = None;
+        inner.alert_overrides = None;
     }
 }
