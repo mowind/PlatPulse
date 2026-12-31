@@ -84,6 +84,8 @@ pub(super) struct PendingIngestionCacheUpdate {
     pub(super) evict_state_history: Vec<String>,
     pub(super) relations: Vec<(String, String, String)>,
     pub(super) evict_relations: Vec<String>,
+    pub(super) evict_agent_relations_except: Vec<(String, HashSet<String>)>,
+    pub(super) networks: Vec<(String, crate::block_history::RegisteredNetworkIdentity)>,
     pub(super) block_states: Vec<(String, CachedNodeBlockState)>,
     pub(super) evict_block_states: Vec<String>,
     pub(super) alert_states: Vec<(String, CachedAlertStates)>,
@@ -107,6 +109,8 @@ impl PendingIngestionCacheUpdate {
             && self.evict_state_history.is_empty()
             && self.relations.is_empty()
             && self.evict_relations.is_empty()
+            && self.evict_agent_relations_except.is_empty()
+            && self.networks.is_empty()
             && self.block_states.is_empty()
             && self.evict_block_states.is_empty()
             && self.alert_states.is_empty()
@@ -126,6 +130,7 @@ struct CacheInner {
     network_heads: HashMap<String, Arc<CachedNetworkHeads>>,
     alert_rules: Option<Arc<CachedAlertRules>>,
     alert_overrides: Option<Arc<CachedAlertOverrides>>,
+    networks: HashMap<String, crate::block_history::RegisteredNetworkIdentity>,
 }
 
 #[derive(Default)]
@@ -243,6 +248,17 @@ impl IngestionStateCache {
         inner.alert_overrides.clone()
     }
 
+    pub(super) fn get_network(
+        &self,
+        network_key: &str,
+    ) -> Option<crate::block_history::RegisteredNetworkIdentity> {
+        let inner = self
+            .inner
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.networks.get(network_key).cloned()
+    }
+
     pub(super) fn apply(&self, update: PendingIngestionCacheUpdate) {
         if update.is_empty() {
             return;
@@ -302,8 +318,26 @@ impl IngestionStateCache {
                 entry.active_relation = None;
             }
         }
+        for (agent_id, keep_nodes) in update.evict_agent_relations_except {
+            for (nid, entry) in inner.nodes.iter_mut() {
+                if entry
+                    .active_relation
+                    .as_ref()
+                    .is_some_and(|(aid, _)| aid == &agent_id)
+                    && !keep_nodes.contains(nid)
+                {
+                    entry.active_relation = None;
+                }
+            }
+        }
         for (node_id, agent_id, network_key) in update.relations {
             inner.nodes.entry(node_id).or_default().active_relation = Some((agent_id, network_key));
+        }
+        if inner.networks.len() >= MAX_CACHED_NODES {
+            inner.networks.clear();
+        }
+        for (network_key, identity) in update.networks {
+            inner.networks.insert(network_key, identity);
         }
         for node_id in update.evict_block_states {
             if let Some(entry) = inner.nodes.get_mut(&node_id) {
@@ -363,6 +397,14 @@ impl IngestionStateCache {
         inner.network_heads.clear();
     }
 
+    pub(crate) fn clear_networks(&self) {
+        let mut inner = self
+            .inner
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.networks.clear();
+    }
+
     pub(crate) fn clear(&self) {
         let mut inner = self
             .inner
@@ -375,5 +417,6 @@ impl IngestionStateCache {
         inner.network_heads.clear();
         inner.alert_rules = None;
         inner.alert_overrides = None;
+        inner.networks.clear();
     }
 }

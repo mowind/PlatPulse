@@ -292,8 +292,10 @@ pub(super) struct ProjectionOutput {
     pub(super) chain_obs: std::collections::HashMap<String, crate::alerts::ChainObsRow>,
     pub(super) host_disk: Option<(Option<f64>, Option<String>)>,
     pub(super) host_memory: Option<(Option<i64>, Option<i64>, Option<String>)>,
-    pub(super) node_components:
-        std::collections::HashMap<(String, String), crate::alerts::ComponentRow>,
+    pub(super) node_components: std::collections::HashMap<
+        String,
+        std::collections::HashMap<String, crate::alerts::ComponentRow>,
+    >,
     pub(super) node_max_value_received_at: std::collections::HashMap<String, String>,
     pub(super) node_currency_evidence:
         std::collections::HashMap<String, crate::node_currency::CurrencyEvidence>,
@@ -305,6 +307,7 @@ pub(super) async fn save_current<I: ReportInventory>(
     tx: &mut Transaction<'_, Any>,
     history: &crate::capacity::HistoryGate,
     report: &AgentReport<I>,
+    prepared: &PreparedReportMeta,
     node_admission: &crate::block_history::NodeAdmission,
     cache: &IngestionStateCache,
     stamp: ReportStamp<'_>,
@@ -1025,16 +1028,12 @@ pub(super) async fn save_current<I: ReportInventory>(
                         std::collections::HashSet::new()
                     });
                 }
-                let redacted_ids: Vec<std::borrow::Cow<'_, str>> = snapshot
-                    .peers
-                    .iter()
-                    .map(|peer| crate::redaction::redact_peer_identity_cow(&peer.peer_id))
-                    .collect();
+                let prepared_peers = prepared.peers_by_node.get(&node.node_id);
                 let (presence_delta, next_open_ids, next_stored) = project_peers_into(
                     tx,
                     node_id,
                     snapshot,
-                    &redacted_ids,
+                    prepared_peers,
                     &peers_observed_at,
                     had_previous_successful_snapshot,
                     stored_peers,
@@ -1057,6 +1056,8 @@ pub(super) async fn save_current<I: ReportInventory>(
                     observed_at: peers_observed_at,
                     local_head,
                     delta: presence_delta,
+                    counters: prepared_peers.map(|p| p.counters),
+                    canonical_ips: prepared_peers.map(|p| p.remote_ips.as_slice()),
                 });
             }
         }
@@ -1547,9 +1548,9 @@ pub(super) async fn save_current<I: ReportInventory>(
     let preloaded_component_nodes: std::collections::HashSet<String> =
         admitted_nodes.iter().map(|(_, nid)| nid.clone()).collect();
     let mut node_components: std::collections::HashMap<
-        (String, String),
-        crate::alerts::ComponentRow,
-    > = std::collections::HashMap::with_capacity(loaded_node_components.len());
+        String,
+        std::collections::HashMap<String, crate::alerts::ComponentRow>,
+    > = std::collections::HashMap::with_capacity(preloaded_component_nodes.len());
     let mut node_max_value_received_at: std::collections::HashMap<String, String> =
         std::collections::HashMap::new();
     let mut node_currency_evidence: std::collections::HashMap<
@@ -1579,8 +1580,8 @@ pub(super) async fn save_current<I: ReportInventory>(
             let instant = row.observation_at.as_deref().or(row.received_at.as_deref());
             ev.record_component(&component_key, row.state.clone(), instant);
         }
-        node_components.insert(
-            (scope_key, component_key),
+        node_components.entry(scope_key).or_default().insert(
+            component_key,
             crate::alerts::ComponentRow {
                 state: row.state,
                 error_code: row.error_code,

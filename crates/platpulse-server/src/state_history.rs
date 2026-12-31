@@ -457,7 +457,7 @@ pub(crate) async fn record_state_batch_with_cache(
         *key_counts.entry((*node_id, *component)).or_insert(0) += 1;
     }
 
-    // 1. Reuse cached (StateLedger, RetainedState); query DB only for cache misses.
+    // 1. Only query DB for cache misses; cached nodes stay in `cached_by_node`.
     #[derive(sqlx::FromRow)]
     struct StateLedgerRow {
         node_id: String,
@@ -471,12 +471,7 @@ pub(crate) async fn record_state_batch_with_cache(
         std::collections::HashMap::new();
     let mut missing_node_ids: Vec<&str> = Vec::new();
     for &node_id in &node_ids {
-        if let Some(cached) = cached_by_node.get(node_id) {
-            for (component, (ledger, retained)) in cached.iter() {
-                ledgers.insert((node_id.to_owned(), component.clone()), ledger.clone());
-                latest_obs.insert((node_id.to_owned(), component.clone()), retained.clone());
-            }
-        } else {
+        if !cached_by_node.contains_key(node_id) {
             missing_node_ids.push(node_id);
         }
     }
@@ -567,20 +562,27 @@ pub(crate) async fn record_state_batch_with_cache(
             .copied()
             .unwrap_or(0)
             == 1;
-        let key = ((*node_id).to_owned(), (*component).to_owned());
+        let cached_pair = cached_by_node.get(*node_id).and_then(|m| m.get(*component));
+        let (ledger_opt, latest_row_opt) = if let Some((ledger, retained)) = cached_pair {
+            (Some(ledger), Some(retained))
+        } else if !ledgers.is_empty() {
+            let key = ((*node_id).to_owned(), (*component).to_owned());
+            (ledgers.get(&key), latest_obs.get(&key))
+        } else {
+            (None, None)
+        };
         let is_fast = unique
             && observed_at.as_str() >= cutoff
-            && ledgers.get(&key).is_some_and(|ledger| {
-                let latest_row = latest_obs.get(&key);
+            && ledger_opt.is_some_and(|ledger| {
                 if observed_at <= ledger.last_observed_at
                     || observed_at <= ledger.last_delivery_at
-                    || latest_row.is_some_and(|row| observed_at <= row.observed_at)
+                    || latest_row_opt.is_some_and(|row| observed_at <= row.observed_at)
                 {
                     return false;
                 }
                 let latest_vec = ledger.latest();
-                let previous = latest_row.map(|row| &row.vector).or(Some(&latest_vec));
-                let previous_at = latest_row
+                let previous = latest_row_opt.map(|row| &row.vector).or(Some(&latest_vec));
+                let previous_at = latest_row_opt
                     .map(|row| row.observed_at.as_str())
                     .or(ledger.last_entry_at.as_deref());
                 entry_kind(
@@ -600,7 +602,8 @@ pub(crate) async fn record_state_batch_with_cache(
         }
     }
 
-    // 4. Flush fast unchanged ledger updates in one chunked multi-row upsert.
+    // 4. Sort in PK order and flush fast unchanged ledger updates in one chunked multi-row upsert.
+    fast_updates.sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(b.1)));
     for chunk in fast_updates.chunks(40) {
         let values = std::iter::repeat_n("(?,?,?,?,?,?,?,?,?,?,NULL,?,1,1,0,0,0,?)", chunk.len())
             .collect::<Vec<_>>()
@@ -659,17 +662,24 @@ pub(crate) async fn record_state_batch_with_cache(
         }
         let mut node_map = std::collections::HashMap::new();
         let mut complete = true;
+        let cached_node = cached_by_node.get(node_id);
         for (nid, component, observation, observed_at, received_at) in &fast_updates {
             if *nid != node_id {
                 continue;
             }
-            let key = ((*nid).to_owned(), (*component).to_owned());
-            let (Some(mut ledger), Some(retained)) =
-                (ledgers.remove(&key), latest_obs.remove(&key))
-            else {
-                complete = false;
-                break;
-            };
+            let (mut ledger, retained) =
+                if let Some(pair) = cached_node.and_then(|m| m.get(*component)) {
+                    pair.clone()
+                } else {
+                    let key = ((*nid).to_owned(), (*component).to_owned());
+                    match (ledgers.remove(&key), latest_obs.remove(&key)) {
+                        (Some(l), Some(r)) => (l, r),
+                        _ => {
+                            complete = false;
+                            break;
+                        }
+                    }
+                };
             if *observed_at < ledger.first_observed_at {
                 ledger.first_observed_at = observed_at.clone();
             }

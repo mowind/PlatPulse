@@ -102,6 +102,9 @@ pub(super) struct Admission {
     pub(super) preloaded_owners: std::collections::HashMap<String, String>,
     /// Nodes already confirmed active and owned by this Agent in the current tx.
     pub(super) preloaded_active_nodes: std::collections::HashSet<String>,
+    /// Networks loaded from DB during this admission (positive hits only).
+    pub(super) newly_loaded_networks:
+        Vec<(String, crate::block_history::RegisteredNetworkIdentity)>,
 }
 
 /// A storage statement failed while a Report was ingested.
@@ -191,6 +194,13 @@ impl Admission {
             .filter(|node| self.nodes.admits(node.node_id))
             .map(|node| (node, node.node_id.to_string()))
             .collect();
+        if !self.inventory_unchanged {
+            let keep: std::collections::HashSet<String> =
+                admitted_nodes.iter().map(|(_, nid)| nid.clone()).collect();
+            cache_update
+                .evict_agent_relations_except
+                .push((agent_id.to_owned(), keep));
+        }
         let skip_node_upsert = self.inventory_unchanged
             && admitted_nodes
                 .iter()
@@ -390,13 +400,15 @@ pub(super) async fn admit_report<I: ReportInventory>(
     tx: &mut Transaction<'_, Any>,
     agent_id: &str,
     report: &AgentReport<I>,
-    hash: &Sha256Hex,
+    prepared: &PreparedReportMeta,
     cutover: InventoryCutover,
+    cache: &IngestionStateCache,
     batch_ctx: &mut BatchTxContext,
 ) -> Result<ReportVerdict, IngestFailure> {
-    let (replay, sequence_taken) = find_replay_or_sequence_taken::<I>(tx, agent_id, report, hash)
-        .await
-        .map_err(IngestFailure::of("read stored receipt"))?;
+    let (replay, sequence_taken) =
+        find_replay_or_sequence_taken::<I>(tx, agent_id, report, prepared)
+            .await
+            .map_err(IngestFailure::of("read stored receipt"))?;
     if let Some(replay) = replay {
         return Ok(ReportVerdict::Replay(replay));
     }
@@ -438,7 +450,7 @@ pub(super) async fn admit_report<I: ReportInventory>(
     }
 
     let declared_revision = report.inventory.declared_revision();
-    let inventory_hash = report.inventory.accepted_sha256();
+    let inventory_hash = prepared.inventory_hash.clone();
     let inventory_unchanged = agent.inventory_sha256.as_deref() == Some(inventory_hash.as_str());
     // Frozen v1: the Agent declares its own monotonically increasing revision.
     if let Some(declared) = declared_revision {
@@ -479,35 +491,69 @@ pub(super) async fn admit_report<I: ReportInventory>(
         std::collections::HashMap::with_capacity(all_node_ids.len());
     let mut preloaded_active_nodes: std::collections::HashSet<String> =
         std::collections::HashSet::with_capacity(all_node_ids.len());
-    for chunk in all_node_ids.chunks(250) {
-        let ph = crate::database::placeholder_list(chunk.len());
-        let sql = crate::database::bind_placeholders_owned(
-            tx,
-            format!(
-                "SELECT node_id, agent_id, lifecycle, 0 AS is_deleted FROM nodes WHERE node_id IN ({ph}) \
-                 UNION ALL \
-                 SELECT node_id, '', '', 1 AS is_deleted FROM deleted_nodes WHERE node_id IN ({ph})"
-            ),
-        );
-        let mut query = sqlx::query_as::<_, (String, String, String, i64)>(&sql);
-        for nid in chunk {
-            query = query.bind(nid);
-        }
-        for nid in chunk {
-            query = query.bind(nid);
-        }
-        for (nid, owner, lifecycle, is_deleted) in query
-            .fetch_all(&mut **tx)
-            .await
-            .map_err(IngestFailure::of("read node purge and owner"))?
-        {
-            if is_deleted != 0 {
-                purged_ids.insert(nid);
-            } else {
-                if owner == agent_id && lifecycle == "active" {
+    let active_nodes_cached = if tx.backend_name() == "SQLite" && inventory_unchanged {
+        let mut all_hit = true;
+        for nid in &all_node_ids {
+            match cache.get_relation(nid) {
+                Some((cached_agent, cached_net)) if cached_agent == agent_id => {
+                    if let Some(inv_node) = report
+                        .inventory
+                        .nodes()
+                        .iter()
+                        .find(|n| n.node_id.to_string() == *nid)
+                        && cached_net != inv_node.network_key.as_str()
+                    {
+                        all_hit = false;
+                        break;
+                    }
+                    preloaded_owners.insert(nid.clone(), cached_agent);
                     preloaded_active_nodes.insert(nid.clone());
                 }
-                preloaded_owners.insert(nid, owner);
+                _ => {
+                    all_hit = false;
+                    break;
+                }
+            }
+        }
+        if !all_hit {
+            preloaded_owners.clear();
+            preloaded_active_nodes.clear();
+        }
+        all_hit
+    } else {
+        false
+    };
+    if !active_nodes_cached {
+        for chunk in all_node_ids.chunks(250) {
+            let ph = crate::database::placeholder_list(chunk.len());
+            let sql = crate::database::bind_placeholders_owned(
+                tx,
+                format!(
+                    "SELECT node_id, agent_id, lifecycle, 0 AS is_deleted FROM nodes WHERE node_id IN ({ph}) \
+                     UNION ALL \
+                     SELECT node_id, '', '', 1 AS is_deleted FROM deleted_nodes WHERE node_id IN ({ph})"
+                ),
+            );
+            let mut query = sqlx::query_as::<_, (String, String, String, i64)>(&sql);
+            for nid in chunk {
+                query = query.bind(nid);
+            }
+            for nid in chunk {
+                query = query.bind(nid);
+            }
+            for (nid, owner, lifecycle, is_deleted) in query
+                .fetch_all(&mut **tx)
+                .await
+                .map_err(IngestFailure::of("read node purge and owner"))?
+            {
+                if is_deleted != 0 {
+                    purged_ids.insert(nid);
+                } else {
+                    if owner == agent_id && lifecycle == "active" {
+                        preloaded_active_nodes.insert(nid.clone());
+                    }
+                    preloaded_owners.insert(nid, owner);
+                }
             }
         }
     }
@@ -524,6 +570,8 @@ pub(super) async fn admit_report<I: ReportInventory>(
         String,
         crate::block_history::RegisteredNetworkIdentity,
     > = std::collections::HashMap::new();
+    let mut newly_loaded_networks: Vec<(String, crate::block_history::RegisteredNetworkIdentity)> =
+        Vec::new();
     if !network_keys_to_check.is_empty() {
         let mut missing_keys: Vec<&str> = Vec::new();
         for key in network_keys_to_check {
@@ -541,6 +589,13 @@ pub(super) async fn admit_report<I: ReportInventory>(
                         ));
                     }
                 }
+            } else if let Some(identity) = cache.get_network(key) {
+                if batch_ctx.enabled {
+                    batch_ctx
+                        .networks
+                        .insert(key.to_owned(), Some(identity.clone()));
+                }
+                registered_networks.insert(key.to_owned(), identity);
             } else {
                 missing_keys.push(key);
             }
@@ -573,6 +628,7 @@ pub(super) async fn admit_report<I: ReportInventory>(
                         .networks
                         .insert(key.clone(), Some(identity.clone()));
                 }
+                newly_loaded_networks.push((key.clone(), identity.clone()));
                 registered_networks.insert(key, identity);
             }
         }
@@ -627,6 +683,7 @@ pub(super) async fn admit_report<I: ReportInventory>(
         registered_networks,
         preloaded_owners,
         preloaded_active_nodes,
+        newly_loaded_networks,
     })))
 }
 

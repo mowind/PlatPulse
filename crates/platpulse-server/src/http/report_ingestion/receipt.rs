@@ -288,7 +288,7 @@ pub(super) async fn find_replay_or_sequence_taken<I: ReportInventory>(
     tx: &mut Transaction<'_, Any>,
     agent_id: &str,
     report: &AgentReport<I>,
-    hash: &Sha256Hex,
+    prepared: &PreparedReportMeta,
 ) -> Result<(Option<Replay>, bool), sqlx::Error> {
     #[derive(FromRow)]
     struct ReceiptPrecheckRow {
@@ -296,20 +296,19 @@ pub(super) async fn find_replay_or_sequence_taken<I: ReportInventory>(
         report_body_sha256: String,
         receipt_body: Vec<u8>,
     }
-    let report_id_str = report.report_id.to_string();
     let rows = sqlx::query_as::<_, ReceiptPrecheckRow>(
         "SELECT report_id, report_body_sha256, receipt_body FROM agent_report_receipts \
          WHERE report_id = $1 OR (agent_id = $2 AND agent_epoch = $3 AND boot_id = $4 AND report_sequence = $5)",
     )
-    .bind(&report_id_str)
+    .bind(&prepared.report_id_str)
     .bind(agent_id)
     .bind(report.agent_epoch as i64)
-    .bind(report.boot_id.to_string())
+    .bind(&prepared.boot_id_str)
     .bind(report.report_sequence as i64)
     .fetch_all(&mut **tx)
     .await?;
-    if let Some(stored) = rows.iter().find(|r| r.report_id == report_id_str) {
-        if stored.report_body_sha256 != hash.to_string() {
+    if let Some(stored) = rows.iter().find(|r| r.report_id == prepared.report_id_str) {
+        if stored.report_body_sha256 != prepared.hash_str {
             return Ok((Some(Replay::IdentityConflict), false));
         }
         let live = sqlx::query_scalar::<_, i64>(
@@ -424,6 +423,7 @@ pub(super) async fn store_receipt<I: ReportInventory>(
     tx: &mut Transaction<'_, Any>,
     report: &AgentReport<I>,
     hash: &Sha256Hex,
+    prepared: &PreparedReportMeta,
     receipt: &IngestReceipt,
     received_at: &str,
     evidence: Option<RejectionEvidence>,
@@ -441,12 +441,12 @@ pub(super) async fn store_receipt<I: ReportInventory>(
     let disposition = receipt.disposition();
     let receipt_bytes = receipt.to_bytes();
     let inserted = sqlx::query("INSERT INTO agent_report_receipts (report_id, agent_id, agent_epoch, boot_id, report_sequence, report_body_sha256, disposition, receipt_body, received_at, rejection_code, inventory_revision, inventory_sha256, inventory_protocol_major) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) ON CONFLICT DO NOTHING")
-        .bind(report.report_id.to_string())
+        .bind(&prepared.report_id_str)
         .bind(&agent_id)
         .bind(report.agent_epoch as i64)
-        .bind(report.boot_id.to_string())
+        .bind(&prepared.boot_id_str)
         .bind(report.report_sequence as i64)
-        .bind(hash.to_string())
+        .bind(&prepared.hash_str)
         .bind(disposition_name(disposition))
         .bind(&receipt_bytes)
         .bind(received_at)

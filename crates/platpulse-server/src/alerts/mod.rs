@@ -1953,7 +1953,9 @@ fn evidence_json_at(
         state: &transition.state,
         threshold,
     };
-    serde_json::to_string(&payload).expect("alert evidence serializes")
+    let mut buf = Vec::with_capacity(256);
+    serde_json::to_writer(&mut buf, &payload).expect("alert evidence serializes");
+    String::from_utf8(buf).expect("serde_json writes valid UTF-8")
 }
 
 /// Evaluate the subjects of one accepted Agent report. Called inside the
@@ -2021,7 +2023,7 @@ pub(crate) struct ReportEvalPreload {
     pub(crate) network_reference_heads: HashMap<String, Option<i64>>,
     pub(crate) block_states: HashMap<String, BlockStateRow>,
     pub(crate) chain_obs: HashMap<String, ChainObsRow>,
-    pub(crate) components: HashMap<(String, String), ComponentRow>,
+    pub(crate) components: HashMap<String, HashMap<String, ComponentRow>>,
     pub(crate) node_max_value_received_at: HashMap<String, String>,
     pub(crate) currency: HashMap<String, crate::node_currency::CurrencyEvidence>,
     pub(crate) preloaded_component_nodes: std::collections::HashSet<String>,
@@ -2053,7 +2055,7 @@ struct ReportEvalContext {
     agent_last_received_at: Option<String>,
     host_disk: (Option<f64>, Option<String>),
     host_memory: Option<(Option<i64>, Option<i64>, Option<String>)>,
-    components: HashMap<(String, String), ComponentRow>,
+    components: HashMap<String, HashMap<String, ComponentRow>>,
     node_max_value_received_at: HashMap<String, String>,
     currency: HashMap<String, crate::node_currency::CurrencyEvidence>,
     block_states: HashMap<String, BlockStateRow>,
@@ -2127,7 +2129,7 @@ impl ReportEvalContext {
         let mut overrides = preload.preloaded_overrides;
         let preloaded_component_nodes = preload.preloaded_component_nodes;
         let mut components = preload.components;
-        components.retain(|(nid, _), _| preloaded_component_nodes.contains(nid));
+        components.retain(|nid, _| preloaded_component_nodes.contains(nid));
         let mut node_max_value_received_at = preload.node_max_value_received_at;
         node_max_value_received_at.retain(|nid, _| preloaded_component_nodes.contains(nid));
         let mut currency = preload.currency;
@@ -2283,8 +2285,8 @@ impl ReportEvalContext {
                         let instant = observation_at.as_deref().or(received_at.as_deref());
                         ev.record_component(&component_key, state.clone(), instant);
                     }
-                    components.insert(
-                        (node_id, component_key),
+                    components.entry(node_id).or_default().insert(
+                        component_key,
                         ComponentRow {
                             state,
                             error_code,
@@ -2568,7 +2570,7 @@ impl ReportEvalContext {
         let mut enabled = raw.enabled;
         let mut severity = raw.severity.clone();
         let mut condition: RuleCondition = raw.condition.clone()?;
-        if subject_kind == SubjectKind::Node {
+        if subject_kind == SubjectKind::Node && !self.overrides.is_empty() {
             if let Some(network_key) = self.node_networks.get(subject_key)
                 && let Some(ov) = self.overrides.get(&(
                     rule_key.to_owned(),
@@ -2662,10 +2664,7 @@ impl ReportEvalContext {
                 },
             },
             (SubjectKind::Node, "node.rpc_unreachable") => {
-                match self
-                    .components
-                    .get(&(subject_key.to_owned(), "rpc".to_owned()))
-                {
+                match self.components.get(subject_key).and_then(|m| m.get("rpc")) {
                     Some(row) => component_input(
                         (
                             Some(row.state.clone()),
@@ -2710,7 +2709,8 @@ impl ReportEvalContext {
             (SubjectKind::Node, "node.process_not_running") => {
                 match self
                     .components
-                    .get(&(subject_key.to_owned(), "process".to_owned()))
+                    .get(subject_key)
+                    .and_then(|m| m.get("process"))
                 {
                     Some(row) => component_input(
                         (
@@ -2776,7 +2776,8 @@ impl ReportEvalContext {
                 }
                 let row = self
                     .components
-                    .get(&(subject_key.to_owned(), "sync".to_owned()))
+                    .get(subject_key)
+                    .and_then(|m| m.get("sync"))
                     .map(|s| {
                         let c = self.chain_obs.get(subject_key);
                         (
@@ -2792,7 +2793,8 @@ impl ReportEvalContext {
             (SubjectKind::Node, "node.network_identity_mismatch") => {
                 let row = self
                     .components
-                    .get(&(subject_key.to_owned(), "network_identity".to_owned()))
+                    .get(subject_key)
+                    .and_then(|m| m.get("network_identity"))
                     .map(|s| {
                         let c = self.chain_obs.get(subject_key);
                         (
@@ -2814,7 +2816,8 @@ impl ReportEvalContext {
             (SubjectKind::Node, "node.consensus_stalled") => {
                 let row = self
                     .components
-                    .get(&(subject_key.to_owned(), "consensus".to_owned()))
+                    .get(subject_key)
+                    .and_then(|m| m.get("consensus"))
                     .map(|s| {
                         let c = self.chain_obs.get(subject_key);
                         (

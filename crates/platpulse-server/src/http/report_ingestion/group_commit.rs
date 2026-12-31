@@ -166,6 +166,7 @@ pub(super) struct PendingReportInput {
     pub(super) hash: Sha256Hex,
     pub(super) cutover: InventoryCutover,
     pub(super) payload: PendingReportPayload,
+    pub(super) prepared: std::sync::Arc<super::PreparedReportMeta>,
 }
 
 struct PendingReport {
@@ -311,6 +312,7 @@ impl SqliteGroupCommit {
                         &item.input.hash,
                         &parsed,
                         item.input.cutover,
+                        &item.input.prepared,
                         &mut batch_ctx,
                     )
                     .await
@@ -324,6 +326,7 @@ impl SqliteGroupCommit {
                         &item.input.hash,
                         &parsed,
                         item.input.cutover,
+                        &item.input.prepared,
                         &mut batch_ctx,
                     )
                     .await
@@ -366,6 +369,11 @@ impl SqliteGroupCommit {
                         }
                         if let Some(overrides) = &cache_update.alert_overrides {
                             batch_ctx.alert_overrides = Some(std::sync::Arc::clone(overrides));
+                        }
+                        for (network_key, identity) in &cache_update.networks {
+                            batch_ctx
+                                .networks
+                                .insert(network_key.clone(), Some(identity.clone()));
                         }
                     }
                     events_to_publish.push(events);

@@ -217,6 +217,7 @@ async fn ingest_report(
         }
     }
     let node_ids: Vec<String> = node_id_set.into_iter().map(|id| id.to_string()).collect();
+    let prepared = std::sync::Arc::new(PreparedReportMeta::from_payload(&payload, &hash));
     let _node_fences = fences.nodes.hold_all(node_ids).await;
 
     if state.db().backend() == crate::database::StorageBackend::Sqlite {
@@ -230,6 +231,7 @@ async fn ingest_report(
                     hash,
                     cutover,
                     payload,
+                    prepared,
                 },
             )
             .await;
@@ -265,6 +267,7 @@ async fn ingest_report(
                 &hash,
                 r,
                 cutover,
+                &prepared,
                 &mut batch_ctx,
             )
             .await
@@ -278,6 +281,7 @@ async fn ingest_report(
                 &hash,
                 r,
                 cutover,
+                &prepared,
                 &mut batch_ctx,
             )
             .await
@@ -335,9 +339,20 @@ pub(super) async fn execute_report_in_tx<I: ReportInventory>(
     hash: &Sha256Hex,
     parsed: &AgentReport<I>,
     cutover: crate::cutover::InventoryCutover,
+    prepared: &PreparedReportMeta,
     batch_ctx: &mut BatchTxContext,
 ) -> ReportTxOutcome {
-    let admission = match admit_report(tx, &auth.agent_id, parsed, hash, cutover, batch_ctx).await {
+    let admission = match admit_report(
+        tx,
+        &auth.agent_id,
+        parsed,
+        prepared,
+        cutover,
+        state.ingestion_cache(),
+        batch_ctx,
+    )
+    .await
+    {
         Ok(ReportVerdict::Admitted(admission)) => *admission,
         Ok(ReportVerdict::Replay(replay)) => {
             return ReportTxOutcome::RollbackAndRespond(replay.into_response(&request_id.0));
@@ -388,8 +403,16 @@ pub(super) async fn execute_report_in_tx<I: ReportInventory>(
             ));
             let evidence = RejectionEvidence::of(parsed, &receipt);
             let received_at = now().to_string();
-            return match store_receipt(tx, parsed, hash, &receipt, &received_at, Some(evidence))
-                .await
+            return match store_receipt(
+                tx,
+                parsed,
+                hash,
+                prepared,
+                &receipt,
+                &received_at,
+                Some(evidence),
+            )
+            .await
             {
                 Ok(StoreOutcome::Stored(receipt_bytes, disposition)) => {
                     ReportTxOutcome::CommitAndRespond {
@@ -434,8 +457,7 @@ pub(super) async fn execute_report_in_tx<I: ReportInventory>(
         parsed.host.clock_skew.latest,
         parsed.generated_at,
     );
-    let capabilities =
-        serde_json::to_string(&parsed.agent_capabilities).expect("capabilities serialize");
+    let capabilities = prepared.capabilities_json.as_str();
     let mut admission_cache_update = PendingIngestionCacheUpdate::default();
     let (mut ownership_contradiction, owned_report_node_ids) = match admission
         .apply(
@@ -476,6 +498,7 @@ pub(super) async fn execute_report_in_tx<I: ReportInventory>(
         registered_networks,
         preloaded_owners: _,
         preloaded_active_nodes: _,
+        newly_loaded_networks,
     } = admission;
     let geo_provider = state.geo_config().provider;
     let history = state.capacity().history_gate();
@@ -483,6 +506,7 @@ pub(super) async fn execute_report_in_tx<I: ReportInventory>(
         tx,
         &history,
         parsed,
+        prepared,
         &node_admission,
         state.ingestion_cache(),
         stamp,
@@ -504,6 +528,8 @@ pub(super) async fn execute_report_in_tx<I: ReportInventory>(
     let mut cache_update = projection.cache_update;
     cache_update.relations = admission_cache_update.relations;
     cache_update.evict_relations = admission_cache_update.evict_relations;
+    cache_update.evict_agent_relations_except = admission_cache_update.evict_agent_relations_except;
+    cache_update.networks = newly_loaded_networks;
     let mut cached_block_states = std::collections::HashMap::new();
     for s in &parsed.block_summaries {
         let nid = s.node_id.to_string();
@@ -777,7 +803,7 @@ pub(super) async fn execute_report_in_tx<I: ReportInventory>(
         }))
     };
     let (stored_receipt_bytes, stored_disposition) =
-        match store_receipt(tx, parsed, hash, &receipt, &now_text, None).await {
+        match store_receipt(tx, parsed, hash, prepared, &receipt, &now_text, None).await {
             Ok(StoreOutcome::Stored(bytes, disposition)) => (bytes, disposition),
             Ok(StoreOutcome::Replay(replay)) => {
                 return ReportTxOutcome::RollbackAndRespond(replay.into_response(&request_id.0));
@@ -802,14 +828,14 @@ pub(super) async fn execute_report_in_tx<I: ReportInventory>(
                 ));
             }
         };
-    let report_id_str = parsed.report_id.to_string();
-    let previous_boot_id_str = parsed.previous_boot_id.map(|v| v.to_string());
+    let report_id_str = prepared.report_id_str.as_str();
+    let previous_boot_id_str = prepared.previous_boot_id_str.as_deref();
     let lifecycle_status = match parsed.boot_transition {
         platpulse_core::BootTransition::Closing => "closed",
         _ => "active",
     };
-    let boot_id_str = parsed.boot_id.to_string();
-    let needs_stale_boot_close = agent.active_boot_id.as_deref() != Some(boot_id_str.as_str())
+    let boot_id_str = prepared.boot_id_str.as_str();
+    let needs_stale_boot_close = agent.active_boot_id.as_deref() != Some(boot_id_str)
         || agent.active_boot_status != "active";
     if needs_stale_boot_close
         && let Err(stale_failure) = sqlx::query(
@@ -820,7 +846,7 @@ pub(super) async fn execute_report_in_tx<I: ReportInventory>(
         .bind(&now_text)
         .bind(&auth.agent_id)
         .bind(parsed.agent_epoch as i64)
-        .bind(&boot_id_str)
+        .bind(boot_id_str)
         .execute(&mut **tx)
         .await
     {
@@ -834,12 +860,12 @@ pub(super) async fn execute_report_in_tx<I: ReportInventory>(
     let boot_upsert = sqlx::query("INSERT INTO agent_boots (agent_id, agent_epoch, boot_id, status, previous_boot_id, last_sequence, close_report_id, closed_at, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, CASE WHEN $7='closed' THEN $8 ELSE NULL END, CASE WHEN $9='closed' THEN $10 ELSE NULL END, $11, $12) ON CONFLICT(agent_id, agent_epoch, boot_id) DO UPDATE SET status=excluded.status, previous_boot_id=COALESCE(excluded.previous_boot_id, agent_boots.previous_boot_id), last_sequence=CASE WHEN agent_boots.last_sequence >= excluded.last_sequence THEN agent_boots.last_sequence ELSE excluded.last_sequence END, close_report_id=COALESCE(excluded.close_report_id, agent_boots.close_report_id), closed_at=COALESCE(excluded.closed_at, agent_boots.closed_at), updated_at=excluded.updated_at")
         .bind(&auth.agent_id)
         .bind(parsed.agent_epoch as i64)
-        .bind(&boot_id_str)
+        .bind(boot_id_str)
         .bind(lifecycle_status)
-        .bind(previous_boot_id_str.as_deref())
+        .bind(previous_boot_id_str)
         .bind(parsed.report_sequence as i64)
         .bind(lifecycle_status)
-        .bind(&report_id_str)
+        .bind(report_id_str)
         .bind(lifecycle_status)
         .bind(&now_text)
         .bind(&now_text)
@@ -866,7 +892,7 @@ pub(super) async fn execute_report_in_tx<I: ReportInventory>(
     };
     let should_activate_new_boot = parsed.boot_transition
         == platpulse_core::BootTransition::DrainedPrevious
-        && previous_boot_id_str.as_deref() == agent.active_boot_id.as_deref();
+        && previous_boot_id_str == agent.active_boot_id.as_deref();
     let shutdown_diag = parsed.host.spool.latest.as_ref();
     let shutdown_state = shutdown_diag
         .and_then(|v| v.shutdown_state.as_deref())
@@ -878,9 +904,9 @@ pub(super) async fn execute_report_in_tx<I: ReportInventory>(
         .and_then(|value| value.shutdown_last_error.as_deref())
         .map(crate::redaction::redact_sensitive);
     let updated = sqlx::query("UPDATE agents SET active_boot_id=$1, active_boot_status=$2, previous_boot_id=$3, close_report_id=CASE WHEN $4='closed' THEN $5 ELSE close_report_id END, last_report_sequence=$6, last_inventory_revision=$7, inventory_sha256=$8, inventory_protocol_major=$9, last_received_at=$10, clock_skew_ms=$11, clock_status=$12, agent_capabilities_json=$13, shutdown_state=$14, shutdown_started_at=$15, shutdown_deadline_at=$16, shutdown_finished_at=$17, shutdown_unresolved_from=$18, shutdown_unresolved_to=$19, shutdown_last_error=$20, shutdown_forced=$21, shutdown_report_id=CASE WHEN $22='closed' THEN $23 ELSE shutdown_report_id END, shutdown_report_sequence=$24, shutdown_updated_at=$25, updated_at=$26 WHERE agent_id=$27")
-        .bind(&boot_id_str).bind(lifecycle_status)
-        .bind(previous_boot_id_str.as_deref())
-        .bind(lifecycle_status).bind(&report_id_str)
+        .bind(boot_id_str).bind(lifecycle_status)
+        .bind(previous_boot_id_str)
+        .bind(lifecycle_status).bind(report_id_str)
         .bind(parsed.report_sequence as i64).bind(effective_inventory_revision as i64)
         .bind(inventory_hash.as_str()).bind(I::protocol_version() as i64)
         .bind(&now_text).bind(clock_skew_ms).bind(clock_status)
@@ -894,7 +920,7 @@ pub(super) async fn execute_report_in_tx<I: ReportInventory>(
         .bind(shutdown_last_error.as_deref())
         .bind(shutdown_diag.and_then(|v| v.shutdown_forced).unwrap_or(false) as i64)
         .bind(lifecycle_status)
-        .bind(&report_id_str)
+        .bind(report_id_str)
         .bind(parsed.report_sequence as i64)
         .bind(&now_text)
         .bind(&now_text)
@@ -3989,5 +4015,190 @@ mod tests {
         .await
         .unwrap();
         assert_eq!((arrivals2, departures2), (1, 2));
+    }
+
+    #[tokio::test]
+    async fn phase10_network_and_active_node_caches_invalidate_on_admin_mutations_and_retire() {
+        let (_dir, state, agent_id) = state_with_agent().await;
+        let now = crate::auth::now_utc();
+        let make_rep = |report_id: &str, seq: u64, offset_secs: i64, include_b: bool| {
+            let ts = crate::auth::format_rfc3339(now + time::Duration::seconds(offset_secs));
+            let mut inv_nodes = vec![serde_json::json!({
+                "node_id": V2_NODE_A,
+                "display_name": "Node A",
+                "network_key": "platon-mainnet",
+                "rpc_endpoint": "ws://127.0.0.1:6790"
+            })];
+            let mut obs_nodes = vec![serde_json::json!({
+                "node_id": V2_NODE_A,
+                "process": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": seq, "value_revision": seq,
+                    "latest": { "pid": 1, "started_at": "2026-01-01T00:00:00Z", "cpu_percent": 1.0, "memory_bytes": 1024, "uptime_ms": 1000 } },
+                "chain": {
+                    "rpc": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": seq, "value_revision": seq,
+                        "latest": { "client_version": "PlatON/v1.5.1", "namespaces": ["eth"], "methods": ["eth_blockNumber"] } },
+                    "sync": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": seq, "value_revision": seq,
+                        "latest": { "syncing": false, "current_block": 100 + seq, "highest_block": 100 + seq, "pulled_states": 0, "known_states": 0 } },
+                    "consensus": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": seq, "value_revision": seq,
+                        "latest": { "epoch": 1, "view_number": seq, "validator": true, "highest_qc_block": 100 + seq, "highest_lock_block": 99 + seq, "highest_commit_block": 98 + seq } },
+                    "network_identity": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": 1, "value_revision": 1,
+                        "latest": { "genesis_hash": "0x0000000000000000000000000000000000000000000000000000000000000001", "chain_id": 210425, "p2p_network_id": 210425, "address_hrp": "lat" } },
+                    "static_metadata": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": 1, "value_revision": 1,
+                        "latest": { "node_key_fingerprint": "0x0000000000000000000000000000000000000000", "enode": "enode://00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001@127.0.0.1:16789" } },
+                    "peers": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": seq, "value_revision": seq,
+                        "latest": { "peers": [{
+                            "peer_id": "0000000000000000000000000000000000000000000000000000000000000001",
+                            "remote_ip": "203.0.113.4",
+                            "direction": "inbound",
+                            "trusted": true,
+                            "static_peer": false,
+                            "consensus_peer": true,
+                            "client_name": "PlatON/v1.5.1",
+                            "caps": ["cbft/1"],
+                            "cbft_protocol_version": 1,
+                            "cbft_highest_qc_block": 100 + seq,
+                            "cbft_locked_block": 99 + seq,
+                            "cbft_commit_block": 98 + seq
+                        }] } }
+                }
+            })];
+            if include_b {
+                inv_nodes.push(serde_json::json!({
+                    "node_id": V2_NODE_B,
+                    "display_name": "Node B",
+                    "network_key": "platon-mainnet",
+                    "rpc_endpoint": "ws://127.0.0.1:6791"
+                }));
+                obs_nodes.push(serde_json::json!({
+                    "node_id": V2_NODE_B,
+                    "process": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": seq, "value_revision": seq,
+                        "latest": { "pid": 2, "started_at": "2026-01-01T00:00:00Z", "cpu_percent": 1.0, "memory_bytes": 1024, "uptime_ms": 1000 } },
+                    "chain": {
+                        "rpc": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": seq, "value_revision": seq,
+                            "latest": { "client_version": "PlatON/v1.5.1", "namespaces": ["eth"], "methods": ["eth_blockNumber"] } },
+                        "sync": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": seq, "value_revision": seq,
+                            "latest": { "syncing": false, "current_block": 100 + seq, "highest_block": 100 + seq, "pulled_states": 0, "known_states": 0 } },
+                        "consensus": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": seq, "value_revision": seq,
+                            "latest": { "epoch": 1, "view_number": seq, "validator": true, "highest_qc_block": 100 + seq, "highest_lock_block": 99 + seq, "highest_commit_block": 98 + seq } },
+                        "network_identity": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": 1, "value_revision": 1,
+                            "latest": { "genesis_hash": "0x0000000000000000000000000000000000000000000000000000000000000001", "chain_id": 210425, "p2p_network_id": 210425, "address_hrp": "lat" } },
+                        "static_metadata": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": 1, "value_revision": 1,
+                            "latest": { "node_key_fingerprint": "0x0000000000000000000000000000000000000000", "enode": "enode://00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000002@127.0.0.1:16790" } }
+                    }
+                }));
+            }
+            let val = serde_json::json!({
+                "protocol_version": 2,
+                "agent_id": agent_id,
+                "agent_epoch": 1,
+                "boot_id": "0195f2a1-0000-4000-8000-000000000100",
+                "boot_transition": "continuing",
+                "report_sequence": seq,
+                "report_id": report_id,
+                "generated_at": ts,
+                "agent_version": "0.2.2",
+                "agent_capabilities": ["block_summary"],
+                "inventory": { "nodes": inv_nodes },
+                "host": {
+                    "cpu_percent": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": seq, "value_revision": seq, "latest": 1.0 },
+                    "memory": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": seq, "value_revision": seq, "latest": { "total_bytes": 1000, "used_bytes": 100 } },
+                    "load": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": seq, "value_revision": seq, "latest": { "load1": 0.1, "load5": 0.1, "load15": 0.1 } },
+                    "disk": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": seq, "value_revision": seq, "latest": { "mounts": [{ "mount_path": "/", "total_bytes": 1000, "used_bytes": 100 }] } },
+                    "network_throughput": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": seq, "value_revision": seq, "latest": { "rx_bytes_per_sec": 1, "tx_bytes_per_sec": 1 } },
+                    "clock_skew": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": seq, "value_revision": seq, "latest": 0 },
+                    "spool": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": seq, "value_revision": seq, "latest": { "queued_bytes": 0, "queued_reports": 0, "oldest_queued_age_ms": 0, "dropped_reports": 0, "dropped_samples": 0 } }
+                },
+                "nodes": obs_nodes,
+                "block_summaries": [],
+                "history_gaps": []
+            });
+            serde_json::to_vec(&val).unwrap()
+        };
+
+        // 1. First report populates network cache and both active-node relation caches.
+        assert_eq!(
+            submit_v2(
+                &state,
+                &agent_id,
+                make_rep("0195f2a1-9400-4000-8000-000000000001", 1, -20, true)
+            )
+            .await
+            .disposition,
+            ReceiptDisposition::Accepted
+        );
+        assert!(
+            state
+                .ingestion_cache()
+                .get_network("platon-mainnet")
+                .is_some()
+        );
+        assert_eq!(
+            state.ingestion_cache().get_relation(V2_NODE_A),
+            Some((agent_id.clone(), "platon-mainnet".to_owned()))
+        );
+        assert_eq!(
+            state.ingestion_cache().get_relation(V2_NODE_B),
+            Some((agent_id.clone(), "platon-mainnet".to_owned()))
+        );
+
+        // 2. Second report with unchanged inventory hits both caches cleanly.
+        assert_eq!(
+            submit_v2(
+                &state,
+                &agent_id,
+                make_rep("0195f2a1-9400-4000-8000-000000000002", 2, -10, true)
+            )
+            .await
+            .disposition,
+            ReceiptDisposition::Accepted
+        );
+
+        // 3. Clearing network cache (admin mutation hook) forces reload on next report.
+        state.ingestion_cache().clear_networks();
+        assert!(
+            state
+                .ingestion_cache()
+                .get_network("platon-mainnet")
+                .is_none()
+        );
+        assert_eq!(
+            submit_v2(
+                &state,
+                &agent_id,
+                make_rep("0195f2a1-9400-4000-8000-000000000003", 3, -6, true)
+            )
+            .await
+            .disposition,
+            ReceiptDisposition::Accepted
+        );
+        assert!(
+            state
+                .ingestion_cache()
+                .get_network("platon-mainnet")
+                .is_some()
+        );
+
+        // 4. Retiring Node B evicts its active_relation cache entry while keeping Node A.
+        assert_eq!(
+            submit_v2(
+                &state,
+                &agent_id,
+                make_rep("0195f2a1-9400-4000-8000-000000000004", 4, -2, false)
+            )
+            .await
+            .disposition,
+            ReceiptDisposition::Accepted
+        );
+        assert_eq!(
+            state.ingestion_cache().get_relation(V2_NODE_A),
+            Some((agent_id.clone(), "platon-mainnet".to_owned()))
+        );
+        assert!(state.ingestion_cache().get_relation(V2_NODE_B).is_none());
+        let lifecycle_b: String =
+            sqlx::query_scalar("SELECT lifecycle FROM nodes WHERE node_id = $1")
+                .bind(V2_NODE_B)
+                .fetch_one(state.db().pool())
+                .await
+                .unwrap();
+        assert_eq!(lifecycle_b, "retired");
     }
 }

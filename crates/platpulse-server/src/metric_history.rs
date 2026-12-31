@@ -1540,7 +1540,8 @@ pub(crate) type AggregateBucketSummary = (String, String, String, i64);
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct CachedMetricOwner {
-    pub(crate) series_hw: std::collections::HashMap<(String, String), String>,
+    pub(crate) series_hw:
+        std::collections::HashMap<String, std::collections::HashMap<String, String>>,
     pub(crate) latest_buckets:
         std::collections::HashMap<AggregateBucketKey, AggregateBucketSummary>,
 }
@@ -1599,19 +1600,13 @@ pub(crate) async fn record_batch_with_cache(
         }
     }
 
-    // 1. Reuse cached series high-water marks; query DB only for cache misses.
+    // 1. Load series high-water marks only for cache misses; cached owners stay
+    // in `cached_owners` and are consulted as an overlay in step 2.
     let mut working_hw: std::collections::HashMap<(String, String, String), String> =
         std::collections::HashMap::new();
     let mut missing_owners: Vec<&str> = Vec::new();
     for &owner_id in &owner_ids {
-        if let Some(cached) = cached_owners.get(owner_id) {
-            for ((metric, dimension), hw) in &cached.series_hw {
-                working_hw.insert(
-                    (owner_id.to_owned(), metric.clone(), dimension.clone()),
-                    hw.clone(),
-                );
-            }
-        } else {
+        if !cached_owners.contains_key(owner_id) {
             missing_owners.push(owner_id);
         }
     }
@@ -1663,7 +1658,16 @@ pub(crate) async fn record_batch_with_cache(
             && !slow_series.contains(&key)
             && working_hw
                 .get(&key)
-                .is_none_or(|last| identity.as_str() > last.as_str());
+                .map(String::as_str)
+                .or_else(|| {
+                    cached_owners.get(delivery.scope.scope_key).and_then(|c| {
+                        c.series_hw
+                            .get(key.1.as_str())
+                            .and_then(|dims| dims.get(key.2.as_str()))
+                            .map(String::as_str)
+                    })
+                })
+                .is_none_or(|last| identity.as_str() > last);
         if is_fast {
             working_hw.insert(key.clone(), identity.clone());
         } else {
@@ -1689,23 +1693,21 @@ pub(crate) async fn record_batch_with_cache(
 
     // 3. Flush pure fast-path deliveries in batched statements.
     if !fast.is_empty() {
-        // 3a. Raw samples upsert (deduplicated by conflict key).
-        let mut raw_rows: std::collections::BTreeMap<
-            (String, String, String, String),
-            (&Prepared<'_>,),
-        > = std::collections::BTreeMap::new();
+        // 3a. Raw samples upsert (deduplicated by borrowed conflict key).
+        let mut raw_rows: std::collections::BTreeMap<(&str, &str, &str, &str), &Prepared<'_>> =
+            std::collections::BTreeMap::new();
         for item in &fast {
             raw_rows.insert(
                 (
-                    item.key.0.clone(),
-                    item.key.1.clone(),
-                    item.key.2.clone(),
-                    item.identity.clone(),
+                    item.key.0.as_str(),
+                    item.key.1.as_str(),
+                    item.key.2.as_str(),
+                    item.identity.as_str(),
                 ),
-                (item,),
+                item,
             );
         }
-        let raw_list: Vec<&Prepared<'_>> = raw_rows.into_values().map(|(item,)| item).collect();
+        let raw_list: Vec<&Prepared<'_>> = raw_rows.into_values().collect();
         let raw_cols = if schema.has_dimension { 7 } else { 6 };
         for chunk in raw_list.chunks(200) {
             let values = crate::database::row_placeholders(raw_cols, chunk.len());
@@ -1821,16 +1823,25 @@ pub(crate) async fn record_batch_with_cache(
             query.execute(&mut **tx).await?;
         }
 
-        // 3c. Batch-load existing aggregate bucket gap state.
-        let mut bucket_pairs: std::collections::BTreeSet<(i64, String)> =
+        // 3c. Batch-load existing aggregate bucket gap state (memoize alignment
+        // per distinct `(timeline, grain_seconds)` across all series).
+        let mut bucket_memo: std::collections::HashMap<(&str, i64), Option<std::sync::Arc<str>>> =
+            std::collections::HashMap::new();
+        let mut bucket_pairs: std::collections::BTreeSet<(i64, std::sync::Arc<str>)> =
             std::collections::BTreeSet::new();
-        let mut aligned_buckets: Vec<(usize, i64, String)> =
+        let mut aligned_buckets: Vec<(usize, i64, std::sync::Arc<str>)> =
             Vec::with_capacity(fast.len() * AGGREGATE_GRAINS.len());
         for (idx, item) in fast.iter().enumerate() {
             for grain_seconds in AGGREGATE_GRAINS {
-                if let Some(bucket_start) = aligned_bucket_start(&item.timeline, grain_seconds) {
-                    bucket_pairs.insert((grain_seconds, bucket_start.clone()));
-                    aligned_buckets.push((idx, grain_seconds, bucket_start));
+                let b = bucket_memo
+                    .entry((item.timeline.as_str(), grain_seconds))
+                    .or_insert_with(|| {
+                        aligned_bucket_start(&item.timeline, grain_seconds)
+                            .map(std::sync::Arc::from)
+                    });
+                if let Some(bucket_start) = b {
+                    bucket_pairs.insert((grain_seconds, std::sync::Arc::clone(bucket_start)));
+                    aligned_buckets.push((idx, grain_seconds, std::sync::Arc::clone(bucket_start)));
                 }
             }
         }
@@ -1839,7 +1850,7 @@ pub(crate) async fn record_batch_with_cache(
             type BucketGapState = (String, String, i64);
             let mut bucket_state: std::collections::HashMap<BucketKey, BucketGapState> =
                 std::collections::HashMap::new();
-            let mut missing_bucket_pairs: std::collections::BTreeSet<(i64, String)> =
+            let mut missing_bucket_pairs: std::collections::BTreeSet<(i64, std::sync::Arc<str>)> =
                 std::collections::BTreeSet::new();
             let mut missing_bucket_owners: std::collections::HashSet<&str> =
                 std::collections::HashSet::new();
@@ -1852,9 +1863,9 @@ pub(crate) async fn record_batch_with_cache(
                         item.key.2.clone(),
                         grain_seconds,
                     ))?;
-                    if b_start == c_start {
+                    if b_start.as_ref() == c_start.as_str() {
                         Some(Some((c_first.clone(), c_last.clone(), *c_gap)))
-                    } else if b_start > c_start {
+                    } else if b_start.as_ref() > c_start.as_str() {
                         Some(None)
                     } else {
                         None
@@ -1868,7 +1879,7 @@ pub(crate) async fn record_batch_with_cache(
                                 item.key.1.clone(),
                                 item.key.2.clone(),
                                 grain_seconds,
-                                b_start.clone(),
+                                b_start.as_ref().to_owned(),
                             ),
                             state,
                         );
@@ -1876,12 +1887,14 @@ pub(crate) async fn record_batch_with_cache(
                     Some(None) => {}
                     None => {
                         missing_bucket_owners.insert(owner);
-                        missing_bucket_pairs.insert((grain_seconds, b_start.clone()));
+                        missing_bucket_pairs
+                            .insert((grain_seconds, std::sync::Arc::clone(b_start)));
                     }
                 }
             }
             if !missing_bucket_owners.is_empty() && !missing_bucket_pairs.is_empty() {
-                let pair_list: Vec<(i64, String)> = missing_bucket_pairs.into_iter().collect();
+                let pair_list: Vec<(i64, std::sync::Arc<str>)> =
+                    missing_bucket_pairs.into_iter().collect();
                 let fast_owners: Vec<&str> = missing_bucket_owners.into_iter().collect();
                 for owner_chunk in fast_owners.chunks(300) {
                     for pair_chunk in pair_list.chunks(100) {
@@ -1915,7 +1928,7 @@ pub(crate) async fn record_batch_with_cache(
                             query = query.bind(*owner);
                         }
                         for (grain, start) in pair_chunk {
-                            query = query.bind(*grain).bind(start);
+                            query = query.bind(*grain).bind(start.as_ref());
                         }
                         for (owner, metric, dimension, grain, start, first, last, max_gap) in
                             query.fetch_all(&mut **tx).await?
@@ -1930,62 +1943,69 @@ pub(crate) async fn record_batch_with_cache(
             }
 
             // 3d. Fold aggregate deltas in Rust and flush multi-row upserts.
-            struct AggDelta {
-                owner: String,
-                metric: String,
-                dimension: String,
+            struct AggDelta<'a> {
+                owner: &'a str,
+                metric: &'a str,
+                dimension: &'a str,
                 grain_seconds: i64,
-                bucket_start: String,
+                bucket_start: std::sync::Arc<str>,
                 sample_count: i64,
                 min_value: f64,
                 max_value: f64,
                 last_value: f64,
-                first_observed_at: String,
-                last_observed_at: String,
-                last_received_at: String,
+                first_observed_at: &'a str,
+                last_observed_at: &'a str,
+                last_received_at: &'a str,
                 max_gap_seconds: i64,
                 gap_first: String,
                 gap_last: String,
-                updated_at: String,
+                updated_at: &'a str,
             }
             let mut agg_map: std::collections::BTreeMap<
-                (String, String, String, i64, String),
-                AggDelta,
+                (&str, &str, &str, i64, std::sync::Arc<str>),
+                AggDelta<'_>,
             > = std::collections::BTreeMap::new();
             for (idx, grain_seconds, bucket_start) in aligned_buckets {
                 let item = &fast[idx];
                 let key = (
-                    item.key.0.clone(),
-                    item.key.1.clone(),
-                    item.key.2.clone(),
+                    item.key.0.as_str(),
+                    item.key.1.as_str(),
+                    item.key.2.as_str(),
                     grain_seconds,
-                    bucket_start,
+                    std::sync::Arc::clone(&bucket_start),
                 );
                 let value = item.delivery.value;
                 if let Some(delta) = agg_map.get_mut(&key) {
                     let gap =
                         candidate_gap_seconds(&delta.gap_first, &delta.gap_last, &item.timeline);
                     delta.max_gap_seconds = delta.max_gap_seconds.max(gap);
-                    if item.timeline < delta.gap_first {
+                    if item.timeline.as_str() < delta.gap_first.as_str() {
                         delta.gap_first.clone_from(&item.timeline);
                     }
-                    if item.timeline > delta.gap_last {
+                    if item.timeline.as_str() > delta.gap_last.as_str() {
                         delta.gap_last.clone_from(&item.timeline);
                     }
                     delta.sample_count += 1;
                     delta.min_value = delta.min_value.min(value);
                     delta.max_value = delta.max_value.max(value);
-                    if item.timeline >= delta.last_observed_at {
+                    if item.timeline.as_str() >= delta.last_observed_at {
                         delta.last_value = value;
-                        delta.last_observed_at.clone_from(&item.timeline);
-                        delta.last_received_at = item.delivery.received_at.to_owned();
+                        delta.last_observed_at = item.timeline.as_str();
+                        delta.last_received_at = item.delivery.received_at;
                     }
-                    if item.timeline < delta.first_observed_at {
-                        delta.first_observed_at.clone_from(&item.timeline);
+                    if item.timeline.as_str() < delta.first_observed_at {
+                        delta.first_observed_at = item.timeline.as_str();
                     }
-                    delta.updated_at = item.delivery.received_at.to_owned();
+                    delta.updated_at = item.delivery.received_at;
                 } else {
-                    let (max_gap_seconds, gap_first, gap_last) = match bucket_state.get(&key) {
+                    let lookup = (
+                        item.key.0.clone(),
+                        item.key.1.clone(),
+                        item.key.2.clone(),
+                        grain_seconds,
+                        bucket_start.as_ref().to_owned(),
+                    );
+                    let (max_gap_seconds, gap_first, gap_last) = match bucket_state.get(&lookup) {
                         Some((db_first, db_last, recorded)) => {
                             let gap = (*recorded).max(candidate_gap_seconds(
                                 db_first,
@@ -2007,29 +2027,29 @@ pub(crate) async fn record_batch_with_cache(
                         None => (0, item.timeline.clone(), item.timeline.clone()),
                     };
                     agg_map.insert(
-                        key.clone(),
+                        key,
                         AggDelta {
-                            owner: key.0,
-                            metric: key.1,
-                            dimension: key.2,
-                            grain_seconds: key.3,
-                            bucket_start: key.4,
+                            owner: item.key.0.as_str(),
+                            metric: item.key.1.as_str(),
+                            dimension: item.key.2.as_str(),
+                            grain_seconds,
+                            bucket_start,
                             sample_count: 1,
                             min_value: value,
                             max_value: value,
                             last_value: value,
-                            first_observed_at: item.timeline.clone(),
-                            last_observed_at: item.timeline.clone(),
-                            last_received_at: item.delivery.received_at.to_owned(),
+                            first_observed_at: item.timeline.as_str(),
+                            last_observed_at: item.timeline.as_str(),
+                            last_received_at: item.delivery.received_at,
                             max_gap_seconds,
                             gap_first,
                             gap_last,
-                            updated_at: item.delivery.received_at.to_owned(),
+                            updated_at: item.delivery.received_at,
                         },
                     );
                 }
             }
-            let agg_list: Vec<AggDelta> = agg_map.into_values().collect();
+            let agg_list: Vec<AggDelta<'_>> = agg_map.into_values().collect();
             let agg_cols = if schema.has_dimension { 14 } else { 13 };
             for chunk in agg_list.chunks(200) {
                 let values = crate::database::row_placeholders(agg_cols, chunk.len());
@@ -2050,22 +2070,22 @@ pub(crate) async fn record_batch_with_cache(
                 };
                 let mut query = sqlx::query(&sql);
                 for delta in chunk {
-                    query = query.bind(&delta.owner).bind(&delta.metric);
+                    query = query.bind(delta.owner).bind(delta.metric);
                     if schema.has_dimension {
-                        query = query.bind(&delta.dimension);
+                        query = query.bind(delta.dimension);
                     }
                     query = query
                         .bind(delta.grain_seconds)
-                        .bind(&delta.bucket_start)
+                        .bind(delta.bucket_start.as_ref())
                         .bind(delta.sample_count)
                         .bind(delta.min_value)
                         .bind(delta.max_value)
                         .bind(delta.last_value)
-                        .bind(&delta.first_observed_at)
-                        .bind(&delta.last_observed_at)
-                        .bind(&delta.last_received_at)
+                        .bind(delta.first_observed_at)
+                        .bind(delta.last_observed_at)
+                        .bind(delta.last_received_at)
                         .bind(delta.max_gap_seconds)
-                        .bind(&delta.updated_at);
+                        .bind(delta.updated_at);
                 }
                 query.execute(&mut **tx).await?;
             }
@@ -2085,25 +2105,28 @@ pub(crate) async fn record_batch_with_cache(
             }
             for ((owner, metric, dim), hw) in working_hw {
                 if let Some(entry) = updated_map.get_mut(&owner) {
-                    entry.series_hw.insert((metric, dim), hw);
+                    entry.series_hw.entry(metric).or_default().insert(dim, hw);
                 }
             }
             for delta in &agg_list {
-                if let Some(entry) = updated_map.get_mut(&delta.owner) {
+                if let Some(entry) = updated_map.get_mut(delta.owner) {
                     let bkey = (
-                        delta.metric.clone(),
-                        delta.dimension.clone(),
+                        delta.metric.to_owned(),
+                        delta.dimension.to_owned(),
                         delta.grain_seconds,
                     );
-                    let replace = entry
-                        .latest_buckets
-                        .get(&bkey)
-                        .is_none_or(|(prev_start, _, _, _)| delta.bucket_start >= *prev_start);
+                    let replace =
+                        entry
+                            .latest_buckets
+                            .get(&bkey)
+                            .is_none_or(|(prev_start, _, _, _)| {
+                                delta.bucket_start.as_ref() >= prev_start.as_str()
+                            });
                     if replace {
                         entry.latest_buckets.insert(
                             bkey,
                             (
-                                delta.bucket_start.clone(),
+                                delta.bucket_start.as_ref().to_owned(),
                                 delta.gap_first.clone(),
                                 delta.gap_last.clone(),
                                 delta.max_gap_seconds,
@@ -2254,6 +2277,9 @@ async fn classify_delivery(
 /// in it is refused as an invalid range instead of quietly answering the wrong
 /// window.
 pub fn canonical_instant(value: &str) -> Option<OffsetDateTime> {
+    if let Some(parsed) = crate::auth::parse_canonical_rfc3339_utc(value) {
+        return Some(parsed);
+    }
     let parsed = crate::auth::parse_rfc3339(value)?;
     // The RFC 3339 parser accepts fractional seconds and prints them again, so
     // the round-trip check alone would let `…T00:00:00.5Z` through. The stored
@@ -6895,5 +6921,14 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(node_ledger_a, node_ledger_b);
+    }
+
+    #[test]
+    fn canonical_instant_fast_path_accepts_utc_seconds_only() {
+        assert!(canonical_instant("2026-08-12T09:05:01Z").is_some());
+        assert!(canonical_instant("2024-02-29T23:59:59Z").is_some());
+        assert!(canonical_instant("2025-02-29T00:00:00Z").is_none());
+        assert!(canonical_instant("2026-08-12T09:05:01.0Z").is_none());
+        assert!(canonical_instant("2026-08-12T17:05:01+08:00").is_none());
     }
 }

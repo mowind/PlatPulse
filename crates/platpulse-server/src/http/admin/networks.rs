@@ -348,6 +348,7 @@ pub(crate) async fn create_network(
     if let Err(error) = tx.commit().await {
         return storage_failure(&state, &request_id.0, &error);
     }
+    state.ingestion_cache().clear_networks();
     state
         .admin_realtime()
         .publish(AdminResource::Network, Some(key.clone()));
@@ -527,6 +528,7 @@ pub(crate) async fn update_network(
     if let Err(error) = tx.commit().await {
         return storage_failure(&state, &request_id.0, &error);
     }
+    state.ingestion_cache().clear_networks();
     state
         .admin_realtime()
         .publish(AdminResource::Network, Some(network_key.clone()));
