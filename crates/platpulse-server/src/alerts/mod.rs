@@ -1953,7 +1953,9 @@ fn evidence_json_at(
         state: &transition.state,
         threshold,
     };
-    serde_json::to_string(&payload).expect("alert evidence serializes")
+    let mut buf = Vec::with_capacity(256);
+    serde_json::to_writer(&mut buf, &payload).expect("alert evidence serializes");
+    String::from_utf8(buf).expect("serde_json writes valid UTF-8")
 }
 
 /// Evaluate the subjects of one accepted Agent report. Called inside the
@@ -1968,11 +1970,14 @@ pub(crate) struct RawRuleRow {
     condition: Option<RuleCondition>,
 }
 
-struct OverrideRow {
+#[derive(Debug, Clone)]
+pub(crate) struct OverrideRow {
     enabled: Option<bool>,
     severity: Option<String>,
     condition_json: Option<String>,
 }
+
+pub(crate) type CachedAlertOverrides = HashMap<(String, String, String), OverrideRow>;
 
 #[derive(Debug, Clone)]
 pub(crate) struct ComponentRow {
@@ -2008,7 +2013,8 @@ pub(crate) struct BlockStateRow {
 /// Report Ingestion into [`evaluate_report_with_preload`] to skip redundant reads.
 #[derive(Debug, Default)]
 pub(crate) struct ReportEvalPreload {
-    pub(crate) preloaded_rules: Option<(HashMap<String, RawRuleRow>, i64)>,
+    pub(crate) preloaded_rules: Option<std::sync::Arc<(HashMap<String, RawRuleRow>, i64)>>,
+    pub(crate) preloaded_overrides: Option<std::sync::Arc<CachedAlertOverrides>>,
     pub(crate) agent_last_received_at: Option<String>,
     pub(crate) host_disk: Option<(Option<f64>, Option<String>)>,
     pub(crate) host_memory: Option<(Option<i64>, Option<i64>, Option<String>)>,
@@ -2017,7 +2023,7 @@ pub(crate) struct ReportEvalPreload {
     pub(crate) network_reference_heads: HashMap<String, Option<i64>>,
     pub(crate) block_states: HashMap<String, BlockStateRow>,
     pub(crate) chain_obs: HashMap<String, ChainObsRow>,
-    pub(crate) components: HashMap<(String, String), ComponentRow>,
+    pub(crate) components: HashMap<String, HashMap<String, ComponentRow>>,
     pub(crate) node_max_value_received_at: HashMap<String, String>,
     pub(crate) currency: HashMap<String, crate::node_currency::CurrencyEvidence>,
     pub(crate) preloaded_component_nodes: std::collections::HashSet<String>,
@@ -2042,65 +2048,50 @@ struct RuleStateUpsert<'a> {
 }
 
 struct ReportEvalContext {
-    rules: HashMap<String, RawRuleRow>,
+    rules: std::sync::Arc<(HashMap<String, RawRuleRow>, i64)>,
     stale_after_secs: i64,
     node_networks: HashMap<String, String>,
-    overrides: HashMap<(String, String, String), OverrideRow>,
+    overrides: std::sync::Arc<CachedAlertOverrides>,
     agent_last_received_at: Option<String>,
     host_disk: (Option<f64>, Option<String>),
     host_memory: Option<(Option<i64>, Option<i64>, Option<String>)>,
-    components: HashMap<(String, String), ComponentRow>,
+    components: HashMap<String, HashMap<String, ComponentRow>>,
     node_max_value_received_at: HashMap<String, String>,
     currency: HashMap<String, crate::node_currency::CurrencyEvidence>,
     block_states: HashMap<String, BlockStateRow>,
     chain_obs: HashMap<String, ChainObsRow>,
     networks: HashMap<String, ExpectedNetworkTuple>,
     network_reference_heads: HashMap<String, i64>,
-    states: HashMap<(String, String), RuleState>,
+    cached_states: HashMap<String, std::sync::Arc<HashMap<String, RuleState>>>,
+    loaded_states: HashMap<(String, String), RuleState>,
 }
 
 impl ReportEvalContext {
+    fn existing_state(&self, rule_key: &str, subject_key: &str) -> Option<&RuleState> {
+        if let Some(cached) = self.cached_states.get(subject_key) {
+            return cached.get(rule_key);
+        }
+        if self.loaded_states.is_empty() {
+            return None;
+        }
+        self.loaded_states
+            .get(&(rule_key.to_owned(), subject_key.to_owned()))
+    }
+
     async fn load_with_preload(
         executor: &mut sqlx::AnyConnection,
         agent_id: &str,
         node_ids: &[String],
-        preload: &ReportEvalPreload,
+        mut preload: ReportEvalPreload,
     ) -> Result<Self, sqlx::Error> {
-        let (rules, stale_after_secs) = if let Some((cached_rules, cached_stale)) =
-            &preload.preloaded_rules
-        {
-            (cached_rules.clone(), *cached_stale)
-        } else {
-            let mut rules = HashMap::new();
-            let mut stale_after_secs = 120_i64;
-            for (rule_key, enabled, severity, version, condition_json) in
-                sqlx::query_as::<_, (String, i64, String, i64, String)>(
-                    "SELECT rule_key, enabled, severity, version, condition_json FROM alert_rules",
-                )
-                .fetch_all(&mut *executor)
-                .await?
-            {
-                let condition = serde_json::from_str::<RuleCondition>(&condition_json).ok();
-                if rule_key == "node.observation_stale"
-                    && let Some(ref condition) = condition
-                {
-                    stale_after_secs = condition.threshold.map(|t| t as i64).unwrap_or(120).max(1);
-                }
-                rules.insert(
-                    rule_key,
-                    RawRuleRow {
-                        enabled: enabled != 0,
-                        severity,
-                        version,
-                        condition,
-                    },
-                );
-            }
-            (rules, stale_after_secs)
+        let rules = match preload.preloaded_rules {
+            Some(cached) => cached,
+            None => std::sync::Arc::new(load_raw_rules(executor).await?),
         };
+        let stale_after_secs = rules.1;
 
         let agent_last_received_at: Option<String> = if preload.agent_last_received_at.is_some() {
-            preload.agent_last_received_at.clone()
+            preload.agent_last_received_at
         } else {
             sqlx::query_scalar::<_, Option<String>>(
                 "SELECT MAX(received_at) FROM agent_report_receipts WHERE agent_id = $1",
@@ -2109,63 +2100,47 @@ impl ReportEvalContext {
             .fetch_one(&mut *executor)
             .await?
         };
-        let host_disk: (Option<f64>, Option<String>) = if let Some(disk) = &preload.host_disk {
-            disk.clone()
-        } else {
-            sqlx::query_as(
-                "SELECT CAST(MAX(CASE WHEN total_bytes > 0 THEN used_bytes * 1.0 / total_bytes END) AS DOUBLE PRECISION), MAX(updated_at) FROM current_host_disk_mounts WHERE agent_id = $1",
-            )
-            .bind(agent_id)
-            .fetch_one(&mut *executor)
-            .await?
+        let host_disk: (Option<f64>, Option<String>) = match preload.host_disk {
+            Some(disk) => disk,
+            None => {
+                sqlx::query_as(
+                    "SELECT CAST(MAX(CASE WHEN total_bytes > 0 THEN used_bytes * 1.0 / total_bytes END) AS DOUBLE PRECISION), MAX(updated_at) FROM current_host_disk_mounts WHERE agent_id = $1",
+                )
+                .bind(agent_id)
+                .fetch_one(&mut *executor)
+                .await?
+            }
         };
-        let host_memory: Option<(Option<i64>, Option<i64>, Option<String>)> = if let Some(mem) =
-            &preload.host_memory
+        let host_memory: Option<(Option<i64>, Option<i64>, Option<String>)> = match preload
+            .host_memory
         {
-            Some(mem.clone())
-        } else {
-            sqlx::query_as(
+            Some(mem) => Some(mem),
+            None => {
+                sqlx::query_as(
                     "SELECT memory_used_bytes, memory_total_bytes, updated_at FROM current_host_observations WHERE agent_id = $1",
                 )
                 .bind(agent_id)
                 .fetch_optional(&mut *executor)
                 .await?
+            }
         };
 
-        let mut node_networks = preload.node_networks.clone();
-        let mut overrides = HashMap::new();
-        let mut components = HashMap::new();
-        let mut node_max_value_received_at: HashMap<String, String> = HashMap::new();
-        let mut currency: HashMap<String, crate::node_currency::CurrencyEvidence> = node_ids
-            .iter()
-            .map(|nid| {
-                let ev = if preload.preloaded_component_nodes.contains(nid) {
-                    preload.currency.get(nid).cloned().unwrap_or_default()
-                } else {
-                    crate::node_currency::CurrencyEvidence::default()
-                };
-                (nid.clone(), ev)
-            })
-            .collect();
-        for (key, row) in &preload.components {
-            if preload.preloaded_component_nodes.contains(&key.0) {
-                components.insert(key.clone(), row.clone());
-            }
+        let mut node_networks = preload.node_networks;
+        let mut overrides = preload.preloaded_overrides;
+        let preloaded_component_nodes = preload.preloaded_component_nodes;
+        let mut components = preload.components;
+        components.retain(|nid, _| preloaded_component_nodes.contains(nid));
+        let mut node_max_value_received_at = preload.node_max_value_received_at;
+        node_max_value_received_at.retain(|nid, _| preloaded_component_nodes.contains(nid));
+        let mut currency = preload.currency;
+        currency.retain(|nid, _| preloaded_component_nodes.contains(nid));
+        for nid in node_ids {
+            currency.entry(nid.clone()).or_default();
         }
-        for (nid, vr) in &preload.node_max_value_received_at {
-            if preload.preloaded_component_nodes.contains(nid) {
-                node_max_value_received_at.insert(nid.clone(), vr.clone());
-            }
-        }
-        let mut block_states = preload.block_states.clone();
-        let mut chain_obs = preload.chain_obs.clone();
-        let mut networks = preload.networks.clone();
-        let mut network_reference_heads = HashMap::new();
-        for (nk, head) in &preload.network_reference_heads {
-            if let Some(block_number) = head {
-                network_reference_heads.insert(nk.clone(), *block_number);
-            }
-        }
+        let mut block_states = preload.block_states;
+        let mut chain_obs = preload.chain_obs;
+        let mut networks = preload.networks;
+        let mut network_reference_heads: HashMap<String, i64> = HashMap::new();
 
         if !node_ids.is_empty() {
             let missing_node_nets: Vec<&String> = node_ids
@@ -2196,60 +2171,64 @@ impl ReportEvalContext {
                 .into_iter()
                 .collect();
 
-            for chunk in node_ids.chunks(400) {
-                let node_ph = crate::database::placeholder_list(chunk.len());
-                let sql = if network_keys.is_empty() {
-                    crate::database::bind_placeholders_owned(
-                        executor,
-                        format!(
-                            "SELECT rule_key, scope_kind, scope_value, enabled, severity, condition_json FROM alert_rule_overrides WHERE scope_kind = 'node' AND scope_value IN ({node_ph})"
+            if overrides.is_none() {
+                let mut loaded_overrides = HashMap::new();
+                for chunk in node_ids.chunks(400) {
+                    let node_ph = crate::database::placeholder_list(chunk.len());
+                    let sql = if network_keys.is_empty() {
+                        crate::database::bind_placeholders_owned(
+                            executor,
+                            format!(
+                                "SELECT rule_key, scope_kind, scope_value, enabled, severity, condition_json FROM alert_rule_overrides WHERE scope_kind = 'node' AND scope_value IN ({node_ph})"
+                            ),
+                        )
+                    } else {
+                        let net_ph = crate::database::placeholder_list(network_keys.len());
+                        crate::database::bind_placeholders_owned(
+                            executor,
+                            format!(
+                                "SELECT rule_key, scope_kind, scope_value, enabled, severity, condition_json FROM alert_rule_overrides WHERE (scope_kind = 'node' AND scope_value IN ({node_ph})) OR (scope_kind = 'network' AND scope_value IN ({net_ph}))"
+                            ),
+                        )
+                    };
+                    let mut q = sqlx::query_as::<
+                        _,
+                        (
+                            String,
+                            String,
+                            String,
+                            Option<i64>,
+                            Option<String>,
+                            Option<String>,
                         ),
-                    )
-                } else {
-                    let net_ph = crate::database::placeholder_list(network_keys.len());
-                    crate::database::bind_placeholders_owned(
-                        executor,
-                        format!(
-                            "SELECT rule_key, scope_kind, scope_value, enabled, severity, condition_json FROM alert_rule_overrides WHERE (scope_kind = 'node' AND scope_value IN ({node_ph})) OR (scope_kind = 'network' AND scope_value IN ({net_ph}))"
-                        ),
-                    )
-                };
-                let mut q = sqlx::query_as::<
-                    _,
-                    (
-                        String,
-                        String,
-                        String,
-                        Option<i64>,
-                        Option<String>,
-                        Option<String>,
-                    ),
-                >(&sql);
-                for nid in chunk {
-                    q = q.bind(nid);
-                }
-                if !network_keys.is_empty() {
-                    for nk in &network_keys {
-                        q = q.bind(nk);
+                    >(&sql);
+                    for nid in chunk {
+                        q = q.bind(nid);
+                    }
+                    if !network_keys.is_empty() {
+                        for nk in &network_keys {
+                            q = q.bind(nk);
+                        }
+                    }
+                    for (rule_key, scope_kind, scope_value, enabled, severity, condition_json) in
+                        q.fetch_all(&mut *executor).await?
+                    {
+                        loaded_overrides.insert(
+                            (rule_key, scope_kind, scope_value),
+                            OverrideRow {
+                                enabled: enabled.map(|flag| flag != 0),
+                                severity,
+                                condition_json,
+                            },
+                        );
                     }
                 }
-                for (rule_key, scope_kind, scope_value, enabled, severity, condition_json) in
-                    q.fetch_all(&mut *executor).await?
-                {
-                    overrides.insert(
-                        (rule_key, scope_kind, scope_value),
-                        OverrideRow {
-                            enabled: enabled.map(|flag| flag != 0),
-                            severity,
-                            condition_json,
-                        },
-                    );
-                }
+                overrides = Some(std::sync::Arc::new(loaded_overrides));
             }
 
             let missing_component_nodes: Vec<&String> = node_ids
                 .iter()
-                .filter(|nid| !preload.preloaded_component_nodes.contains(*nid))
+                .filter(|nid| !preloaded_component_nodes.contains(*nid))
                 .collect();
             for chunk in missing_component_nodes.chunks(500) {
                 let ph = crate::database::placeholder_list(chunk.len());
@@ -2306,8 +2285,8 @@ impl ReportEvalContext {
                         let instant = observation_at.as_deref().or(received_at.as_deref());
                         ev.record_component(&component_key, state.clone(), instant);
                     }
-                    components.insert(
-                        (node_id, component_key),
+                    components.entry(node_id).or_default().insert(
+                        component_key,
                         ComponentRow {
                             state,
                             error_code,
@@ -2467,6 +2446,17 @@ impl ReportEvalContext {
                         }
                     }
                 }
+                for (nk, block_number) in preload.network_reference_heads {
+                    if let Some(block_number) = block_number {
+                        network_reference_heads.insert(nk, block_number);
+                    }
+                }
+            }
+        } else {
+            for (nk, block_number) in preload.network_reference_heads {
+                if let Some(block_number) = block_number {
+                    network_reference_heads.insert(nk, block_number);
+                }
             }
         }
 
@@ -2475,13 +2465,13 @@ impl ReportEvalContext {
         for nid in node_ids {
             subject_keys.push(nid.as_str());
         }
-        let mut states = HashMap::new();
+        let mut cached_states: HashMap<String, std::sync::Arc<HashMap<String, RuleState>>> =
+            HashMap::with_capacity(preload.cached_states.len());
+        let mut loaded_states: HashMap<(String, String), RuleState> = HashMap::new();
         let mut missing_subjects: Vec<&str> = Vec::new();
         for &sk in &subject_keys {
-            if let Some(cached) = preload.cached_states.get(sk) {
-                for (rule_key, rule_state) in cached.iter() {
-                    states.insert((rule_key.clone(), sk.to_owned()), rule_state.clone());
-                }
+            if let Some(cached) = preload.cached_states.remove(sk) {
+                cached_states.insert(sk.to_owned(), cached);
             } else {
                 missing_subjects.push(sk);
             }
@@ -2531,7 +2521,7 @@ impl ReportEvalContext {
                 last_evaluated_at,
             ) in q.fetch_all(&mut *executor).await?
             {
-                states.insert(
+                loaded_states.insert(
                     (rule_key, subject_key),
                     RuleState {
                         state,
@@ -2554,7 +2544,7 @@ impl ReportEvalContext {
             rules,
             stale_after_secs,
             node_networks,
-            overrides,
+            overrides: overrides.unwrap_or_default(),
             agent_last_received_at,
             host_disk,
             host_memory,
@@ -2565,7 +2555,8 @@ impl ReportEvalContext {
             chain_obs,
             networks,
             network_reference_heads,
-            states,
+            cached_states,
+            loaded_states,
         })
     }
 
@@ -2575,11 +2566,11 @@ impl ReportEvalContext {
         subject_kind: SubjectKind,
         subject_key: &str,
     ) -> Option<EffectiveRule> {
-        let raw = self.rules.get(rule_key)?;
+        let raw = self.rules.0.get(rule_key)?;
         let mut enabled = raw.enabled;
         let mut severity = raw.severity.clone();
         let mut condition: RuleCondition = raw.condition.clone()?;
-        if subject_kind == SubjectKind::Node {
+        if subject_kind == SubjectKind::Node && !self.overrides.is_empty() {
             if let Some(network_key) = self.node_networks.get(subject_key)
                 && let Some(ov) = self.overrides.get(&(
                     rule_key.to_owned(),
@@ -2673,10 +2664,7 @@ impl ReportEvalContext {
                 },
             },
             (SubjectKind::Node, "node.rpc_unreachable") => {
-                match self
-                    .components
-                    .get(&(subject_key.to_owned(), "rpc".to_owned()))
-                {
+                match self.components.get(subject_key).and_then(|m| m.get("rpc")) {
                     Some(row) => component_input(
                         (
                             Some(row.state.clone()),
@@ -2721,7 +2709,8 @@ impl ReportEvalContext {
             (SubjectKind::Node, "node.process_not_running") => {
                 match self
                     .components
-                    .get(&(subject_key.to_owned(), "process".to_owned()))
+                    .get(subject_key)
+                    .and_then(|m| m.get("process"))
                 {
                     Some(row) => component_input(
                         (
@@ -2787,7 +2776,8 @@ impl ReportEvalContext {
                 }
                 let row = self
                     .components
-                    .get(&(subject_key.to_owned(), "sync".to_owned()))
+                    .get(subject_key)
+                    .and_then(|m| m.get("sync"))
                     .map(|s| {
                         let c = self.chain_obs.get(subject_key);
                         (
@@ -2803,7 +2793,8 @@ impl ReportEvalContext {
             (SubjectKind::Node, "node.network_identity_mismatch") => {
                 let row = self
                     .components
-                    .get(&(subject_key.to_owned(), "network_identity".to_owned()))
+                    .get(subject_key)
+                    .and_then(|m| m.get("network_identity"))
                     .map(|s| {
                         let c = self.chain_obs.get(subject_key);
                         (
@@ -2825,7 +2816,8 @@ impl ReportEvalContext {
             (SubjectKind::Node, "node.consensus_stalled") => {
                 let row = self
                     .components
-                    .get(&(subject_key.to_owned(), "consensus".to_owned()))
+                    .get(subject_key)
+                    .and_then(|m| m.get("consensus"))
                     .map(|s| {
                         let c = self.chain_obs.get(subject_key);
                         (
@@ -2949,8 +2941,13 @@ async fn apply_incident_transitions(
 
 async fn flush_rule_state_upserts(
     executor: &mut sqlx::AnyConnection,
-    upserts: &[RuleStateUpsert<'_>],
+    upserts: &mut [RuleStateUpsert<'_>],
 ) -> Result<(), sqlx::Error> {
+    upserts.sort_unstable_by(|a, b| {
+        a.rule_key
+            .cmp(b.rule_key)
+            .then_with(|| a.subject_key.cmp(b.subject_key))
+    });
     for chunk in upserts.chunks(50) {
         let values = crate::database::row_placeholders(14, chunk.len());
         let sql = crate::database::bind_placeholders_owned(
@@ -2999,7 +2996,7 @@ pub async fn evaluate_report(
         node_ids,
         channels,
         now,
-        &ReportEvalPreload::default(),
+        ReportEvalPreload::default(),
     )
     .await?;
     Ok(changes)
@@ -3036,13 +3033,46 @@ pub(crate) async fn load_raw_rules(
     Ok((rules, stale_after_secs))
 }
 
+pub(crate) async fn load_raw_overrides(
+    executor: &mut sqlx::AnyConnection,
+) -> Result<CachedAlertOverrides, sqlx::Error> {
+    let mut overrides = HashMap::new();
+    for (rule_key, scope_kind, scope_value, enabled, severity, condition_json) in
+        sqlx::query_as::<
+            _,
+            (
+                String,
+                String,
+                String,
+                Option<i64>,
+                Option<String>,
+                Option<String>,
+            ),
+        >(
+            "SELECT rule_key, scope_kind, scope_value, enabled, severity, condition_json FROM alert_rule_overrides",
+        )
+        .fetch_all(&mut *executor)
+        .await?
+    {
+        overrides.insert(
+            (rule_key, scope_kind, scope_value),
+            OverrideRow {
+                enabled: enabled.map(|flag| flag != 0),
+                severity,
+                condition_json,
+            },
+        );
+    }
+    Ok(overrides)
+}
+
 pub(crate) async fn evaluate_report_with_preload(
     executor: &mut sqlx::AnyConnection,
     agent_id: &str,
     node_ids: &[String],
     channels: &crate::config::NotificationChannels,
     now: OffsetDateTime,
-    preload: &ReportEvalPreload,
+    preload: ReportEvalPreload,
 ) -> Result<(usize, Vec<(String, HashMap<String, RuleState>)>), AlertError> {
     let ctx = ReportEvalContext::load_with_preload(executor, agent_id, node_ids, preload).await?;
     let now_text = format_rfc3339(now);
@@ -3061,9 +3091,7 @@ pub(crate) async fn evaluate_report_with_preload(
             else {
                 continue;
             };
-            let existing = ctx
-                .states
-                .get(&(rule.key.to_owned(), subject_key.to_owned()));
+            let existing = ctx.existing_state(rule.key, subject_key);
             if !effective.enabled {
                 if existing.is_some_and(|state| state.state == "recovering") {
                     sqlx::query(
@@ -3151,14 +3179,8 @@ pub(crate) async fn evaluate_report_with_preload(
             }
         }
     }
-    flush_rule_state_upserts(executor, &upserts).await?;
+    flush_rule_state_upserts(executor, &mut upserts).await?;
     let mut next_states_by_subject: HashMap<String, HashMap<String, RuleState>> = HashMap::new();
-    for ((rule_key, subject_key), state) in ctx.states {
-        next_states_by_subject
-            .entry(subject_key)
-            .or_default()
-            .insert(rule_key, state);
-    }
     for row in upserts {
         next_states_by_subject
             .entry(row.subject_key.to_owned())
@@ -3179,6 +3201,21 @@ pub(crate) async fn evaluate_report_with_preload(
                     last_evaluated_at: row.last_evaluated_at,
                 },
             );
+    }
+    for ((rule_key, subject_key), state) in ctx.loaded_states {
+        next_states_by_subject
+            .entry(subject_key)
+            .or_default()
+            .entry(rule_key)
+            .or_insert(state);
+    }
+    for (subject_key, arc_map) in ctx.cached_states {
+        let entry = next_states_by_subject.entry(subject_key).or_default();
+        for (rule_key, state) in arc_map.iter() {
+            if !entry.contains_key(rule_key) {
+                entry.insert(rule_key.clone(), state.clone());
+            }
+        }
     }
     Ok((changes, next_states_by_subject.into_iter().collect()))
 }

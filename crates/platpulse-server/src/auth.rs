@@ -651,15 +651,93 @@ pub fn now_utc() -> OffsetDateTime {
         .expect("0 ns is valid")
 }
 
+#[inline]
+fn parse_ascii_2(b: &[u8], offset: usize) -> Option<u8> {
+    let d0 = b[offset].wrapping_sub(b'0');
+    let d1 = b[offset + 1].wrapping_sub(b'0');
+    (d0 < 10 && d1 < 10).then_some(d0 * 10 + d1)
+}
+
+#[inline]
+fn parse_ascii_4(b: &[u8], offset: usize) -> Option<i32> {
+    let hi = parse_ascii_2(b, offset)?;
+    let lo = parse_ascii_2(b, offset + 2)?;
+    Some(i32::from(hi) * 100 + i32::from(lo))
+}
+
+#[inline]
+fn write_ascii_2(buf: &mut [u8], offset: usize, value: u8) {
+    buf[offset] = b'0' + value / 10;
+    buf[offset + 1] = b'0' + value % 10;
+}
+
+/// Parse a canonical 20-byte ASCII UTC timestamp `YYYY-MM-DDTHH:MM:SSZ` without
+/// invoking the generic RFC 3339 parser. Returns `None` when the input does
+/// not have that exact 20-byte shape or when the calendar date/time is invalid.
+#[inline]
+pub(crate) fn parse_canonical_rfc3339_utc(value: &str) -> Option<OffsetDateTime> {
+    let b = value.as_bytes();
+    if b.len() != 20
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || b[10] != b'T'
+        || b[13] != b':'
+        || b[16] != b':'
+        || b[19] != b'Z'
+    {
+        return None;
+    }
+    let year = parse_ascii_4(b, 0)?;
+    let month = time::Month::try_from(parse_ascii_2(b, 5)?).ok()?;
+    let day = parse_ascii_2(b, 8)?;
+    let hour = parse_ascii_2(b, 11)?;
+    let minute = parse_ascii_2(b, 14)?;
+    let second = parse_ascii_2(b, 17)?;
+    let date = time::Date::from_calendar_date(year, month, day).ok()?;
+    let time = time::Time::from_hms(hour, minute, second).ok()?;
+    Some(OffsetDateTime::new_utc(date, time))
+}
+
 pub fn format_rfc3339(datetime: OffsetDateTime) -> String {
-    datetime
-        .to_offset(UtcOffset::UTC)
-        .format(&Rfc3339)
+    let dt = datetime.to_offset(UtcOffset::UTC);
+    let year = dt.year();
+    if dt.nanosecond() == 0 && (0..=9999).contains(&year) {
+        let mut buf = [0u8; 20];
+        let y = year as u16;
+        buf[0] = b'0' + (y / 1000) as u8;
+        buf[1] = b'0' + ((y / 100) % 10) as u8;
+        buf[2] = b'0' + ((y / 10) % 10) as u8;
+        buf[3] = b'0' + (y % 10) as u8;
+        buf[4] = b'-';
+        write_ascii_2(&mut buf, 5, dt.month() as u8);
+        buf[7] = b'-';
+        write_ascii_2(&mut buf, 8, dt.day());
+        buf[10] = b'T';
+        write_ascii_2(&mut buf, 11, dt.hour());
+        buf[13] = b':';
+        write_ascii_2(&mut buf, 14, dt.minute());
+        buf[16] = b':';
+        write_ascii_2(&mut buf, 17, dt.second());
+        buf[19] = b'Z';
+        return String::from_utf8(buf.to_vec()).expect("canonical RFC3339 is ASCII");
+    }
+    dt.format(&Rfc3339)
         .expect("Rfc3339 formatting is infallible for valid datetimes")
 }
 
 /// Parse a canonical RFC 3339 UTC timestamp.
 pub(crate) fn parse_rfc3339(value: &str) -> Option<OffsetDateTime> {
+    let b = value.as_bytes();
+    if b.len() == 20
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b[10] == b'T'
+        && b[13] == b':'
+        && b[16] == b':'
+        && b[19] == b'Z'
+    {
+        return parse_canonical_rfc3339_utc(value);
+    }
     OffsetDateTime::parse(value, &Rfc3339).ok()
 }
 
@@ -2052,5 +2130,29 @@ mod tests {
                 .unwrap_err(),
             SessionError::Invalid
         );
+    }
+
+    #[test]
+    fn rfc3339_fast_path_matches_standard_parsing_and_formatting() {
+        for valid in [
+            "2024-02-29T23:59:59Z",
+            "2026-08-12T09:05:01Z",
+            "1970-01-01T00:00:00Z",
+            "9999-12-31T23:59:59Z",
+            "0000-01-01T00:00:00Z",
+        ] {
+            let parsed = parse_rfc3339(valid).unwrap();
+            assert_eq!(parse_canonical_rfc3339_utc(valid), Some(parsed));
+            assert_eq!(format_rfc3339(parsed), valid);
+        }
+        assert_eq!(parse_rfc3339("2025-02-29T00:00:00Z"), None);
+        assert_eq!(parse_canonical_rfc3339_utc("2025-02-29T00:00:00Z"), None);
+        assert_eq!(parse_rfc3339("2026-01-01T24:00:00Z"), None);
+        assert_eq!(parse_canonical_rfc3339_utc("2026-01-01T00:00:00.5Z"), None);
+        let frac = parse_rfc3339("2026-01-01T00:00:00.5Z").unwrap();
+        assert_eq!(frac.nanosecond(), 500_000_000);
+        assert_eq!(format_rfc3339(frac), "2026-01-01T00:00:00.5Z");
+        let tz = parse_rfc3339("2026-01-01T08:00:00+08:00").unwrap();
+        assert_eq!(format_rfc3339(tz), "2026-01-01T00:00:00Z");
     }
 }

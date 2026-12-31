@@ -104,6 +104,211 @@ pub(super) async fn update_network_references(
     Ok(ref_heads)
 }
 
+/// Cached SQLite fast path for [`update_network_references`].
+///
+/// On PostgreSQL this delegates directly to [`update_network_references`] so
+/// multi-connection row locking stays intact. On SQLite (single serialized
+/// writer under `BEGIN IMMEDIATE`), it keeps a per-Network map of active Node
+/// heads and gating `CurrencyEvidence` across Reports and only reloads the
+/// full Network on cache miss or Inventory change.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn update_network_references_cached(
+    tx: &mut Transaction<'_, Any>,
+    network_keys: &[String],
+    now: &str,
+    inventory_changed: bool,
+    admitted_nodes: &[(String, String, Option<i64>, Option<String>)],
+    preloaded_currency: &std::collections::HashMap<String, crate::node_currency::CurrencyEvidence>,
+    cache: &super::IngestionStateCache,
+    batch_ctx: &super::BatchTxContext,
+) -> Result<
+    (
+        std::collections::HashMap<String, Option<i64>>,
+        Vec<(String, std::sync::Arc<super::CachedNetworkHeads>)>,
+    ),
+    sqlx::Error,
+> {
+    if tx.backend_name() != "SQLite" {
+        let heads = update_network_references(tx, network_keys, now, preloaded_currency).await?;
+        return Ok((heads, Vec::new()));
+    }
+    let mut locked_keys = network_keys.iter().collect::<Vec<_>>();
+    locked_keys.sort();
+    locked_keys.dedup();
+    let mut ref_heads: std::collections::HashMap<String, Option<i64>> =
+        std::collections::HashMap::with_capacity(locked_keys.len());
+    let mut cache_updates: Vec<(String, std::sync::Arc<super::CachedNetworkHeads>)> =
+        Vec::with_capacity(locked_keys.len());
+    let now_instant = crate::auth::parse_rfc3339(now);
+
+    for network_key in &locked_keys {
+        let cached: Option<std::sync::Arc<super::CachedNetworkHeads>> = if inventory_changed {
+            None
+        } else if batch_ctx.enabled {
+            batch_ctx
+                .network_heads
+                .get(*network_key)
+                .cloned()
+                .or_else(|| cache.get_network_heads(network_key))
+        } else {
+            cache.get_network_heads(network_key)
+        };
+
+        let mut entry_arc = if let Some(mut arc) = cached {
+            for (node_id, node_net, current_block, resync_state) in admitted_nodes {
+                if node_net != *network_key {
+                    continue;
+                }
+                match current_block {
+                    Some(head) => {
+                        if let Some(evidence) = preloaded_currency.get(node_id) {
+                            let entry = std::sync::Arc::make_mut(&mut arc);
+                            entry.nodes.insert(
+                                node_id.clone(),
+                                std::sync::Arc::new(super::CachedNetworkNodeHead {
+                                    current_block: *head,
+                                    resync_state: resync_state.clone(),
+                                    currency: evidence.clone(),
+                                }),
+                            );
+                        }
+                    }
+                    None => {
+                        if arc.nodes.contains_key(node_id) {
+                            let entry = std::sync::Arc::make_mut(&mut arc);
+                            entry.nodes.remove(node_id);
+                        }
+                    }
+                }
+            }
+            arc
+        } else {
+            let heads = sqlx::query_as::<_, (String, i64, Option<String>)>(
+                "SELECT n.node_id, c.current_block, h.resync_state FROM nodes n JOIN current_node_chain_observations c ON c.node_id=n.node_id LEFT JOIN block_history_state h ON h.node_id=n.node_id WHERE n.network_key=$1 AND n.lifecycle='active' AND c.current_block IS NOT NULL ORDER BY c.current_block DESC",
+            )
+            .bind(*network_key)
+            .fetch_all(&mut **tx)
+            .await?;
+            let missing_node_ids = heads
+                .iter()
+                .map(|(node_id, _, _)| node_id.as_str())
+                .filter(|node_id| !preloaded_currency.contains_key(*node_id))
+                .collect::<Vec<_>>();
+            let loaded_evidence = if missing_node_ids.is_empty() {
+                std::collections::HashMap::new()
+            } else {
+                crate::node_currency::load(tx, &missing_node_ids).await?
+            };
+            let mut nodes_map = std::collections::HashMap::with_capacity(heads.len());
+            for (node_id, head, resync_state) in heads {
+                if let Some(evidence) = preloaded_currency
+                    .get(&node_id)
+                    .or_else(|| loaded_evidence.get(&node_id))
+                {
+                    nodes_map.insert(
+                        node_id,
+                        std::sync::Arc::new(super::CachedNetworkNodeHead {
+                            current_block: head,
+                            resync_state,
+                            currency: evidence.clone(),
+                        }),
+                    );
+                }
+            }
+            std::sync::Arc::new(super::CachedNetworkHeads {
+                nodes: nodes_map,
+                last_ref_head: None,
+            })
+        };
+
+        // Single O(N) linear scan: pick highest current_block (tie-break: smallest node_id),
+        // preferring non-resyncing nodes when any exist; format RFC3339 once for the winner.
+        let mut best_eligible: Option<(&str, i64, &super::CachedNetworkNodeHead)> = None;
+        let mut eligible_count: i64 = 0;
+        let mut best_any: Option<(&str, i64, &super::CachedNetworkNodeHead)> = None;
+        let mut any_count: i64 = 0;
+        if let Some(now_dt) = now_instant {
+            for (node_id, item) in &entry_arc.nodes {
+                if item.currency.currency(now_dt) != crate::node_currency::NodeCurrency::Current {
+                    continue;
+                }
+                let node_ref = node_id.as_str();
+                let block = item.current_block;
+                any_count += 1;
+                if best_any
+                    .is_none_or(|(bid, bblk, _)| block > bblk || (block == bblk && node_ref < bid))
+                {
+                    best_any = Some((node_ref, block, item.as_ref()));
+                }
+                if item.resync_state.as_deref() != Some("resyncing") {
+                    eligible_count += 1;
+                    if best_eligible.is_none_or(|(bid, bblk, _)| {
+                        block > bblk || (block == bblk && node_ref < bid)
+                    }) {
+                        best_eligible = Some((node_ref, block, item.as_ref()));
+                    }
+                }
+            }
+        }
+        let (winner, winner_count) = if eligible_count > 0 {
+            (best_eligible, eligible_count)
+        } else {
+            (best_any, any_count)
+        };
+
+        let new_ref_head = match winner {
+            Some((node_id, head, item)) => {
+                let sync_at = item
+                    .currency
+                    .observed_at(crate::node_currency::GatingComponent::Sync)
+                    .map(crate::auth::format_rfc3339);
+                super::CachedNetworkRefHead {
+                    block_number: Some(head),
+                    observed_at: sync_at.unwrap_or_else(|| now.to_owned()),
+                    confidence: if winner_count >= 2 { "high" } else { "low" },
+                    eligible_source_count: winner_count,
+                    contributing_node_id: Some(node_id.to_owned()),
+                }
+            }
+            None => super::CachedNetworkRefHead {
+                block_number: None,
+                observed_at: now.to_owned(),
+                confidence: "unknown",
+                eligible_source_count: 0,
+                contributing_node_id: None,
+            },
+        };
+
+        if entry_arc.last_ref_head.as_ref() != Some(&new_ref_head) {
+            match new_ref_head.block_number {
+                None => {
+                    sqlx::query("INSERT INTO network_reference_heads (network_key, block_number, observed_at, confidence, eligible_source_count, contributing_node_id) VALUES ($1, NULL, $2, 'unknown', 0, NULL) ON CONFLICT(network_key) DO UPDATE SET block_number=NULL, observed_at=excluded.observed_at, confidence='unknown', eligible_source_count=0, contributing_node_id=NULL")
+                        .bind(*network_key)
+                        .bind(&new_ref_head.observed_at)
+                        .execute(&mut **tx)
+                        .await?;
+                }
+                Some(head) => {
+                    sqlx::query("INSERT INTO network_reference_heads (network_key, block_number, observed_at, confidence, eligible_source_count, contributing_node_id) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT(network_key) DO UPDATE SET block_number=excluded.block_number, observed_at=excluded.observed_at, confidence=excluded.confidence, eligible_source_count=excluded.eligible_source_count, contributing_node_id=excluded.contributing_node_id")
+                        .bind(*network_key)
+                        .bind(head)
+                        .bind(&new_ref_head.observed_at)
+                        .bind(new_ref_head.confidence)
+                        .bind(new_ref_head.eligible_source_count)
+                        .bind(new_ref_head.contributing_node_id.as_deref())
+                        .execute(&mut **tx)
+                        .await?;
+                }
+            }
+            std::sync::Arc::make_mut(&mut entry_arc).last_ref_head = Some(new_ref_head.clone());
+        }
+        ref_heads.insert((*network_key).clone(), new_ref_head.block_number);
+        cache_updates.push(((*network_key).clone(), entry_arc));
+    }
+
+    Ok((ref_heads, cache_updates))
+}
+
 #[cfg(test)]
 mod tests {
     use crate::http::report_ingestion::test_helpers::*;

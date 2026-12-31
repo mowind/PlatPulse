@@ -123,10 +123,10 @@ pub(super) struct BatchTxContext {
     pub(super) retention_days: Option<(i64, i64)>,
     pub(super) networks:
         std::collections::HashMap<String, Option<crate::block_history::RegisteredNetworkIdentity>>,
-    pub(super) alert_rules: Option<(
-        std::collections::HashMap<String, crate::alerts::RawRuleRow>,
-        i64,
-    )>,
+    pub(super) alert_rules: Option<std::sync::Arc<super::CachedAlertRules>>,
+    pub(super) alert_overrides: Option<std::sync::Arc<crate::alerts::CachedAlertOverrides>>,
+    pub(super) network_heads:
+        std::collections::HashMap<String, std::sync::Arc<super::CachedNetworkHeads>>,
 }
 
 impl BatchTxContext {
@@ -166,6 +166,7 @@ pub(super) struct PendingReportInput {
     pub(super) hash: Sha256Hex,
     pub(super) cutover: InventoryCutover,
     pub(super) payload: PendingReportPayload,
+    pub(super) prepared: std::sync::Arc<super::PreparedReportMeta>,
 }
 
 struct PendingReport {
@@ -311,6 +312,7 @@ impl SqliteGroupCommit {
                         &item.input.hash,
                         &parsed,
                         item.input.cutover,
+                        &item.input.prepared,
                         &mut batch_ctx,
                     )
                     .await
@@ -324,6 +326,7 @@ impl SqliteGroupCommit {
                         &item.input.hash,
                         &parsed,
                         item.input.cutover,
+                        &item.input.prepared,
                         &mut batch_ctx,
                     )
                     .await
@@ -352,6 +355,27 @@ impl SqliteGroupCommit {
                         break;
                     }
                     any_writes = true;
+                    if batch_ctx.enabled {
+                        if cache_update.clear_network_heads {
+                            batch_ctx.network_heads.clear();
+                        }
+                        for (network_key, heads) in &cache_update.network_heads {
+                            batch_ctx
+                                .network_heads
+                                .insert(network_key.clone(), std::sync::Arc::clone(heads));
+                        }
+                        if let Some(rules) = &cache_update.alert_rules {
+                            batch_ctx.alert_rules = Some(std::sync::Arc::clone(rules));
+                        }
+                        if let Some(overrides) = &cache_update.alert_overrides {
+                            batch_ctx.alert_overrides = Some(std::sync::Arc::clone(overrides));
+                        }
+                        for (network_key, identity) in &cache_update.networks {
+                            batch_ctx
+                                .networks
+                                .insert(network_key.clone(), Some(identity.clone()));
+                        }
+                    }
                     events_to_publish.push(events);
                     if !cache_update.is_empty() {
                         cache_updates.push(*cache_update);

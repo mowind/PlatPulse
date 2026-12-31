@@ -217,6 +217,7 @@ async fn ingest_report(
         }
     }
     let node_ids: Vec<String> = node_id_set.into_iter().map(|id| id.to_string()).collect();
+    let prepared = std::sync::Arc::new(PreparedReportMeta::from_payload(&payload, &hash));
     let _node_fences = fences.nodes.hold_all(node_ids).await;
 
     if state.db().backend() == crate::database::StorageBackend::Sqlite {
@@ -230,6 +231,7 @@ async fn ingest_report(
                     hash,
                     cutover,
                     payload,
+                    prepared,
                 },
             )
             .await;
@@ -265,6 +267,7 @@ async fn ingest_report(
                 &hash,
                 r,
                 cutover,
+                &prepared,
                 &mut batch_ctx,
             )
             .await
@@ -278,6 +281,7 @@ async fn ingest_report(
                 &hash,
                 r,
                 cutover,
+                &prepared,
                 &mut batch_ctx,
             )
             .await
@@ -335,9 +339,20 @@ pub(super) async fn execute_report_in_tx<I: ReportInventory>(
     hash: &Sha256Hex,
     parsed: &AgentReport<I>,
     cutover: crate::cutover::InventoryCutover,
+    prepared: &PreparedReportMeta,
     batch_ctx: &mut BatchTxContext,
 ) -> ReportTxOutcome {
-    let admission = match admit_report(tx, &auth.agent_id, parsed, hash, cutover, batch_ctx).await {
+    let admission = match admit_report(
+        tx,
+        &auth.agent_id,
+        parsed,
+        prepared,
+        cutover,
+        state.ingestion_cache(),
+        batch_ctx,
+    )
+    .await
+    {
         Ok(ReportVerdict::Admitted(admission)) => *admission,
         Ok(ReportVerdict::Replay(replay)) => {
             return ReportTxOutcome::RollbackAndRespond(replay.into_response(&request_id.0));
@@ -388,17 +403,27 @@ pub(super) async fn execute_report_in_tx<I: ReportInventory>(
             ));
             let evidence = RejectionEvidence::of(parsed, &receipt);
             let received_at = now().to_string();
-            return match store_receipt(tx, parsed, hash, &receipt, &received_at, Some(evidence))
-                .await
+            return match store_receipt(
+                tx,
+                parsed,
+                hash,
+                prepared,
+                &receipt,
+                &received_at,
+                Some(evidence),
+            )
+            .await
             {
-                Ok(StoreOutcome::Stored) => ReportTxOutcome::CommitAndRespond {
-                    response: receipt_response(receipt),
-                    events: PostCommitEvents {
-                        rejected_agent_id: Some(parsed.agent_id.to_string()),
-                        ..Default::default()
-                    },
-                    cache_update: Box::new(PendingIngestionCacheUpdate::default()),
-                },
+                Ok(StoreOutcome::Stored(receipt_bytes, disposition)) => {
+                    ReportTxOutcome::CommitAndRespond {
+                        response: raw_json_receipt_response(receipt_bytes, disposition),
+                        events: PostCommitEvents {
+                            rejected_agent_id: Some(parsed.agent_id.to_string()),
+                            ..Default::default()
+                        },
+                        cache_update: Box::new(PendingIngestionCacheUpdate::default()),
+                    }
+                }
                 Ok(StoreOutcome::Replay(replay)) => {
                     ReportTxOutcome::RollbackAndRespond(replay.into_response(&request_id.0))
                 }
@@ -432,8 +457,7 @@ pub(super) async fn execute_report_in_tx<I: ReportInventory>(
         parsed.host.clock_skew.latest,
         parsed.generated_at,
     );
-    let capabilities =
-        serde_json::to_string(&parsed.agent_capabilities).expect("capabilities serialize");
+    let capabilities = prepared.capabilities_json.as_str();
     let mut admission_cache_update = PendingIngestionCacheUpdate::default();
     let (mut ownership_contradiction, owned_report_node_ids) = match admission
         .apply(
@@ -473,6 +497,8 @@ pub(super) async fn execute_report_in_tx<I: ReportInventory>(
         nodes: node_admission,
         registered_networks,
         preloaded_owners: _,
+        preloaded_active_nodes: _,
+        newly_loaded_networks,
     } = admission;
     let geo_provider = state.geo_config().provider;
     let history = state.capacity().history_gate();
@@ -480,6 +506,7 @@ pub(super) async fn execute_report_in_tx<I: ReportInventory>(
         tx,
         &history,
         parsed,
+        prepared,
         &node_admission,
         state.ingestion_cache(),
         stamp,
@@ -501,6 +528,8 @@ pub(super) async fn execute_report_in_tx<I: ReportInventory>(
     let mut cache_update = projection.cache_update;
     cache_update.relations = admission_cache_update.relations;
     cache_update.evict_relations = admission_cache_update.evict_relations;
+    cache_update.evict_agent_relations_except = admission_cache_update.evict_agent_relations_except;
+    cache_update.networks = newly_loaded_networks;
     let mut cached_block_states = std::collections::HashMap::new();
     for s in &parsed.block_summaries {
         let nid = s.node_id.to_string();
@@ -550,22 +579,47 @@ pub(super) async fn execute_report_in_tx<I: ReportInventory>(
             &failure,
         ));
     }
-    let network_keys = parsed
+    let inventory_changed = !inventory_unchanged;
+    let admitted_node_heads: Vec<(String, String, Option<i64>, Option<String>)> = parsed
         .inventory
         .nodes()
         .iter()
         .filter(|node| node_admission.admits(node.node_id))
-        .map(|node| node.network_key.to_string())
+        .map(|node| {
+            let nid = node.node_id.to_string();
+            let current_block = projection
+                .chain_obs
+                .get(&nid)
+                .and_then(|obs| obs.current_block);
+            let resync_state = projection
+                .pending_head_states
+                .get(&nid)
+                .map(|hs| hs.resync_state.to_owned());
+            (
+                nid,
+                node.network_key.to_string(),
+                current_block,
+                resync_state,
+            )
+        })
+        .collect();
+    let network_keys = admitted_node_heads
+        .iter()
+        .map(|(_, network_key, _, _)| network_key.clone())
         .collect::<Vec<_>>();
-    let network_reference_heads = match update_network_references(
+    let (network_reference_heads, updated_network_heads) = match update_network_references_cached(
         tx,
         &network_keys,
         &now_text,
+        inventory_changed,
+        &admitted_node_heads,
         &projection.node_currency_evidence,
+        state.ingestion_cache(),
+        batch_ctx,
     )
     .await
     {
-        Ok(heads) => heads,
+        Ok(res) => res,
         Err(failure) => {
             return ReportTxOutcome::RollbackAndRespond(storage_failure(
                 state,
@@ -575,6 +629,8 @@ pub(super) async fn execute_report_in_tx<I: ReportInventory>(
             ));
         }
     };
+    cache_update.clear_network_heads = inventory_changed;
+    cache_update.network_heads = updated_network_heads;
     let nodes: Vec<NodeReceipt> = parsed
         .inventory
         .nodes()
@@ -690,7 +746,6 @@ pub(super) async fn execute_report_in_tx<I: ReportInventory>(
                 }),
         )
         .collect::<Vec<_>>();
-    let inventory_changed = !inventory_unchanged;
     let inventory_disposition = if inventory_unchanged {
         InventoryDisposition::Unchanged
     } else {
@@ -747,37 +802,40 @@ pub(super) async fn execute_report_in_tx<I: ReportInventory>(
             samples,
         }))
     };
-    match store_receipt(tx, parsed, hash, &receipt, &now_text, None).await {
-        Ok(StoreOutcome::Stored) => {}
-        Ok(StoreOutcome::Replay(replay)) => {
-            return ReportTxOutcome::RollbackAndRespond(replay.into_response(&request_id.0));
-        }
-        Ok(StoreOutcome::SequenceTaken) => {
-            return ReportTxOutcome::SequenceTaken {
-                response: error(
+    let (stored_receipt_bytes, stored_disposition) =
+        match store_receipt(tx, parsed, hash, prepared, &receipt, &now_text, None).await {
+            Ok(StoreOutcome::Stored(bytes, disposition)) => (bytes, disposition),
+            Ok(StoreOutcome::Replay(replay)) => {
+                return ReportTxOutcome::RollbackAndRespond(replay.into_response(&request_id.0));
+            }
+            Ok(StoreOutcome::SequenceTaken) => {
+                return ReportTxOutcome::SequenceTaken {
+                    response: error(
+                        &request_id.0,
+                        StatusCode::CONFLICT,
+                        "conflicting_boot",
+                        "Boot sequence conflicts with a stored report",
+                    ),
+                    agent_id: auth.agent_id.clone(),
+                };
+            }
+            Err(failure) => {
+                return ReportTxOutcome::RollbackAndRespond(storage_failure(
+                    state,
                     &request_id.0,
-                    StatusCode::CONFLICT,
-                    "conflicting_boot",
-                    "Boot sequence conflicts with a stored report",
-                ),
-                agent_id: auth.agent_id.clone(),
-            };
-        }
-        Err(failure) => {
-            return ReportTxOutcome::RollbackAndRespond(storage_failure(
-                state,
-                &request_id.0,
-                "store report receipt",
-                &failure,
-            ));
-        }
-    }
+                    "store report receipt",
+                    &failure,
+                ));
+            }
+        };
+    let report_id_str = prepared.report_id_str.as_str();
+    let previous_boot_id_str = prepared.previous_boot_id_str.as_deref();
     let lifecycle_status = match parsed.boot_transition {
         platpulse_core::BootTransition::Closing => "closed",
         _ => "active",
     };
-    let boot_id_str = parsed.boot_id.to_string();
-    let needs_stale_boot_close = agent.active_boot_id.as_deref() != Some(boot_id_str.as_str())
+    let boot_id_str = prepared.boot_id_str.as_str();
+    let needs_stale_boot_close = agent.active_boot_id.as_deref() != Some(boot_id_str)
         || agent.active_boot_status != "active";
     if needs_stale_boot_close
         && let Err(stale_failure) = sqlx::query(
@@ -788,7 +846,7 @@ pub(super) async fn execute_report_in_tx<I: ReportInventory>(
         .bind(&now_text)
         .bind(&auth.agent_id)
         .bind(parsed.agent_epoch as i64)
-        .bind(&boot_id_str)
+        .bind(boot_id_str)
         .execute(&mut **tx)
         .await
     {
@@ -802,12 +860,12 @@ pub(super) async fn execute_report_in_tx<I: ReportInventory>(
     let boot_upsert = sqlx::query("INSERT INTO agent_boots (agent_id, agent_epoch, boot_id, status, previous_boot_id, last_sequence, close_report_id, closed_at, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, CASE WHEN $7='closed' THEN $8 ELSE NULL END, CASE WHEN $9='closed' THEN $10 ELSE NULL END, $11, $12) ON CONFLICT(agent_id, agent_epoch, boot_id) DO UPDATE SET status=excluded.status, previous_boot_id=COALESCE(excluded.previous_boot_id, agent_boots.previous_boot_id), last_sequence=CASE WHEN agent_boots.last_sequence >= excluded.last_sequence THEN agent_boots.last_sequence ELSE excluded.last_sequence END, close_report_id=COALESCE(excluded.close_report_id, agent_boots.close_report_id), closed_at=COALESCE(excluded.closed_at, agent_boots.closed_at), updated_at=excluded.updated_at")
         .bind(&auth.agent_id)
         .bind(parsed.agent_epoch as i64)
-        .bind(parsed.boot_id.to_string())
+        .bind(boot_id_str)
         .bind(lifecycle_status)
-        .bind(parsed.previous_boot_id.map(|v| v.to_string()))
+        .bind(previous_boot_id_str)
         .bind(parsed.report_sequence as i64)
         .bind(lifecycle_status)
-        .bind(parsed.report_id.to_string())
+        .bind(report_id_str)
         .bind(lifecycle_status)
         .bind(&now_text)
         .bind(&now_text)
@@ -834,12 +892,7 @@ pub(super) async fn execute_report_in_tx<I: ReportInventory>(
     };
     let should_activate_new_boot = parsed.boot_transition
         == platpulse_core::BootTransition::DrainedPrevious
-        && parsed
-            .previous_boot_id
-            .as_ref()
-            .map(ToString::to_string)
-            .as_deref()
-            == agent.active_boot_id.as_deref();
+        && previous_boot_id_str == agent.active_boot_id.as_deref();
     let shutdown_diag = parsed.host.spool.latest.as_ref();
     let shutdown_state = shutdown_diag
         .and_then(|v| v.shutdown_state.as_deref())
@@ -851,9 +904,9 @@ pub(super) async fn execute_report_in_tx<I: ReportInventory>(
         .and_then(|value| value.shutdown_last_error.as_deref())
         .map(crate::redaction::redact_sensitive);
     let updated = sqlx::query("UPDATE agents SET active_boot_id=$1, active_boot_status=$2, previous_boot_id=$3, close_report_id=CASE WHEN $4='closed' THEN $5 ELSE close_report_id END, last_report_sequence=$6, last_inventory_revision=$7, inventory_sha256=$8, inventory_protocol_major=$9, last_received_at=$10, clock_skew_ms=$11, clock_status=$12, agent_capabilities_json=$13, shutdown_state=$14, shutdown_started_at=$15, shutdown_deadline_at=$16, shutdown_finished_at=$17, shutdown_unresolved_from=$18, shutdown_unresolved_to=$19, shutdown_last_error=$20, shutdown_forced=$21, shutdown_report_id=CASE WHEN $22='closed' THEN $23 ELSE shutdown_report_id END, shutdown_report_sequence=$24, shutdown_updated_at=$25, updated_at=$26 WHERE agent_id=$27")
-        .bind(parsed.boot_id.to_string()).bind(lifecycle_status)
-        .bind(parsed.previous_boot_id.map(|v| v.to_string()))
-        .bind(lifecycle_status).bind(parsed.report_id.to_string())
+        .bind(boot_id_str).bind(lifecycle_status)
+        .bind(previous_boot_id_str)
+        .bind(lifecycle_status).bind(report_id_str)
         .bind(parsed.report_sequence as i64).bind(effective_inventory_revision as i64)
         .bind(inventory_hash.as_str()).bind(I::protocol_version() as i64)
         .bind(&now_text).bind(clock_skew_ms).bind(clock_status)
@@ -867,7 +920,7 @@ pub(super) async fn execute_report_in_tx<I: ReportInventory>(
         .bind(shutdown_last_error.as_deref())
         .bind(shutdown_diag.and_then(|v| v.shutdown_forced).unwrap_or(false) as i64)
         .bind(lifecycle_status)
-        .bind(parsed.report_id.to_string())
+        .bind(report_id_str)
         .bind(parsed.report_sequence as i64)
         .bind(&now_text)
         .bind(&now_text)
@@ -947,30 +1000,55 @@ pub(super) async fn execute_report_in_tx<I: ReportInventory>(
         .as_deref()
         .is_none_or(|prev| prev <= now_text.as_str())
         .then(|| now_text.clone());
-    let preloaded_rules = if batch_ctx.enabled {
-        if let Some(cached) = &batch_ctx.alert_rules {
-            Some(cached.clone())
-        } else {
-            match crate::alerts::load_raw_rules(tx).await {
-                Ok(loaded) => {
-                    batch_ctx.alert_rules = Some(loaded.clone());
-                    Some(loaded)
-                }
-                Err(failure) => {
-                    return ReportTxOutcome::RollbackAndRespond(storage_failure(
-                        state,
-                        &request_id.0,
-                        "load alert rules",
-                        &failure,
-                    ));
-                }
+    let preloaded_rules = if batch_ctx.enabled
+        && let Some(cached) = &batch_ctx.alert_rules
+    {
+        Some(std::sync::Arc::clone(cached))
+    } else if let Some(cached) = state.ingestion_cache().get_alert_rules() {
+        Some(cached)
+    } else {
+        match crate::alerts::load_raw_rules(tx).await {
+            Ok(loaded) => {
+                let arc = std::sync::Arc::new(loaded);
+                cache_update.alert_rules = Some(std::sync::Arc::clone(&arc));
+                Some(arc)
+            }
+            Err(failure) => {
+                return ReportTxOutcome::RollbackAndRespond(storage_failure(
+                    state,
+                    &request_id.0,
+                    "load alert rules",
+                    &failure,
+                ));
             }
         }
+    };
+    let preloaded_overrides = if batch_ctx.enabled
+        && let Some(cached) = &batch_ctx.alert_overrides
+    {
+        Some(std::sync::Arc::clone(cached))
+    } else if let Some(cached) = state.ingestion_cache().get_alert_overrides() {
+        Some(cached)
     } else {
-        None
+        match crate::alerts::load_raw_overrides(tx).await {
+            Ok(loaded) => {
+                let arc = std::sync::Arc::new(loaded);
+                cache_update.alert_overrides = Some(std::sync::Arc::clone(&arc));
+                Some(arc)
+            }
+            Err(failure) => {
+                return ReportTxOutcome::RollbackAndRespond(storage_failure(
+                    state,
+                    &request_id.0,
+                    "load alert rule overrides",
+                    &failure,
+                ));
+            }
+        }
     };
     let eval_preload = crate::alerts::ReportEvalPreload {
         preloaded_rules,
+        preloaded_overrides,
         agent_last_received_at: agent_last_received_at_preload,
         host_disk: projection.host_disk,
         host_memory: projection.host_memory,
@@ -991,7 +1069,7 @@ pub(super) async fn execute_report_in_tx<I: ReportInventory>(
         &node_ids,
         state.channels(),
         crate::auth::now_utc(),
-        &eval_preload,
+        eval_preload,
     )
     .await
     {
@@ -1036,7 +1114,7 @@ pub(super) async fn execute_report_in_tx<I: ReportInventory>(
         .into_iter()
         .collect::<Vec<_>>();
     ReportTxOutcome::CommitAndRespond {
-        response: receipt_response(receipt),
+        response: raw_json_receipt_response(stored_receipt_bytes, stored_disposition),
         events: PostCommitEvents {
             admin_node: true,
             public_node_all,
@@ -3350,5 +3428,777 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(div_count, 1);
+    }
+
+    #[tokio::test]
+    async fn phase8_network_head_cache_tracks_multi_agent_heads_and_invalidates_on_purge_and_retire()
+     {
+        let (_dir, state, agent_a) = state_with_agent().await;
+        let agent_b = "0195f2a1-0022-4022-8022-000000000022".to_owned();
+        sqlx::query("INSERT INTO agents (agent_id, agent_epoch, active_boot_id, last_report_sequence, last_received_at, created_at, updated_at) VALUES ($1, 1, NULL, NULL, NULL, $2, $3)")
+            .bind(&agent_b)
+            .bind("2026-08-12T08:00:00Z")
+            .bind("2026-08-12T08:00:00Z")
+            .execute(state.db().pool())
+            .await
+            .unwrap();
+        let node_b = "0195f2a1-0000-4000-8000-0000000000b2";
+        let now = crate::auth::now_utc();
+        let make_single = |agent_id: &str,
+                           node_id: &str,
+                           report_id: &str,
+                           seq: u64,
+                           height: u64,
+                           offset_secs: i64,
+                           with_node: bool| {
+            let ts = crate::auth::format_rfc3339(now + time::Duration::seconds(offset_secs));
+            let inv_nodes = if with_node {
+                serde_json::json!([{
+                    "node_id": node_id,
+                    "display_name": "Node",
+                    "network_key": "platon-mainnet",
+                    "rpc_endpoint": "ws://127.0.0.1:6790"
+                }])
+            } else {
+                serde_json::json!([])
+            };
+            let obs_nodes = if with_node {
+                serde_json::json!([{
+                    "node_id": node_id,
+                    "process": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": seq, "value_revision": seq,
+                        "latest": { "pid": 1, "started_at": "2026-01-01T00:00:00Z", "cpu_percent": 1.0, "memory_bytes": 1024, "uptime_ms": 1000 } },
+                    "chain": {
+                        "rpc": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": seq, "value_revision": seq,
+                            "latest": { "client_version": "PlatON/v1.4.0", "namespaces": ["platon"], "methods": ["platon_blockNumber"] } },
+                        "sync": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": seq, "value_revision": seq,
+                            "latest": { "syncing": false, "current_block": height, "highest_block": height, "pulled_states": 0, "known_states": 0 } },
+                        "consensus": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": seq, "value_revision": seq,
+                            "latest": { "epoch": 1, "view_number": 1, "validator": true, "highest_qc_block": height, "highest_lock_block": height, "highest_commit_block": height } },
+                        "network_identity": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": 1, "value_revision": 1,
+                            "latest": { "genesis_hash": "0x0000000000000000000000000000000000000000000000000000000000000001", "chain_id": 210425, "p2p_network_id": 210425, "address_hrp": "lat" } },
+                        "static_metadata": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": 1, "value_revision": 1,
+                            "latest": { "node_key_fingerprint": "0x0000000000000000000000000000000000000000", "enode": "enode://00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001@127.0.0.1:16789" } }
+                    }
+                }])
+            } else {
+                serde_json::json!([])
+            };
+            let val = serde_json::json!({
+                "protocol_version": 2,
+                "agent_id": agent_id,
+                "agent_epoch": 1,
+                "boot_id": "0195f2a1-0000-4000-8000-000000000099",
+                "boot_transition": "continuing",
+                "report_sequence": seq,
+                "report_id": report_id,
+                "generated_at": ts,
+                "agent_version": "0.2.2",
+                "agent_capabilities": ["block_summary"],
+                "inventory": { "nodes": inv_nodes },
+                "host": {
+                    "cpu_percent": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": seq, "value_revision": seq, "latest": 1.0 },
+                    "memory": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": seq, "value_revision": seq, "latest": { "total_bytes": 1000, "used_bytes": 100 } },
+                    "load": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": seq, "value_revision": seq, "latest": { "load1": 0.1, "load5": 0.1, "load15": 0.1 } },
+                    "disk": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": seq, "value_revision": seq, "latest": { "mounts": [{ "mount_path": "/", "total_bytes": 1000, "used_bytes": 100 }] } },
+                    "network_throughput": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": seq, "value_revision": seq, "latest": { "rx_bytes_per_sec": 1, "tx_bytes_per_sec": 1 } },
+                    "clock_skew": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": seq, "value_revision": seq, "latest": 0 },
+                    "spool": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": seq, "value_revision": seq, "latest": { "queued_bytes": 0, "queued_reports": 0, "oldest_queued_age_ms": 0, "dropped_reports": 0, "dropped_samples": 0 } }
+                },
+                "nodes": obs_nodes,
+                "block_summaries": [],
+                "history_gaps": []
+            });
+            serde_json::to_vec(&val).unwrap()
+        };
+
+        let read_ref = |state: AppState| async move {
+            sqlx::query_as::<_, (Option<i64>, String, i64, Option<String>)>(
+                "SELECT block_number, confidence, eligible_source_count, contributing_node_id FROM network_reference_heads WHERE network_key = 'platon-mainnet'",
+            )
+            .fetch_one(state.db().pool())
+            .await
+            .unwrap()
+        };
+
+        assert_eq!(
+            submit_v2(
+                &state,
+                &agent_a,
+                make_single(
+                    &agent_a,
+                    V2_NODE_A,
+                    "0195f2a1-9100-4000-8000-000000000001",
+                    1,
+                    100,
+                    -10,
+                    true
+                )
+            )
+            .await
+            .disposition,
+            ReceiptDisposition::Accepted
+        );
+        assert_eq!(
+            read_ref(state.clone()).await,
+            (Some(100), "low".to_owned(), 1, Some(V2_NODE_A.to_owned()))
+        );
+
+        // Agent B joins at height 150 -> overtakes Agent A and confidence becomes high.
+        assert_eq!(
+            submit_v2(
+                &state,
+                &agent_b,
+                make_single(
+                    &agent_b,
+                    node_b,
+                    "0195f2a1-9100-4000-8000-000000000002",
+                    1,
+                    150,
+                    -8,
+                    true
+                )
+            )
+            .await
+            .disposition,
+            ReceiptDisposition::Accepted
+        );
+        assert_eq!(
+            read_ref(state.clone()).await,
+            (Some(150), "high".to_owned(), 2, Some(node_b.to_owned()))
+        );
+
+        // Agent A overtakes Agent B on the cached SQLite path.
+        assert_eq!(
+            submit_v2(
+                &state,
+                &agent_a,
+                make_single(
+                    &agent_a,
+                    V2_NODE_A,
+                    "0195f2a1-9100-4000-8000-000000000003",
+                    2,
+                    200,
+                    -6,
+                    true
+                )
+            )
+            .await
+            .disposition,
+            ReceiptDisposition::Accepted
+        );
+        assert_eq!(
+            read_ref(state.clone()).await,
+            (Some(200), "high".to_owned(), 2, Some(V2_NODE_A.to_owned()))
+        );
+
+        // Retiring Node A (inventory change) drops it from reference head computation.
+        assert_eq!(
+            submit_v2(
+                &state,
+                &agent_a,
+                make_single(
+                    &agent_a,
+                    V2_NODE_A,
+                    "0195f2a1-9100-4000-8000-000000000004",
+                    3,
+                    250,
+                    -4,
+                    false
+                )
+            )
+            .await
+            .disposition,
+            ReceiptDisposition::Accepted
+        );
+        assert_eq!(
+            submit_v2(
+                &state,
+                &agent_b,
+                make_single(
+                    &agent_b,
+                    node_b,
+                    "0195f2a1-9100-4000-8000-000000000005",
+                    2,
+                    160,
+                    -2,
+                    true
+                )
+            )
+            .await
+            .disposition,
+            ReceiptDisposition::Accepted
+        );
+        assert_eq!(
+            read_ref(state.clone()).await,
+            (Some(160), "low".to_owned(), 1, Some(node_b.to_owned()))
+        );
+
+        // Invalidating a purged Node clears cached network heads immediately
+        // (SQLite populates the in-memory network head cache; PostgreSQL reads
+        // directly from the database under its row lock).
+        if !cfg!(storage_postgres) {
+            assert!(
+                state
+                    .ingestion_cache()
+                    .get_network_heads("platon-mainnet")
+                    .is_some()
+            );
+        }
+        state.ingestion_cache().invalidate_node(node_b);
+        assert!(
+            state
+                .ingestion_cache()
+                .get_network_heads("platon-mainnet")
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn phase8_alert_rule_cache_invalidates_on_admin_rule_and_override_changes() {
+        let (_dir, state, agent_id) = state_with_agent().await;
+        let now = crate::auth::now_utc();
+        let make_rep = |report_id: &str, seq: u64, offset_secs: i64| {
+            let ts = crate::auth::format_rfc3339(now + time::Duration::seconds(offset_secs));
+            let val = serde_json::json!({
+                "protocol_version": 2,
+                "agent_id": agent_id,
+                "agent_epoch": 1,
+                "boot_id": "0195f2a1-0000-4000-8000-000000000088",
+                "boot_transition": "continuing",
+                "report_sequence": seq,
+                "report_id": report_id,
+                "generated_at": ts,
+                "agent_version": "0.2.2",
+                "agent_capabilities": ["block_summary"],
+                "inventory": { "nodes": [{
+                    "node_id": V2_NODE_A,
+                    "display_name": "Node A",
+                    "network_key": "platon-mainnet",
+                    "rpc_endpoint": "ws://127.0.0.1:6790"
+                }] },
+                "host": {
+                    "cpu_percent": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": seq, "value_revision": seq, "latest": 1.0 },
+                    "memory": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": seq, "value_revision": seq, "latest": { "total_bytes": 1000, "used_bytes": 100 } },
+                    "load": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": seq, "value_revision": seq, "latest": { "load1": 0.1, "load5": 0.1, "load15": 0.1 } },
+                    "disk": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": seq, "value_revision": seq, "latest": { "mounts": [{ "mount_path": "/", "total_bytes": 1000, "used_bytes": 100 }] } },
+                    "network_throughput": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": seq, "value_revision": seq, "latest": { "rx_bytes_per_sec": 1, "tx_bytes_per_sec": 1 } },
+                    "clock_skew": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": seq, "value_revision": seq, "latest": 0 },
+                    "spool": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": seq, "value_revision": seq, "latest": { "queued_bytes": 0, "queued_reports": 0, "oldest_queued_age_ms": 0, "dropped_reports": 0, "dropped_samples": 0 } }
+                },
+                "nodes": [{
+                    "node_id": V2_NODE_A,
+                    "process": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": seq, "value_revision": seq,
+                        "latest": { "pid": 1, "started_at": "2026-01-01T00:00:00Z", "cpu_percent": 1.0, "memory_bytes": 1024, "uptime_ms": 1000 } },
+                    "chain": {
+                        "rpc": { "status": "error", "attempted_at": ts, "error": { "code": "timeout", "message": "boom" }, "state_revision": seq, "value_revision": 0 },
+                        "sync": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": seq, "value_revision": seq,
+                            "latest": { "syncing": false, "current_block": 100, "highest_block": 100, "pulled_states": 0, "known_states": 0 } },
+                        "consensus": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": seq, "value_revision": seq,
+                            "latest": { "epoch": 1, "view_number": 1, "validator": true, "highest_qc_block": 100, "highest_lock_block": 100, "highest_commit_block": 100 } },
+                        "network_identity": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": 1, "value_revision": 1,
+                            "latest": { "genesis_hash": "0x0000000000000000000000000000000000000000000000000000000000000001", "chain_id": 210425, "p2p_network_id": 210425, "address_hrp": "lat" } },
+                        "static_metadata": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": 1, "value_revision": 1,
+                            "latest": { "node_key_fingerprint": "0x0000000000000000000000000000000000000000", "enode": "enode://00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001@127.0.0.1:16789" } }
+                    }
+                }],
+                "block_summaries": [],
+                "history_gaps": []
+            });
+            serde_json::to_vec(&val).unwrap()
+        };
+
+        assert_eq!(
+            submit_v2(
+                &state,
+                &agent_id,
+                make_rep("0195f2a1-9200-4000-8000-000000000001", 1, -10)
+            )
+            .await
+            .disposition,
+            ReceiptDisposition::Accepted
+        );
+        assert!(state.ingestion_cache().get_alert_rules().is_some());
+        assert!(state.ingestion_cache().get_alert_overrides().is_some());
+
+        // Disable rule via DB and clear cache via clear_alert_states (same hook as alerts_admin).
+        let before_eval: String = sqlx::query_scalar(
+            "SELECT last_evaluated_at FROM alert_rule_state WHERE rule_key = 'node.rpc_unreachable' AND subject_key = $1",
+        )
+        .bind(V2_NODE_A)
+        .fetch_one(state.db().pool())
+        .await
+        .unwrap();
+        sqlx::query("UPDATE alert_rules SET enabled = 0 WHERE rule_key = 'node.rpc_unreachable'")
+            .execute(state.db().pool())
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO alert_rule_overrides (rule_key, scope_kind, scope_value, enabled, severity, condition_json, created_at, updated_at) VALUES ('node.rpc_unreachable', 'node', $1, 0, NULL, NULL, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        )
+        .bind(V2_NODE_A)
+        .execute(state.db().pool())
+        .await
+        .unwrap();
+        state.ingestion_cache().clear_alert_states();
+        assert!(state.ingestion_cache().get_alert_rules().is_none());
+        assert!(state.ingestion_cache().get_alert_overrides().is_none());
+
+        assert_eq!(
+            submit_v2(
+                &state,
+                &agent_id,
+                make_rep("0195f2a1-9200-4000-8000-000000000002", 2, -2)
+            )
+            .await
+            .disposition,
+            ReceiptDisposition::Accepted
+        );
+        let after_eval: String = sqlx::query_scalar(
+            "SELECT last_evaluated_at FROM alert_rule_state WHERE rule_key = 'node.rpc_unreachable' AND subject_key = $1",
+        )
+        .bind(V2_NODE_A)
+        .fetch_one(state.db().pool())
+        .await
+        .unwrap();
+        assert_eq!(after_eval, before_eval);
+        assert!(state.ingestion_cache().get_alert_rules().is_some());
+        assert_eq!(
+            state.ingestion_cache().get_alert_overrides().unwrap().len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn phase9_unified_peer_projection_and_cached_peers_baseline_stay_exact() {
+        let (_dir, state, agent_id) = state_with_agent().await;
+        let now = crate::auth::now_utc();
+        let make_peer = |id: &str, direction: &str, qc: u64, caps: &[&str]| {
+            serde_json::json!({
+                "peer_id": id,
+                "remote_ip": "203.0.113.4",
+                "direction": direction,
+                "trusted": true,
+                "static_peer": false,
+                "consensus_peer": true,
+                "client_name": "PlatON/v1.5.1",
+                "caps": caps,
+                "cbft_protocol_version": 1,
+                "cbft_highest_qc_block": qc,
+                "cbft_locked_block": qc.saturating_sub(1),
+                "cbft_commit_block": qc.saturating_sub(2)
+            })
+        };
+        let make_rep = |report_id: &str, seq: u64, offset_secs: i64, peers: serde_json::Value| {
+            let ts = crate::auth::format_rfc3339(now + time::Duration::seconds(offset_secs));
+            let val = serde_json::json!({
+                "protocol_version": 2,
+                "agent_id": agent_id,
+                "agent_epoch": 1,
+                "boot_id": "0195f2a1-0000-4000-8000-000000000099",
+                "boot_transition": "continuing",
+                "report_sequence": seq,
+                "report_id": report_id,
+                "generated_at": ts,
+                "agent_version": "0.2.2",
+                "agent_capabilities": ["block_summary"],
+                "inventory": { "nodes": [{
+                    "node_id": V2_NODE_A,
+                    "display_name": "Node A",
+                    "network_key": "platon-mainnet",
+                    "rpc_endpoint": "ws://127.0.0.1:6790"
+                }] },
+                "host": {
+                    "cpu_percent": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": seq, "value_revision": seq, "latest": 1.0 },
+                    "memory": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": seq, "value_revision": seq, "latest": { "total_bytes": 1000, "used_bytes": 100 } },
+                    "load": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": seq, "value_revision": seq, "latest": { "load1": 0.1, "load5": 0.1, "load15": 0.1 } },
+                    "disk": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": seq, "value_revision": seq, "latest": { "mounts": [{ "mount_path": "/", "total_bytes": 1000, "used_bytes": 100 }] } },
+                    "network_throughput": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": seq, "value_revision": seq, "latest": { "rx_bytes_per_sec": 1, "tx_bytes_per_sec": 1 } },
+                    "clock_skew": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": seq, "value_revision": seq, "latest": 0 },
+                    "spool": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": seq, "value_revision": seq, "latest": { "queued_bytes": 0, "queued_reports": 0, "oldest_queued_age_ms": 0, "dropped_reports": 0, "dropped_samples": 0 } }
+                },
+                "nodes": [{
+                    "node_id": V2_NODE_A,
+                    "process": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": seq, "value_revision": seq,
+                        "latest": { "pid": 1, "started_at": "2026-01-01T00:00:00Z", "cpu_percent": 1.0, "memory_bytes": 1024, "uptime_ms": 1000 } },
+                    "chain": {
+                        "rpc": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": seq, "value_revision": seq,
+                            "latest": { "client_version": "PlatON/v1.5.1", "namespaces": ["eth"], "methods": ["eth_blockNumber"] } },
+                        "sync": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": seq, "value_revision": seq,
+                            "latest": { "syncing": false, "current_block": 100 + seq, "highest_block": 100 + seq, "pulled_states": 0, "known_states": 0 } },
+                        "consensus": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": seq, "value_revision": seq,
+                            "latest": { "epoch": 1, "view_number": seq, "validator": true, "highest_qc_block": 100 + seq, "highest_lock_block": 99 + seq, "highest_commit_block": 98 + seq } },
+                        "network_identity": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": 1, "value_revision": 1,
+                            "latest": { "genesis_hash": "0x0000000000000000000000000000000000000000000000000000000000000001", "chain_id": 210425, "p2p_network_id": 210425, "address_hrp": "lat" } },
+                        "static_metadata": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": 1, "value_revision": 1,
+                            "latest": { "node_key_fingerprint": "0x0000000000000000000000000000000000000000", "enode": "enode://00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001@127.0.0.1:16789" } },
+                        "peers": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": seq, "value_revision": seq,
+                            "latest": { "peers": peers } }
+                    }
+                }],
+                "block_summaries": [],
+                "history_gaps": []
+            });
+            serde_json::to_vec(&val).unwrap()
+        };
+
+        // 1. Baseline snapshot: 2 peers with capabilities.
+        assert_eq!(
+            submit_v2(
+                &state,
+                &agent_id,
+                make_rep(
+                    "0195f2a1-9300-4000-8000-000000000001",
+                    1,
+                    -20,
+                    serde_json::json!([
+                        make_peer("peer-1", "inbound", 100, &["cbft/1", "eth/65"]),
+                        make_peer("peer-2", "outbound", 100, &["cbft/1"])
+                    ])
+                )
+            )
+            .await
+            .disposition,
+            ReceiptDisposition::Accepted
+        );
+        let cached = state.ingestion_cache().get_peers(V2_NODE_A).unwrap();
+        assert!(cached.had_previous_successful_snapshot);
+        assert_eq!(cached.stored.peer_count(), 2);
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM peer_presence_intervals WHERE node_id = $1"
+            )
+            .bind(V2_NODE_A)
+            .fetch_one(state.db().pool())
+            .await
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM current_node_peer_capabilities WHERE node_id = $1"
+            )
+            .bind(V2_NODE_A)
+            .fetch_one(state.db().pool())
+            .await
+            .unwrap(),
+            3
+        );
+
+        // 2. Same 2 peers with updated CBFT head on peer-1 (no arrivals/departures/cap changes).
+        assert_eq!(
+            submit_v2(
+                &state,
+                &agent_id,
+                make_rep(
+                    "0195f2a1-9300-4000-8000-000000000002",
+                    2,
+                    -10,
+                    serde_json::json!([
+                        make_peer("peer-1", "inbound", 120, &["cbft/1", "eth/65"]),
+                        make_peer("peer-2", "outbound", 100, &["cbft/1"])
+                    ])
+                )
+            )
+            .await
+            .disposition,
+            ReceiptDisposition::Accepted
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, Option<i64>>(
+                "SELECT cbft_highest_qc_block FROM current_node_peers WHERE node_id = $1 AND peer_id = 'peer-1'"
+            )
+            .bind(V2_NODE_A)
+            .fetch_one(state.db().pool())
+            .await
+            .unwrap(),
+            Some(120)
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM peer_presence_intervals WHERE node_id = $1"
+            )
+            .bind(V2_NODE_A)
+            .fetch_one(state.db().pool())
+            .await
+            .unwrap(),
+            0
+        );
+
+        // 3. 1 arrival (peer-3) + 1 departure (peer-2) + 1 cap change on peer-1 (eth/65 -> snap/1).
+        assert_eq!(
+            submit_v2(
+                &state,
+                &agent_id,
+                make_rep(
+                    "0195f2a1-9300-4000-8000-000000000003",
+                    3,
+                    -4,
+                    serde_json::json!([
+                        make_peer("peer-1", "inbound", 120, &["cbft/1", "snap/1"]),
+                        make_peer("peer-3", "outbound", 120, &["cbft/1"])
+                    ])
+                )
+            )
+            .await
+            .disposition,
+            ReceiptDisposition::Accepted
+        );
+        let current_ids: Vec<String> = sqlx::query_scalar(
+            "SELECT peer_id FROM current_node_peers WHERE node_id = $1 ORDER BY peer_id",
+        )
+        .bind(V2_NODE_A)
+        .fetch_all(state.db().pool())
+        .await
+        .unwrap();
+        assert_eq!(current_ids, vec!["peer-1", "peer-3"]);
+        let caps: Vec<(String, String)> = sqlx::query_as(
+            "SELECT peer_id, capability FROM current_node_peer_capabilities WHERE node_id = $1 ORDER BY peer_id, capability",
+        )
+        .bind(V2_NODE_A)
+        .fetch_all(state.db().pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            caps,
+            vec![
+                ("peer-1".to_owned(), "cbft/1".to_owned()),
+                ("peer-1".to_owned(), "snap/1".to_owned()),
+                ("peer-3".to_owned(), "cbft/1".to_owned()),
+            ]
+        );
+        let open_intervals: Vec<(String, Option<String>)> = sqlx::query_as(
+            "SELECT peer_id, closed_at FROM peer_presence_intervals WHERE node_id = $1 ORDER BY peer_id",
+        )
+        .bind(V2_NODE_A)
+        .fetch_all(state.db().pool())
+        .await
+        .unwrap();
+        assert_eq!(open_intervals, vec![("peer-3".to_owned(), None)]);
+        let (arrivals, departures): (i64, i64) = sqlx::query_as(
+            "SELECT CAST(SUM(arrivals) AS BIGINT), CAST(SUM(departures) AS BIGINT) FROM peer_aggregate_5m WHERE node_id = $1",
+        )
+        .bind(V2_NODE_A)
+        .fetch_one(state.db().pool())
+        .await
+        .unwrap();
+        assert_eq!((arrivals, departures), (1, 1));
+
+        // 4. Depart peer-3 to confirm its open presence interval closes cleanly.
+        assert_eq!(
+            submit_v2(
+                &state,
+                &agent_id,
+                make_rep(
+                    "0195f2a1-9300-4000-8000-000000000004",
+                    4,
+                    -2,
+                    serde_json::json!([make_peer("peer-1", "inbound", 120, &["cbft/1", "snap/1"])])
+                )
+            )
+            .await
+            .disposition,
+            ReceiptDisposition::Accepted
+        );
+        let closed_at: Option<String> = sqlx::query_scalar(
+            "SELECT closed_at FROM peer_presence_intervals WHERE node_id = $1 AND peer_id = 'peer-3'",
+        )
+        .bind(V2_NODE_A)
+        .fetch_one(state.db().pool())
+        .await
+        .unwrap();
+        assert!(closed_at.is_some());
+        let (arrivals2, departures2): (i64, i64) = sqlx::query_as(
+            "SELECT CAST(SUM(arrivals) AS BIGINT), CAST(SUM(departures) AS BIGINT) FROM peer_aggregate_5m WHERE node_id = $1",
+        )
+        .bind(V2_NODE_A)
+        .fetch_one(state.db().pool())
+        .await
+        .unwrap();
+        assert_eq!((arrivals2, departures2), (1, 2));
+    }
+
+    #[tokio::test]
+    async fn phase10_network_and_active_node_caches_invalidate_on_admin_mutations_and_retire() {
+        let (_dir, state, agent_id) = state_with_agent().await;
+        let now = crate::auth::now_utc();
+        let make_rep = |report_id: &str, seq: u64, offset_secs: i64, include_b: bool| {
+            let ts = crate::auth::format_rfc3339(now + time::Duration::seconds(offset_secs));
+            let mut inv_nodes = vec![serde_json::json!({
+                "node_id": V2_NODE_A,
+                "display_name": "Node A",
+                "network_key": "platon-mainnet",
+                "rpc_endpoint": "ws://127.0.0.1:6790"
+            })];
+            let mut obs_nodes = vec![serde_json::json!({
+                "node_id": V2_NODE_A,
+                "process": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": seq, "value_revision": seq,
+                    "latest": { "pid": 1, "started_at": "2026-01-01T00:00:00Z", "cpu_percent": 1.0, "memory_bytes": 1024, "uptime_ms": 1000 } },
+                "chain": {
+                    "rpc": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": seq, "value_revision": seq,
+                        "latest": { "client_version": "PlatON/v1.5.1", "namespaces": ["eth"], "methods": ["eth_blockNumber"] } },
+                    "sync": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": seq, "value_revision": seq,
+                        "latest": { "syncing": false, "current_block": 100 + seq, "highest_block": 100 + seq, "pulled_states": 0, "known_states": 0 } },
+                    "consensus": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": seq, "value_revision": seq,
+                        "latest": { "epoch": 1, "view_number": seq, "validator": true, "highest_qc_block": 100 + seq, "highest_lock_block": 99 + seq, "highest_commit_block": 98 + seq } },
+                    "network_identity": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": 1, "value_revision": 1,
+                        "latest": { "genesis_hash": "0x0000000000000000000000000000000000000000000000000000000000000001", "chain_id": 210425, "p2p_network_id": 210425, "address_hrp": "lat" } },
+                    "static_metadata": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": 1, "value_revision": 1,
+                        "latest": { "node_key_fingerprint": "0x0000000000000000000000000000000000000000", "enode": "enode://00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001@127.0.0.1:16789" } },
+                    "peers": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": seq, "value_revision": seq,
+                        "latest": { "peers": [{
+                            "peer_id": "0000000000000000000000000000000000000000000000000000000000000001",
+                            "remote_ip": "203.0.113.4",
+                            "direction": "inbound",
+                            "trusted": true,
+                            "static_peer": false,
+                            "consensus_peer": true,
+                            "client_name": "PlatON/v1.5.1",
+                            "caps": ["cbft/1"],
+                            "cbft_protocol_version": 1,
+                            "cbft_highest_qc_block": 100 + seq,
+                            "cbft_locked_block": 99 + seq,
+                            "cbft_commit_block": 98 + seq
+                        }] } }
+                }
+            })];
+            if include_b {
+                inv_nodes.push(serde_json::json!({
+                    "node_id": V2_NODE_B,
+                    "display_name": "Node B",
+                    "network_key": "platon-mainnet",
+                    "rpc_endpoint": "ws://127.0.0.1:6791"
+                }));
+                obs_nodes.push(serde_json::json!({
+                    "node_id": V2_NODE_B,
+                    "process": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": seq, "value_revision": seq,
+                        "latest": { "pid": 2, "started_at": "2026-01-01T00:00:00Z", "cpu_percent": 1.0, "memory_bytes": 1024, "uptime_ms": 1000 } },
+                    "chain": {
+                        "rpc": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": seq, "value_revision": seq,
+                            "latest": { "client_version": "PlatON/v1.5.1", "namespaces": ["eth"], "methods": ["eth_blockNumber"] } },
+                        "sync": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": seq, "value_revision": seq,
+                            "latest": { "syncing": false, "current_block": 100 + seq, "highest_block": 100 + seq, "pulled_states": 0, "known_states": 0 } },
+                        "consensus": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": seq, "value_revision": seq,
+                            "latest": { "epoch": 1, "view_number": seq, "validator": true, "highest_qc_block": 100 + seq, "highest_lock_block": 99 + seq, "highest_commit_block": 98 + seq } },
+                        "network_identity": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": 1, "value_revision": 1,
+                            "latest": { "genesis_hash": "0x0000000000000000000000000000000000000000000000000000000000000001", "chain_id": 210425, "p2p_network_id": 210425, "address_hrp": "lat" } },
+                        "static_metadata": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": 1, "value_revision": 1,
+                            "latest": { "node_key_fingerprint": "0x0000000000000000000000000000000000000000", "enode": "enode://00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000002@127.0.0.1:16790" } }
+                    }
+                }));
+            }
+            let val = serde_json::json!({
+                "protocol_version": 2,
+                "agent_id": agent_id,
+                "agent_epoch": 1,
+                "boot_id": "0195f2a1-0000-4000-8000-000000000100",
+                "boot_transition": "continuing",
+                "report_sequence": seq,
+                "report_id": report_id,
+                "generated_at": ts,
+                "agent_version": "0.2.2",
+                "agent_capabilities": ["block_summary"],
+                "inventory": { "nodes": inv_nodes },
+                "host": {
+                    "cpu_percent": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": seq, "value_revision": seq, "latest": 1.0 },
+                    "memory": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": seq, "value_revision": seq, "latest": { "total_bytes": 1000, "used_bytes": 100 } },
+                    "load": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": seq, "value_revision": seq, "latest": { "load1": 0.1, "load5": 0.1, "load15": 0.1 } },
+                    "disk": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": seq, "value_revision": seq, "latest": { "mounts": [{ "mount_path": "/", "total_bytes": 1000, "used_bytes": 100 }] } },
+                    "network_throughput": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": seq, "value_revision": seq, "latest": { "rx_bytes_per_sec": 1, "tx_bytes_per_sec": 1 } },
+                    "clock_skew": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": seq, "value_revision": seq, "latest": 0 },
+                    "spool": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": seq, "value_revision": seq, "latest": { "queued_bytes": 0, "queued_reports": 0, "oldest_queued_age_ms": 0, "dropped_reports": 0, "dropped_samples": 0 } }
+                },
+                "nodes": obs_nodes,
+                "block_summaries": [],
+                "history_gaps": []
+            });
+            serde_json::to_vec(&val).unwrap()
+        };
+
+        // 1. First report populates network cache and both active-node relation caches.
+        assert_eq!(
+            submit_v2(
+                &state,
+                &agent_id,
+                make_rep("0195f2a1-9400-4000-8000-000000000001", 1, -20, true)
+            )
+            .await
+            .disposition,
+            ReceiptDisposition::Accepted
+        );
+        assert!(
+            state
+                .ingestion_cache()
+                .get_network("platon-mainnet")
+                .is_some()
+        );
+        assert_eq!(
+            state.ingestion_cache().get_relation(V2_NODE_A),
+            Some((agent_id.clone(), "platon-mainnet".to_owned()))
+        );
+        assert_eq!(
+            state.ingestion_cache().get_relation(V2_NODE_B),
+            Some((agent_id.clone(), "platon-mainnet".to_owned()))
+        );
+
+        // 2. Second report with unchanged inventory hits both caches cleanly.
+        assert_eq!(
+            submit_v2(
+                &state,
+                &agent_id,
+                make_rep("0195f2a1-9400-4000-8000-000000000002", 2, -10, true)
+            )
+            .await
+            .disposition,
+            ReceiptDisposition::Accepted
+        );
+
+        // 3. Clearing network cache (admin mutation hook) forces reload on next report.
+        state.ingestion_cache().clear_networks();
+        assert!(
+            state
+                .ingestion_cache()
+                .get_network("platon-mainnet")
+                .is_none()
+        );
+        assert_eq!(
+            submit_v2(
+                &state,
+                &agent_id,
+                make_rep("0195f2a1-9400-4000-8000-000000000003", 3, -6, true)
+            )
+            .await
+            .disposition,
+            ReceiptDisposition::Accepted
+        );
+        assert!(
+            state
+                .ingestion_cache()
+                .get_network("platon-mainnet")
+                .is_some()
+        );
+
+        // 4. Retiring Node B evicts its active_relation cache entry while keeping Node A.
+        assert_eq!(
+            submit_v2(
+                &state,
+                &agent_id,
+                make_rep("0195f2a1-9400-4000-8000-000000000004", 4, -2, false)
+            )
+            .await
+            .disposition,
+            ReceiptDisposition::Accepted
+        );
+        assert_eq!(
+            state.ingestion_cache().get_relation(V2_NODE_A),
+            Some((agent_id.clone(), "platon-mainnet".to_owned()))
+        );
+        assert!(state.ingestion_cache().get_relation(V2_NODE_B).is_none());
+        let lifecycle_b: String =
+            sqlx::query_scalar("SELECT lifecycle FROM nodes WHERE node_id = $1")
+                .bind(V2_NODE_B)
+                .fetch_one(state.db().pool())
+                .await
+                .unwrap();
+        assert_eq!(lifecycle_b, "retired");
     }
 }
