@@ -125,7 +125,8 @@ pub(super) struct BatchTxContext {
         std::collections::HashMap<String, Option<crate::block_history::RegisteredNetworkIdentity>>,
     pub(super) alert_rules: Option<std::sync::Arc<super::CachedAlertRules>>,
     pub(super) alert_overrides: Option<std::sync::Arc<crate::alerts::CachedAlertOverrides>>,
-    pub(super) network_heads: std::collections::HashMap<String, super::CachedNetworkHeads>,
+    pub(super) network_heads:
+        std::collections::HashMap<String, std::sync::Arc<super::CachedNetworkHeads>>,
 }
 
 impl BatchTxContext {
@@ -358,7 +359,7 @@ impl SqliteGroupCommit {
                         for (network_key, heads) in &cache_update.network_heads {
                             batch_ctx
                                 .network_heads
-                                .insert(network_key.clone(), heads.clone());
+                                .insert(network_key.clone(), std::sync::Arc::clone(heads));
                         }
                         if let Some(rules) = &cache_update.alert_rules {
                             batch_ctx.alert_rules = Some(std::sync::Arc::clone(rules));

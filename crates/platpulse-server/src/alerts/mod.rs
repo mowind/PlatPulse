@@ -2060,25 +2060,36 @@ struct ReportEvalContext {
     chain_obs: HashMap<String, ChainObsRow>,
     networks: HashMap<String, ExpectedNetworkTuple>,
     network_reference_heads: HashMap<String, i64>,
-    states: HashMap<(String, String), RuleState>,
+    cached_states: HashMap<String, std::sync::Arc<HashMap<String, RuleState>>>,
+    loaded_states: HashMap<(String, String), RuleState>,
 }
 
 impl ReportEvalContext {
+    fn existing_state(&self, rule_key: &str, subject_key: &str) -> Option<&RuleState> {
+        if let Some(cached) = self.cached_states.get(subject_key) {
+            return cached.get(rule_key);
+        }
+        if self.loaded_states.is_empty() {
+            return None;
+        }
+        self.loaded_states
+            .get(&(rule_key.to_owned(), subject_key.to_owned()))
+    }
+
     async fn load_with_preload(
         executor: &mut sqlx::AnyConnection,
         agent_id: &str,
         node_ids: &[String],
-        preload: &ReportEvalPreload,
+        mut preload: ReportEvalPreload,
     ) -> Result<Self, sqlx::Error> {
-        let rules = if let Some(cached) = &preload.preloaded_rules {
-            std::sync::Arc::clone(cached)
-        } else {
-            std::sync::Arc::new(load_raw_rules(executor).await?)
+        let rules = match preload.preloaded_rules {
+            Some(cached) => cached,
+            None => std::sync::Arc::new(load_raw_rules(executor).await?),
         };
         let stale_after_secs = rules.1;
 
         let agent_last_received_at: Option<String> = if preload.agent_last_received_at.is_some() {
-            preload.agent_last_received_at.clone()
+            preload.agent_last_received_at
         } else {
             sqlx::query_scalar::<_, Option<String>>(
                 "SELECT MAX(received_at) FROM agent_report_receipts WHERE agent_id = $1",
@@ -2087,66 +2098,47 @@ impl ReportEvalContext {
             .fetch_one(&mut *executor)
             .await?
         };
-        let host_disk: (Option<f64>, Option<String>) = if let Some(disk) = &preload.host_disk {
-            disk.clone()
-        } else {
-            sqlx::query_as(
-                "SELECT CAST(MAX(CASE WHEN total_bytes > 0 THEN used_bytes * 1.0 / total_bytes END) AS DOUBLE PRECISION), MAX(updated_at) FROM current_host_disk_mounts WHERE agent_id = $1",
-            )
-            .bind(agent_id)
-            .fetch_one(&mut *executor)
-            .await?
+        let host_disk: (Option<f64>, Option<String>) = match preload.host_disk {
+            Some(disk) => disk,
+            None => {
+                sqlx::query_as(
+                    "SELECT CAST(MAX(CASE WHEN total_bytes > 0 THEN used_bytes * 1.0 / total_bytes END) AS DOUBLE PRECISION), MAX(updated_at) FROM current_host_disk_mounts WHERE agent_id = $1",
+                )
+                .bind(agent_id)
+                .fetch_one(&mut *executor)
+                .await?
+            }
         };
-        let host_memory: Option<(Option<i64>, Option<i64>, Option<String>)> = if let Some(mem) =
-            &preload.host_memory
+        let host_memory: Option<(Option<i64>, Option<i64>, Option<String>)> = match preload
+            .host_memory
         {
-            Some(mem.clone())
-        } else {
-            sqlx::query_as(
+            Some(mem) => Some(mem),
+            None => {
+                sqlx::query_as(
                     "SELECT memory_used_bytes, memory_total_bytes, updated_at FROM current_host_observations WHERE agent_id = $1",
                 )
                 .bind(agent_id)
                 .fetch_optional(&mut *executor)
                 .await?
+            }
         };
 
-        let mut node_networks = preload.node_networks.clone();
-        let mut overrides = preload
-            .preloaded_overrides
-            .as_ref()
-            .map(std::sync::Arc::clone);
-        let mut components = HashMap::new();
-        let mut node_max_value_received_at: HashMap<String, String> = HashMap::new();
-        let mut currency: HashMap<String, crate::node_currency::CurrencyEvidence> = node_ids
-            .iter()
-            .map(|nid| {
-                let ev = if preload.preloaded_component_nodes.contains(nid) {
-                    preload.currency.get(nid).cloned().unwrap_or_default()
-                } else {
-                    crate::node_currency::CurrencyEvidence::default()
-                };
-                (nid.clone(), ev)
-            })
-            .collect();
-        for (key, row) in &preload.components {
-            if preload.preloaded_component_nodes.contains(&key.0) {
-                components.insert(key.clone(), row.clone());
-            }
+        let mut node_networks = preload.node_networks;
+        let mut overrides = preload.preloaded_overrides;
+        let preloaded_component_nodes = preload.preloaded_component_nodes;
+        let mut components = preload.components;
+        components.retain(|(nid, _), _| preloaded_component_nodes.contains(nid));
+        let mut node_max_value_received_at = preload.node_max_value_received_at;
+        node_max_value_received_at.retain(|nid, _| preloaded_component_nodes.contains(nid));
+        let mut currency = preload.currency;
+        currency.retain(|nid, _| preloaded_component_nodes.contains(nid));
+        for nid in node_ids {
+            currency.entry(nid.clone()).or_default();
         }
-        for (nid, vr) in &preload.node_max_value_received_at {
-            if preload.preloaded_component_nodes.contains(nid) {
-                node_max_value_received_at.insert(nid.clone(), vr.clone());
-            }
-        }
-        let mut block_states = preload.block_states.clone();
-        let mut chain_obs = preload.chain_obs.clone();
-        let mut networks = preload.networks.clone();
-        let mut network_reference_heads = HashMap::new();
-        for (nk, head) in &preload.network_reference_heads {
-            if let Some(block_number) = head {
-                network_reference_heads.insert(nk.clone(), *block_number);
-            }
-        }
+        let mut block_states = preload.block_states;
+        let mut chain_obs = preload.chain_obs;
+        let mut networks = preload.networks;
+        let mut network_reference_heads: HashMap<String, i64> = HashMap::new();
 
         if !node_ids.is_empty() {
             let missing_node_nets: Vec<&String> = node_ids
@@ -2234,7 +2226,7 @@ impl ReportEvalContext {
 
             let missing_component_nodes: Vec<&String> = node_ids
                 .iter()
-                .filter(|nid| !preload.preloaded_component_nodes.contains(*nid))
+                .filter(|nid| !preloaded_component_nodes.contains(*nid))
                 .collect();
             for chunk in missing_component_nodes.chunks(500) {
                 let ph = crate::database::placeholder_list(chunk.len());
@@ -2452,6 +2444,17 @@ impl ReportEvalContext {
                         }
                     }
                 }
+                for (nk, block_number) in preload.network_reference_heads {
+                    if let Some(block_number) = block_number {
+                        network_reference_heads.insert(nk, block_number);
+                    }
+                }
+            }
+        } else {
+            for (nk, block_number) in preload.network_reference_heads {
+                if let Some(block_number) = block_number {
+                    network_reference_heads.insert(nk, block_number);
+                }
             }
         }
 
@@ -2460,13 +2463,13 @@ impl ReportEvalContext {
         for nid in node_ids {
             subject_keys.push(nid.as_str());
         }
-        let mut states = HashMap::new();
+        let mut cached_states: HashMap<String, std::sync::Arc<HashMap<String, RuleState>>> =
+            HashMap::with_capacity(preload.cached_states.len());
+        let mut loaded_states: HashMap<(String, String), RuleState> = HashMap::new();
         let mut missing_subjects: Vec<&str> = Vec::new();
         for &sk in &subject_keys {
-            if let Some(cached) = preload.cached_states.get(sk) {
-                for (rule_key, rule_state) in cached.iter() {
-                    states.insert((rule_key.clone(), sk.to_owned()), rule_state.clone());
-                }
+            if let Some(cached) = preload.cached_states.remove(sk) {
+                cached_states.insert(sk.to_owned(), cached);
             } else {
                 missing_subjects.push(sk);
             }
@@ -2516,7 +2519,7 @@ impl ReportEvalContext {
                 last_evaluated_at,
             ) in q.fetch_all(&mut *executor).await?
             {
-                states.insert(
+                loaded_states.insert(
                     (rule_key, subject_key),
                     RuleState {
                         state,
@@ -2550,7 +2553,8 @@ impl ReportEvalContext {
             chain_obs,
             networks,
             network_reference_heads,
-            states,
+            cached_states,
+            loaded_states,
         })
     }
 
@@ -2989,7 +2993,7 @@ pub async fn evaluate_report(
         node_ids,
         channels,
         now,
-        &ReportEvalPreload::default(),
+        ReportEvalPreload::default(),
     )
     .await?;
     Ok(changes)
@@ -3065,7 +3069,7 @@ pub(crate) async fn evaluate_report_with_preload(
     node_ids: &[String],
     channels: &crate::config::NotificationChannels,
     now: OffsetDateTime,
-    preload: &ReportEvalPreload,
+    preload: ReportEvalPreload,
 ) -> Result<(usize, Vec<(String, HashMap<String, RuleState>)>), AlertError> {
     let ctx = ReportEvalContext::load_with_preload(executor, agent_id, node_ids, preload).await?;
     let now_text = format_rfc3339(now);
@@ -3084,9 +3088,7 @@ pub(crate) async fn evaluate_report_with_preload(
             else {
                 continue;
             };
-            let existing = ctx
-                .states
-                .get(&(rule.key.to_owned(), subject_key.to_owned()));
+            let existing = ctx.existing_state(rule.key, subject_key);
             if !effective.enabled {
                 if existing.is_some_and(|state| state.state == "recovering") {
                     sqlx::query(
@@ -3176,12 +3178,6 @@ pub(crate) async fn evaluate_report_with_preload(
     }
     flush_rule_state_upserts(executor, &mut upserts).await?;
     let mut next_states_by_subject: HashMap<String, HashMap<String, RuleState>> = HashMap::new();
-    for ((rule_key, subject_key), state) in ctx.states {
-        next_states_by_subject
-            .entry(subject_key)
-            .or_default()
-            .insert(rule_key, state);
-    }
     for row in upserts {
         next_states_by_subject
             .entry(row.subject_key.to_owned())
@@ -3202,6 +3198,21 @@ pub(crate) async fn evaluate_report_with_preload(
                     last_evaluated_at: row.last_evaluated_at,
                 },
             );
+    }
+    for ((rule_key, subject_key), state) in ctx.loaded_states {
+        next_states_by_subject
+            .entry(subject_key)
+            .or_default()
+            .entry(rule_key)
+            .or_insert(state);
+    }
+    for (subject_key, arc_map) in ctx.cached_states {
+        let entry = next_states_by_subject.entry(subject_key).or_default();
+        for (rule_key, state) in arc_map.iter() {
+            if !entry.contains_key(rule_key) {
+                entry.insert(rule_key.clone(), state.clone());
+            }
+        }
     }
     Ok((changes, next_states_by_subject.into_iter().collect()))
 }

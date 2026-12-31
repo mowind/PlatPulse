@@ -43,7 +43,7 @@ pub(super) struct CachedNetworkRefHead {
 
 #[derive(Debug, Clone, Default)]
 pub(super) struct CachedNetworkHeads {
-    pub(super) nodes: HashMap<String, CachedNetworkNodeHead>,
+    pub(super) nodes: HashMap<String, Arc<CachedNetworkNodeHead>>,
     pub(super) last_ref_head: Option<CachedNetworkRefHead>,
 }
 
@@ -51,6 +51,7 @@ pub(super) struct CachedNetworkHeads {
 pub(super) struct CachedNodePeers {
     pub(super) stored: StoredPeerState,
     pub(super) open_presence: Arc<HashSet<String>>,
+    pub(super) had_previous_successful_snapshot: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -87,7 +88,7 @@ pub(super) struct PendingIngestionCacheUpdate {
     pub(super) evict_block_states: Vec<String>,
     pub(super) alert_states: Vec<(String, CachedAlertStates)>,
     pub(super) clear_network_heads: bool,
-    pub(super) network_heads: Vec<(String, CachedNetworkHeads)>,
+    pub(super) network_heads: Vec<(String, Arc<CachedNetworkHeads>)>,
     pub(super) alert_rules: Option<Arc<CachedAlertRules>>,
     pub(super) alert_overrides: Option<Arc<CachedAlertOverrides>>,
 }
@@ -322,7 +323,7 @@ impl IngestionStateCache {
             inner.network_heads.clear();
         }
         for (network_key, heads) in update.network_heads {
-            inner.network_heads.insert(network_key, Arc::new(heads));
+            inner.network_heads.insert(network_key, heads);
         }
         if let Some(rules) = update.alert_rules {
             inner.alert_rules = Some(rules);

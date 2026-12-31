@@ -616,6 +616,23 @@ pub(super) async fn save_current<I: ReportInventory>(
         (String, String),
         LoadedNodeComponent,
     > = std::collections::HashMap::new();
+    let mut cached_peers_by_node: std::collections::HashMap<&str, std::sync::Arc<CachedNodePeers>> =
+        std::collections::HashMap::new();
+    let mut missing_peer_node_ids: Vec<&str> = Vec::new();
+    for (node, node_id) in &admitted_nodes {
+        if node
+            .chain
+            .peers
+            .as_ref()
+            .is_some_and(|p| p.status == ComponentStatus::Ok && p.latest.is_some())
+        {
+            if let Some(hit) = cache.get_peers(node_id.as_str()) {
+                cached_peers_by_node.insert(node_id.as_str(), hit);
+            } else {
+                missing_peer_node_ids.push(node_id.as_str());
+            }
+        }
+    }
     let mut full_ok_node_ids: Vec<&str> = Vec::new();
     let mut partial_node_ids: Vec<&str> = Vec::new();
     for (node, node_id) in &admitted_nodes {
@@ -673,7 +690,12 @@ pub(super) async fn save_current<I: ReportInventory>(
                 )
             });
         if all_ok {
-            full_ok_node_ids.push(node_id.as_str());
+            let baseline_cached = cached_peers_by_node
+                .get(node_id.as_str())
+                .is_some_and(|c| c.had_previous_successful_snapshot);
+            if !baseline_cached {
+                full_ok_node_ids.push(node_id.as_str());
+            }
         } else {
             partial_node_ids.push(node_id.as_str());
         }
@@ -760,23 +782,6 @@ pub(super) async fn save_current<I: ReportInventory>(
     let mut state_items: Vec<(&str, &str, crate::state_history::StateObservation)> = Vec::new();
     let mut peer_batch = PeerWriteBatch::default();
     let mut peer_history_snapshots: Vec<crate::peer_history::PeerHistorySnapshot<'_>> = Vec::new();
-    let mut cached_peers_by_node: std::collections::HashMap<&str, std::sync::Arc<CachedNodePeers>> =
-        std::collections::HashMap::new();
-    let mut missing_peer_node_ids: Vec<&str> = Vec::new();
-    for (node, node_id) in &admitted_nodes {
-        if node
-            .chain
-            .peers
-            .as_ref()
-            .is_some_and(|p| p.status == ComponentStatus::Ok && p.latest.is_some())
-        {
-            if let Some(hit) = cache.get_peers(node_id.as_str()) {
-                cached_peers_by_node.insert(node_id.as_str(), hit);
-            } else {
-                missing_peer_node_ids.push(node_id.as_str());
-            }
-        }
-    }
     let mut loaded_stored_peers = if missing_peer_node_ids.is_empty() {
         std::collections::HashMap::new()
     } else {
@@ -982,10 +987,6 @@ pub(super) async fn save_current<I: ReportInventory>(
             } else {
                 None
             };
-            let had_previous_successful_snapshot = snapshot.is_some()
-                && prior_node_components
-                    .get(&(node_id_ref.clone(), "peers".to_owned()))
-                    .is_some_and(|(_, value_received_at)| value_received_at.is_some());
             components.push(
                 &agent_id,
                 "node",
@@ -1006,6 +1007,12 @@ pub(super) async fn save_current<I: ReportInventory>(
                 );
                 let owned_stored;
                 let cached_arc = cached_peers_by_node.remove(node_id);
+                let had_previous_successful_snapshot = cached_arc
+                    .as_ref()
+                    .is_some_and(|c| c.had_previous_successful_snapshot)
+                    || prior_node_components
+                        .get(&(node_id_ref.clone(), "peers".to_owned()))
+                        .is_some_and(|(_, value_received_at)| value_received_at.is_some());
                 if let Some(cached) = &cached_arc {
                     stored_peers = &cached.stored;
                     open_ids = std::sync::Arc::clone(&cached.open_presence);
@@ -1023,7 +1030,7 @@ pub(super) async fn save_current<I: ReportInventory>(
                     .iter()
                     .map(|peer| crate::redaction::redact_peer_identity_cow(&peer.peer_id))
                     .collect();
-                let (presence_delta, next_open_ids) = save_peer_presence_with_preloaded(
+                let (presence_delta, next_open_ids, next_stored) = project_peers_into(
                     tx,
                     node_id,
                     snapshot,
@@ -1032,14 +1039,6 @@ pub(super) async fn save_current<I: ReportInventory>(
                     had_previous_successful_snapshot,
                     stored_peers,
                     &open_ids,
-                )
-                .await?;
-                let next_stored = diff_current_peers_into(
-                    tx,
-                    node_id,
-                    snapshot,
-                    &redacted_ids,
-                    stored_peers,
                     &mut peer_batch,
                 )
                 .await?;
@@ -1048,6 +1047,7 @@ pub(super) async fn save_current<I: ReportInventory>(
                     CachedNodePeers {
                         stored: next_stored,
                         open_presence: next_open_ids,
+                        had_previous_successful_snapshot: true,
                     },
                 ));
                 let local_head = node.chain.sync.latest.map(|sync| sync.current_block);

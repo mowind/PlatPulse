@@ -1043,7 +1043,7 @@ pub(super) async fn execute_report_in_tx<I: ReportInventory>(
         &node_ids,
         state.channels(),
         crate::auth::now_utc(),
-        &eval_preload,
+        eval_preload,
     )
     .await
     {
@@ -3740,5 +3740,254 @@ mod tests {
             state.ingestion_cache().get_alert_overrides().unwrap().len(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn phase9_unified_peer_projection_and_cached_peers_baseline_stay_exact() {
+        let (_dir, state, agent_id) = state_with_agent().await;
+        let now = crate::auth::now_utc();
+        let make_peer = |id: &str, direction: &str, qc: u64, caps: &[&str]| {
+            serde_json::json!({
+                "peer_id": id,
+                "remote_ip": "203.0.113.4",
+                "direction": direction,
+                "trusted": true,
+                "static_peer": false,
+                "consensus_peer": true,
+                "client_name": "PlatON/v1.5.1",
+                "caps": caps,
+                "cbft_protocol_version": 1,
+                "cbft_highest_qc_block": qc,
+                "cbft_locked_block": qc.saturating_sub(1),
+                "cbft_commit_block": qc.saturating_sub(2)
+            })
+        };
+        let make_rep = |report_id: &str, seq: u64, offset_secs: i64, peers: serde_json::Value| {
+            let ts = crate::auth::format_rfc3339(now + time::Duration::seconds(offset_secs));
+            let val = serde_json::json!({
+                "protocol_version": 2,
+                "agent_id": agent_id,
+                "agent_epoch": 1,
+                "boot_id": "0195f2a1-0000-4000-8000-000000000099",
+                "boot_transition": "continuing",
+                "report_sequence": seq,
+                "report_id": report_id,
+                "generated_at": ts,
+                "agent_version": "0.2.2",
+                "agent_capabilities": ["block_summary"],
+                "inventory": { "nodes": [{
+                    "node_id": V2_NODE_A,
+                    "display_name": "Node A",
+                    "network_key": "platon-mainnet",
+                    "rpc_endpoint": "ws://127.0.0.1:6790"
+                }] },
+                "host": {
+                    "cpu_percent": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": seq, "value_revision": seq, "latest": 1.0 },
+                    "memory": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": seq, "value_revision": seq, "latest": { "total_bytes": 1000, "used_bytes": 100 } },
+                    "load": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": seq, "value_revision": seq, "latest": { "load1": 0.1, "load5": 0.1, "load15": 0.1 } },
+                    "disk": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": seq, "value_revision": seq, "latest": { "mounts": [{ "mount_path": "/", "total_bytes": 1000, "used_bytes": 100 }] } },
+                    "network_throughput": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": seq, "value_revision": seq, "latest": { "rx_bytes_per_sec": 1, "tx_bytes_per_sec": 1 } },
+                    "clock_skew": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": seq, "value_revision": seq, "latest": 0 },
+                    "spool": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": seq, "value_revision": seq, "latest": { "queued_bytes": 0, "queued_reports": 0, "oldest_queued_age_ms": 0, "dropped_reports": 0, "dropped_samples": 0 } }
+                },
+                "nodes": [{
+                    "node_id": V2_NODE_A,
+                    "process": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": seq, "value_revision": seq,
+                        "latest": { "pid": 1, "started_at": "2026-01-01T00:00:00Z", "cpu_percent": 1.0, "memory_bytes": 1024, "uptime_ms": 1000 } },
+                    "chain": {
+                        "rpc": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": seq, "value_revision": seq,
+                            "latest": { "client_version": "PlatON/v1.5.1", "namespaces": ["eth"], "methods": ["eth_blockNumber"] } },
+                        "sync": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": seq, "value_revision": seq,
+                            "latest": { "syncing": false, "current_block": 100 + seq, "highest_block": 100 + seq, "pulled_states": 0, "known_states": 0 } },
+                        "consensus": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": seq, "value_revision": seq,
+                            "latest": { "epoch": 1, "view_number": seq, "validator": true, "highest_qc_block": 100 + seq, "highest_lock_block": 99 + seq, "highest_commit_block": 98 + seq } },
+                        "network_identity": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": 1, "value_revision": 1,
+                            "latest": { "genesis_hash": "0x0000000000000000000000000000000000000000000000000000000000000001", "chain_id": 210425, "p2p_network_id": 210425, "address_hrp": "lat" } },
+                        "static_metadata": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": 1, "value_revision": 1,
+                            "latest": { "node_key_fingerprint": "0x0000000000000000000000000000000000000000", "enode": "enode://00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001@127.0.0.1:16789" } },
+                        "peers": { "status": "ok", "attempted_at": ts, "latest_observed_at": ts, "state_revision": seq, "value_revision": seq,
+                            "latest": { "peers": peers } }
+                    }
+                }],
+                "block_summaries": [],
+                "history_gaps": []
+            });
+            serde_json::to_vec(&val).unwrap()
+        };
+
+        // 1. Baseline snapshot: 2 peers with capabilities.
+        assert_eq!(
+            submit_v2(
+                &state,
+                &agent_id,
+                make_rep(
+                    "0195f2a1-9300-4000-8000-000000000001",
+                    1,
+                    -20,
+                    serde_json::json!([
+                        make_peer("peer-1", "inbound", 100, &["cbft/1", "eth/65"]),
+                        make_peer("peer-2", "outbound", 100, &["cbft/1"])
+                    ])
+                )
+            )
+            .await
+            .disposition,
+            ReceiptDisposition::Accepted
+        );
+        let cached = state.ingestion_cache().get_peers(V2_NODE_A).unwrap();
+        assert!(cached.had_previous_successful_snapshot);
+        assert_eq!(cached.stored.peer_count(), 2);
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM peer_presence_intervals WHERE node_id = $1"
+            )
+            .bind(V2_NODE_A)
+            .fetch_one(state.db().pool())
+            .await
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM current_node_peer_capabilities WHERE node_id = $1"
+            )
+            .bind(V2_NODE_A)
+            .fetch_one(state.db().pool())
+            .await
+            .unwrap(),
+            3
+        );
+
+        // 2. Same 2 peers with updated CBFT head on peer-1 (no arrivals/departures/cap changes).
+        assert_eq!(
+            submit_v2(
+                &state,
+                &agent_id,
+                make_rep(
+                    "0195f2a1-9300-4000-8000-000000000002",
+                    2,
+                    -10,
+                    serde_json::json!([
+                        make_peer("peer-1", "inbound", 120, &["cbft/1", "eth/65"]),
+                        make_peer("peer-2", "outbound", 100, &["cbft/1"])
+                    ])
+                )
+            )
+            .await
+            .disposition,
+            ReceiptDisposition::Accepted
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, Option<i64>>(
+                "SELECT cbft_highest_qc_block FROM current_node_peers WHERE node_id = $1 AND peer_id = 'peer-1'"
+            )
+            .bind(V2_NODE_A)
+            .fetch_one(state.db().pool())
+            .await
+            .unwrap(),
+            Some(120)
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM peer_presence_intervals WHERE node_id = $1"
+            )
+            .bind(V2_NODE_A)
+            .fetch_one(state.db().pool())
+            .await
+            .unwrap(),
+            0
+        );
+
+        // 3. 1 arrival (peer-3) + 1 departure (peer-2) + 1 cap change on peer-1 (eth/65 -> snap/1).
+        assert_eq!(
+            submit_v2(
+                &state,
+                &agent_id,
+                make_rep(
+                    "0195f2a1-9300-4000-8000-000000000003",
+                    3,
+                    -4,
+                    serde_json::json!([
+                        make_peer("peer-1", "inbound", 120, &["cbft/1", "snap/1"]),
+                        make_peer("peer-3", "outbound", 120, &["cbft/1"])
+                    ])
+                )
+            )
+            .await
+            .disposition,
+            ReceiptDisposition::Accepted
+        );
+        let current_ids: Vec<String> = sqlx::query_scalar(
+            "SELECT peer_id FROM current_node_peers WHERE node_id = $1 ORDER BY peer_id",
+        )
+        .bind(V2_NODE_A)
+        .fetch_all(state.db().pool())
+        .await
+        .unwrap();
+        assert_eq!(current_ids, vec!["peer-1", "peer-3"]);
+        let caps: Vec<(String, String)> = sqlx::query_as(
+            "SELECT peer_id, capability FROM current_node_peer_capabilities WHERE node_id = $1 ORDER BY peer_id, capability",
+        )
+        .bind(V2_NODE_A)
+        .fetch_all(state.db().pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            caps,
+            vec![
+                ("peer-1".to_owned(), "cbft/1".to_owned()),
+                ("peer-1".to_owned(), "snap/1".to_owned()),
+                ("peer-3".to_owned(), "cbft/1".to_owned()),
+            ]
+        );
+        let open_intervals: Vec<(String, Option<String>)> = sqlx::query_as(
+            "SELECT peer_id, closed_at FROM peer_presence_intervals WHERE node_id = $1 ORDER BY peer_id",
+        )
+        .bind(V2_NODE_A)
+        .fetch_all(state.db().pool())
+        .await
+        .unwrap();
+        assert_eq!(open_intervals, vec![("peer-3".to_owned(), None)]);
+        let (arrivals, departures): (i64, i64) = sqlx::query_as(
+            "SELECT CAST(SUM(arrivals) AS BIGINT), CAST(SUM(departures) AS BIGINT) FROM peer_aggregate_5m WHERE node_id = $1",
+        )
+        .bind(V2_NODE_A)
+        .fetch_one(state.db().pool())
+        .await
+        .unwrap();
+        assert_eq!((arrivals, departures), (1, 1));
+
+        // 4. Depart peer-3 to confirm its open presence interval closes cleanly.
+        assert_eq!(
+            submit_v2(
+                &state,
+                &agent_id,
+                make_rep(
+                    "0195f2a1-9300-4000-8000-000000000004",
+                    4,
+                    -2,
+                    serde_json::json!([make_peer("peer-1", "inbound", 120, &["cbft/1", "snap/1"])])
+                )
+            )
+            .await
+            .disposition,
+            ReceiptDisposition::Accepted
+        );
+        let closed_at: Option<String> = sqlx::query_scalar(
+            "SELECT closed_at FROM peer_presence_intervals WHERE node_id = $1 AND peer_id = 'peer-3'",
+        )
+        .bind(V2_NODE_A)
+        .fetch_one(state.db().pool())
+        .await
+        .unwrap();
+        assert!(closed_at.is_some());
+        let (arrivals2, departures2): (i64, i64) = sqlx::query_as(
+            "SELECT CAST(SUM(arrivals) AS BIGINT), CAST(SUM(departures) AS BIGINT) FROM peer_aggregate_5m WHERE node_id = $1",
+        )
+        .bind(V2_NODE_A)
+        .fetch_one(state.db().pool())
+        .await
+        .unwrap();
+        assert_eq!((arrivals2, departures2), (1, 2));
     }
 }

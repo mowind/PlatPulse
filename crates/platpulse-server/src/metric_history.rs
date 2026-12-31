@@ -2072,23 +2072,21 @@ pub(crate) async fn record_batch_with_cache(
             let slow_owners: std::collections::HashSet<&str> =
                 slow.iter().map(|d| d.scope.scope_key).collect();
             let mut updated_map: std::collections::HashMap<String, CachedMetricOwner> =
-                std::collections::HashMap::new();
+                std::collections::HashMap::with_capacity(owner_ids.len());
             for &owner_id in &owner_ids {
                 if slow_owners.contains(owner_id) {
                     continue;
                 }
-                let mut entry = cached_owners
+                let entry = cached_owners
                     .get(owner_id)
                     .map(|c| (**c).clone())
                     .unwrap_or_default();
-                for ((owner, metric, dim), hw) in &working_hw {
-                    if owner == owner_id {
-                        entry
-                            .series_hw
-                            .insert((metric.clone(), dim.clone()), hw.clone());
-                    }
-                }
                 updated_map.insert(owner_id.to_owned(), entry);
+            }
+            for ((owner, metric, dim), hw) in working_hw {
+                if let Some(entry) = updated_map.get_mut(&owner) {
+                    entry.series_hw.insert((metric, dim), hw);
+                }
             }
             for delta in &agg_list {
                 if let Some(entry) = updated_map.get_mut(&delta.owner) {
